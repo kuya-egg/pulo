@@ -1,0 +1,192 @@
+/// The five tools: what the agent is told, what it may send, and what it gets back.
+namespace pulo_mcp
+
+const NO_INPUT: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+const RUN_INPUT: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"Shell command to run in the workspace folder, for example `npm run dev`. No trailing `&`, no nohup."}},"required":["command"],"additionalProperties":false}"#
+const LOGS_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"Program id from run or workspace_info."},"lines":{"type":"integer","minimum":1,"maximum":500,"default":100,"description":"How many of the newest lines to return."}},"required":["id"],"additionalProperties":false}"#
+const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"Program id from run or workspace_info."}},"required":["id"],"additionalProperties":false}"#
+
+pub const INSTRUCTIONS: str = "Pulo runs long-lived programs (dev servers, watchers, workers) for your workspace, gives each a free port and stops them when you go away. Start them with `run` instead of your shell, look at `ports` before assuming a port is free, and `stop` what you no longer need."
+
+priv fn hints(title: str, read_only: bool, destructive: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        open_world_hint: .Some(false),
+    }
+}
+
+fn tool(name: str, description: str, input: str, move annotations: mcp.Tool.Annotations) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(input)?)
+        .with_annotations(move annotations)
+}
+
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        tool("workspace_info",
+            "Show this workspace: its folder, how many agents are in it, and every program Pulo runs for it with id, pid, port and status. Use it at the start of a task to see what is already running before starting anything, and whenever you need a program's id.",
+            NO_INPUT, hints("Workspace status", true, false))?,
+        tool("ports",
+            "List every listening port on this Mac and who owns it (program, pid, workspace, whether Pulo started it). Check this instead of guessing a port, before connecting to a local server, or when something reports that an address is already in use. Ports owned by other workspaces or unmanaged programs are not yours to stop.",
+            NO_INPUT, hints("Listening ports", true, false))?,
+        tool("run",
+            "Start a long-running program (dev server, watcher, worker) that Pulo tracks and stops later. Use this instead of your own shell for anything that does not exit on its own. The program gets a free port in $$PORT: make the command listen on $$PORT rather than a fixed number. Never add `&`, nohup or setsid, or Pulo loses track of it. Returns the id, pid and port; then use logs to check that it started. Not for commands that finish by themselves, such as builds or tests.",
+            RUN_INPUT, hints("Start a program", false, false))?,
+        tool("logs",
+            "Read the newest output lines of a program Pulo runs, given its id. Use it after run to confirm the program started, and when a server misbehaves or has exited.",
+            LOGS_INPUT, hints("Program output", true, false))?,
+        tool("stop",
+            "Stop a program Pulo runs, given its id. Use it when you are done with a program or before starting it again, so its port is freed.",
+            STOP_INPUT, hints("Stop a program", false, true))?,
+    ]
+    mcp.Catalog.new(tools: move tools)?
+}
+
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+struct NoArgs {}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct RunArgs { command: str }
+
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+struct LogsArgs { id: u64, lines: u64 = 100 }
+
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+struct StopArgs { id: u64 }
+
+@derive(std.Json)
+struct Program { id: u64, command: str, pid: i64, port: u64, status: str }
+
+@derive(std.Json)
+struct Workspace { name: str, dir: str, agents: u64, processes: Vec<Program> }
+
+@derive(std.Json)
+struct Listener { port: u64, address: str, pid: i64, program: str, workspace: str, managed: bool }
+
+@derive(std.Json)
+struct Listeners { ports: Vec<Listener> }
+
+@derive(std.Json)
+struct Output { lines: Vec<str> }
+
+@derive(std.Json)
+struct DaemonError { code: str, message: str, hint: str = "" }
+
+@derive(std.Json)
+struct ErrorBody { error: DaemonError }
+
+pub struct Daemon {
+    socket: str
+    /// `/v1/workspaces/{w}`
+    base: str
+}
+
+pub fn Daemon.new(move socket: str, workspace: str) -> Daemon {
+    Daemon { socket: socket, base: "/v1/workspaces/$workspace" }
+}
+
+/// What a daemon answer means: its body, or the daemon's own message and hint.
+pub fn accept_reply(move reply: Reply) -> str fails { Failed } {
+    if reply.status >= 200 && reply.status < 300 { return reply.body.clone() }
+    let body = std.json.decode<ErrorBody>(reply.body) catch {
+        std.json.Bad { .. } => { fail Failed { message: "The Pulo daemon answered HTTP ${reply.status}: ${reply.body}" } }
+    }
+    let hint = if body.error.hint.is_empty() { "" } else { "\nHint: ${body.error.hint}" }
+    fail Failed { message: "${body.error.message} (${body.error.code})$hint" }
+}
+
+fn fetch<T: std.Json>(d: Daemon, method: str, target: str, body: str) -> T needs { Posix, std.os.Libc } fails { Failed } {
+    let text = accept_reply(exchange(d.socket, method, target, body)?)?
+    std.json.decode<T>(text) catch {
+        std.json.Bad { .. } => { fail Failed { message: "The Pulo daemon sent a reply that doesn't match its contract for $method $target." } }
+    }
+}
+
+/// The same facts twice: as structured content and as a few readable lines.
+fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { mcp.Error } {
+    let structured = mcp.JsonObject.from_typed<T>(value)?
+    mcp.Tool.Result { content: [.Text(move text)], structured: .Some(structured) }
+}
+
+fn describe(p: Program) -> str {
+    "#${p.id} ${p.status}, pid ${p.pid}, port ${p.port}: ${p.command}"
+}
+
+pub fn workspace_text(w: Workspace) -> str {
+    let text = "Workspace ${w.name} in ${w.dir}, ${w.agents} agent(s) connected."
+    if w.processes.is_empty() {
+        text.push("\nNo programs.")
+    }
+    for p in w.processes {
+        text.push("\n")
+        text.push(describe(p))
+    }
+    text
+}
+
+pub fn ports_text(l: Listeners) -> str {
+    if l.ports.is_empty() { return "Nothing is listening." }
+    let text = "${l.ports.len()} listening port(s):"
+    for p in l.ports {
+        let owner = if p.workspace.is_empty() { "no workspace" } else { "workspace ${p.workspace}" }
+        let who = if p.managed { "started by Pulo" } else { "not started by Pulo" }
+        text.push("\n${p.address} port ${p.port}: ${p.program} (pid ${p.pid}), $owner, $who")
+    }
+    text
+}
+
+fn output_text(o: Output) -> str {
+    if o.lines.is_empty() { return "(no output yet)" }
+    std.text.join(o.lines, "\n")
+}
+
+fn arguments<T: std.Json>(call: mcp.Tool.Call) -> T fails { Failed } {
+    call.decode<T>() catch {
+        bad => { fail Failed { message: "Bad arguments: ${bad.format()}" } }
+    }
+}
+
+fn run_tool(d: Daemon, call: mcp.Tool.Call) -> mcp.Tool.Result needs { Posix, std.os.Libc } fails { Failed, mcp.Error } {
+    if call.name == "workspace_info" {
+        let _ = arguments<NoArgs>(call)?
+        let w: Workspace = fetch<Workspace>(d, "GET", d.base, "")?
+        let text = workspace_text(w)
+        return answer<Workspace>(w, move text)?
+    }
+    if call.name == "ports" {
+        let _ = arguments<NoArgs>(call)?
+        let l: Listeners = fetch<Listeners>(d, "GET", "/v1/ports", "")?
+        let text = ports_text(l)
+        return answer<Listeners>(l, move text)?
+    }
+    if call.name == "run" {
+        let args = arguments<RunArgs>(call)?
+        if args.command.trim().is_empty() { fail Failed { message: "Bad arguments: `command` must not be empty." } }
+        let p: Program = fetch<Program>(d, "POST", "${d.base}/run", std.json.encode(args))?
+        let text = "Started #${p.id} (pid ${p.pid}) with PORT=${p.port}: ${p.command}\nCheck it with logs, end it with stop."
+        return answer<Program>(p, move text)?
+    }
+    if call.name == "logs" {
+        let args = arguments<LogsArgs>(call)?
+        if args.lines < 1 || args.lines > 500 { fail Failed { message: "Bad arguments: `lines` must be from 1 to 500." } }
+        let o: Output = fetch<Output>(d, "GET", "${d.base}/processes/${args.id}/log?lines=${args.lines}", "")?
+        let text = output_text(o)
+        return answer<Output>(o, move text)?
+    }
+    // The session only passes on names from the catalog, so this is `stop`.
+    let args = arguments<StopArgs>(call)?
+    let p: Program = fetch<Program>(d, "POST", "${d.base}/processes/${args.id}/stop", "")?
+    let text = describe(p)
+    answer<Program>(p, move text)?
+}
+
+/// Runs one tool call. Every way it can go wrong becomes a tool error the agent can read.
+fn call_tool(d: Daemon, call: mcp.Tool.Call) -> mcp.Tool.Result needs { Posix, std.os.Libc } {
+    try {
+        run_tool(d, call)?
+    } catch {
+        Failed { message } => mcp.Tool.Result.error(message.clone()),
+        mcp.Error { message, .. } => mcp.Tool.Result.error("Couldn't build the result: $message"),
+    }
+}

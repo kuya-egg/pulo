@@ -1,0 +1,11 @@
+/// M0 checks 8 and 9: starts programs for agents, remembers them, and stops them when agents leave.
+Package {
+    name: "pulo_daemon"
+    entry: "pulo_daemon.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "kill", "poll", "proc_listpgrppids", "proc_pidinfo", "read", "realpath", "unlink", "waitpid", "write"] }
+}

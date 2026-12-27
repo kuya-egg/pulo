@@ -1,0 +1,134 @@
+/// One HTTP/1.1 exchange per connection with the daemon, over its Unix socket.
+namespace pulo_mcp
+
+pub const MAX_RESPONSE_BYTES: u64 = 4_194_304
+pub const REQUEST_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Why a daemon request or a tool could not be carried out, worded for the agent.
+pub struct Failed { message: str }
+
+pub struct Reply { status: u64, body: str }
+
+pub enum Parsed {
+    More
+    Done { reply: Reply }
+    Bad
+}
+
+/// Reads as much of a response as `raw` holds. `eof` says the daemon has closed the connection.
+pub fn parse_response(raw: [u8], eof: bool) -> Parsed {
+    let split = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    if split == raw.len() { return if eof { .Bad } else { .More } }
+    let head = std.text.from_utf8_slice(raw[0..split]) catch { std.Malformed { .. } => { return .Bad } }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { return .Bad }
+    let status = std.num.parse_u64(first[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .Bad } }
+    let length: Option<u64> = .None
+    let chunked = false
+    for i in 1..lines.len() {
+        let line = std.text.ascii_lower_str(lines[i])
+        if line.starts_with("content-length:") {
+            let text = line[15..line.len()].trim()
+            length = .Some(std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => { return .Bad } })
+        } else if line.starts_with("transfer-encoding:") && line.contains("chunked") {
+            chunked = true
+        }
+    }
+    let body = raw[split + 4..raw.len()]
+    if chunked {
+        if !eof && !std.bytes.ends_with(body, b"0\r\n\r\n") { return .More }
+        return match dechunk(body) {
+            .Some(text) => .Done(Reply { status: status, body: text }),
+            .None => if eof { .Bad } else { .More },
+        }
+    }
+    let take = body.len()
+    if length is .Some(n) {
+        if body.len() < n { return if eof { .Bad } else { .More } }
+        take = n
+    } else if !eof {
+        return .More
+    }
+    let text = std.text.from_utf8_slice(body[0..take]) catch { std.Malformed { .. } => { return .Bad } }
+    .Done(Reply { status: status, body: text })
+}
+
+/// The body of a chunked response, or nothing while the last chunk is still missing.
+fn dechunk(body: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find(body, at, body.len(), b"\r\n")
+        if end == body.len() { return .None }
+        let line = std.text.from_utf8_slice(body[at..end]) catch { std.Malformed { .. } => { return .None } }
+        let parts = line.split(";")
+        let size = std.num.parse_u64_radix(parts[0].trim(), 16) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+        if size == 0 { break }
+        let start = end + 2
+        if size > body.len() - start || body.len() - start - size < 2 { return .None }
+        out.push_bytes(body[start..start + size])
+        at = start + size + 2
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => { return .None } }
+    .Some(text)
+}
+
+fn unreachable_daemon(path: str, code: i32) -> Failed {
+    Failed { message: "Can't reach the Pulo daemon at $path (errno $code). Start it with `pulo daemon start`, then try again." }
+}
+
+fn too_slow() -> Failed {
+    Failed { message: "The Pulo daemon didn't answer within 10 seconds. The request may still have taken effect: check with workspace_info before repeating it. If the daemon is stuck, restart it with `pulo daemon start`." }
+}
+
+/// Sends one request and returns the daemon's answer, all within `REQUEST_TIMEOUT_NS`.
+fn exchange(socket: str, method: str, target: str, body: str) -> Reply needs { Posix, std.os.Libc } fails { Failed } {
+    let deadline = std.perf.now_ns() + REQUEST_TIMEOUT_NS
+    let fd = std.os.unix_connect_nonblocking(socket) catch {
+        std.os.Errno { code } => { fail unreachable_daemon(socket, code) }
+    }
+    defer std.os.close_quiet(move fd)
+    let raw_fd = fd.borrow().raw_fd()
+
+    let request = std.bytes.Bytes.new()
+    request.push_str("$method $target HTTP/1.1\r\nHost: pulo\r\nConnection: close\r\n")
+    if method == "POST" {
+        request.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    }
+    request.push_str("\r\n")
+    request.push_str(body)
+
+    let sent: u64 = 0
+    while sent < request.len() {
+        match try std.os.send(fd, request.view_of()[sent..request.len()]) {
+            .Ok(n) => { sent += n }
+            .Err(e) => {
+                if e.code != EAGAIN && e.code != EINTR { fail unreachable_daemon(socket, e.code) }
+                if !wait_for(raw_fd, std.os.POLLOUT, deadline) { fail too_slow() }
+            }
+        }
+    }
+
+    let raw = std.bytes.Bytes.new()
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    loop {
+        if !wait_for(raw_fd, std.os.POLLIN, deadline) { fail too_slow() }
+        let n: u64 = match try std.os.recv(fd, mut part) {
+            .Ok(got) => got,
+            .Err(e) => {
+                if e.code == EAGAIN || e.code == EINTR { continue }
+                fail Failed { message: "Lost the connection to the Pulo daemon (errno ${e.code}). Check with workspace_info before repeating the request." }
+            }
+        }
+        raw.push_bytes(part[0..n])
+        if raw.len() > MAX_RESPONSE_BYTES {
+            fail Failed { message: "The Pulo daemon's answer is larger than 4 MiB. Ask for less, for example fewer log lines." }
+        }
+        match parse_response(raw.view_of(), n == 0) {
+            .More => {}
+            .Done(reply) => { return move reply }
+            .Bad => { fail Failed { message: "The Pulo daemon sent a broken or incomplete HTTP response." } }
+        }
+    }
+}

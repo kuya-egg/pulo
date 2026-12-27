@@ -9,7 +9,8 @@
 | 5 | Reset | **Pass** |
 | 6 | Memory | **Pass**, with one part estimated |
 | 7 | Window | **Pass**, but it uses more memory than we want |
-| 8–9 | Processes, Plumbing | Not started |
+| 8 | Processes | **Pass** |
+| 9 | Plumbing | **Pass**, except that Claude Code using the tools by itself still has to be seen |
 
 ## 1. Boot
 
@@ -152,3 +153,48 @@ Not checked yet: VoiceOver, light mode, and clicking by hand in an automated tes
 
 - **Measure text with the real font.** Blood's `OutlineText` only estimates widths, and cut words short in the first pictures. `step_host_with` measures properly.
 - **Look at pictures of every state.** The tests passed while the text was cut off.
+
+## 8. Processes
+
+`spike/daemon` starts programs for agents, tracks every listening port on the Mac, and stops what an agent leaves behind. `spike/daemon/test.py` checks it:
+
+| Case | What it shows |
+| --- | --- |
+| stop | A program that ignores being asked is forced to stop after 3 s, with its children. Other programs carry on. |
+| agent_leaves | Everything is stopped once the last agent has been gone for the waiting time, including a server it started without telling Pulo. Coming back in time cancels that. Other workspaces and programs outside are left alone. |
+| agent_crashes | The same when the agent is killed instead of leaving |
+| daemon_crashes | Programs keep running when the daemon is killed, and the next daemon can still stop them. If a process ID now belongs to another program, that program is left alone. |
+
+How it works:
+
+- **An agent is an open connection.** The Mac closes it however the agent ends, so a crash looks the same as leaving.
+- **Programs wait at a gate.** Each one is written down before it's allowed to run, so a crash can't leave one that nobody knows about.
+- **An ID is only trusted with its start time,** because the Mac reuses IDs.
+
+## 9. Plumbing
+
+| Part | Result |
+| --- | --- |
+| JSON over a private socket | Ten connected clients are all answered. Only your user can open the socket or its folder. |
+| Records in SQLite, written by Blood's own `bsqlite` | The daemon was killed 12 times while saving. Apple's `sqlite3` found the file healthy every time, and none of the programs it had started (50–62 per run) was lost. |
+| MCP server | All 16 checks in `spike/mcp/test.py` pass, and `with_daemon.py` runs it with the real daemon |
+| Claude Code | Connects and lists the five tools. It hasn't used them by itself yet, because the login on the test Mac had expired. |
+
+To finish the last one, sign in with `claude auth login` and run `spike/mcp/with_daemon.py --claude`.
+
+### Known gaps
+
+- Killing the daemon isn't the same as a power cut, which hasn't been tested.
+- When a workspace is stopped, any program holding a port from inside its folder is stopped, including one you started there yourself. The app should show this clearly.
+- The MCP server handles one request at a time, so a stuck one can hold up the next for 10 s.
+- Nothing starts the daemon again if it crashes. That comes with M2.
+
+### What we learned
+
+- **Rules live in the database, not in memory.** The daemon opens its records for each change, so there is nothing to lose.
+- **Blood's `http.Handler` can't use files or processes.** An `http.App` layer can.
+- **`mcp.stdio.Runner` waits for input and nothing else.** To hold a second connection, the server reads its own input with `mcp.LineFramer`.
+
+## Where M0 stands
+
+The engine, the reset, the window and the daemon all work in Blood, with no C or Rust. One VM per agent is affordable. The two things to keep an eye on are the window's memory and how many images need something our small kernel doesn't have.

@@ -1,0 +1,110 @@
+/// Everything the daemon knows, in one SQLite file. Nothing that matters is kept only in memory, so
+/// the daemon can be killed at any moment and the next one carries on.
+namespace pulo_daemon
+
+struct Workspace {
+    name: str
+    dir: str
+    /// Agents connected right now.
+    agents: i64
+    /// When the last agent left, in ms; 0 while one is here, or if none ever came.
+    idle_since: i64
+}
+
+struct Process {
+    id: i64
+    workspace: str
+    command: str
+    /// Also its process group. 0 until it has been started.
+    pid: i64
+    /// When it started, in microseconds. IDs get reused, so an ID alone proves nothing.
+    started: i64
+    port: i64
+    /// `running`, `stopping` or `exited`
+    status: str
+    /// When to stop asking nicely, in ms.
+    kill_at: i64
+    /// A program Pulo found in the workspace but didn't start, so it isn't a process group of ours.
+    found: bool
+}
+
+const SCHEMA: [str; 2] = [
+    "CREATE TABLE IF NOT EXISTS workspaces (name TEXT PRIMARY KEY, dir TEXT NOT NULL, agents INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS processes (id INTEGER PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(name), command TEXT NOT NULL, pid INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0, port INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, kill_at INTEGER NOT NULL DEFAULT 0, found INTEGER NOT NULL DEFAULT 0)",
+]
+
+fn num(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+fn open(home: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$home/state.db")?
+    let _ = db.exec("PRAGMA foreign_keys = ON") catch { e => { bsqlite.Database.close(move db); fail e } }
+    db
+}
+
+/// Runs one statement and returns how many rows it changed.
+fn change(home: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    db.exec_params(sql, params)?
+}
+
+fn prepare_store(home: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    for sql in SCHEMA { let _ = db.exec(sql)? }
+}
+
+fn int_at(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { if rows.cell(row, col) is .Some(.Int(n)) { n } else { 0 } }
+fn text_at(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(.Text(b)) { std.text.from_utf8_slice(b.view_of()) ?? "" } else { "" }
+}
+
+fn workspaces(home: str) -> Vec<Workspace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT name, dir, agents, idle_since FROM workspaces ORDER BY name")?
+    let out: Vec<Workspace> = []
+    for i in 0..rows.len() {
+        out.push(Workspace { name: text_at(rows, i, 0), dir: text_at(rows, i, 1), agents: int_at(rows, i, 2), idle_since: int_at(rows, i, 3) })
+    }
+    out
+}
+
+fn workspace(home: str, name: str) -> Option<Workspace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for w in move workspaces(home)? { if w.name == name { return .Some(move w) } }
+    .None
+}
+
+/// Processes that haven't exited, or every one of `name`'s.
+fn processes(home: str, name: Option<str>) -> Vec<Process> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let columns = "SELECT id, workspace, command, pid, started, port, status, kill_at, found FROM processes"
+    let rows = match name {
+        .Some(n) => db.query_params("$columns WHERE workspace = ? ORDER BY id", [text(n)])?
+        .None => db.query("$columns WHERE status <> 'exited' ORDER BY id")?
+    }
+    let out: Vec<Process> = []
+    for i in 0..rows.len() {
+        out.push(Process {
+            id: int_at(rows, i, 0), workspace: text_at(rows, i, 1), command: text_at(rows, i, 2), pid: int_at(rows, i, 3)
+            started: int_at(rows, i, 4), port: int_at(rows, i, 5), status: text_at(rows, i, 6), kill_at: int_at(rows, i, 7), found: int_at(rows, i, 8) != 0
+        })
+    }
+    out
+}
+
+/// Adds a process and returns its number.
+fn add_process(home: str, workspace: str, command: str, pid: i64, started: i64, port: i64, status: str, kill_at: i64, found: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let next = db.query("SELECT coalesce(max(id), 0) + 1 FROM processes")?
+    let id = int_at(next, 0, 0)
+    let _ = db.exec_params(
+        "INSERT INTO processes (id, workspace, command, pid, started, port, status, kill_at, found) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [num(id), text(workspace), text(command), num(pid), num(started), num(port), text(status), num(kill_at), num(if found { 1 } else { 0 })],
+    )?
+    id
+}

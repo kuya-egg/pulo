@@ -1,0 +1,9 @@
+Package {
+    name: "pulo_mcp"
+    entry: "pulo_mcp.main"
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    ffi: Ffi { symbols: ["poll", "read"] }
+}

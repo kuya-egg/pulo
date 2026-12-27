@@ -1,0 +1,27 @@
+/// The C calls std has no wrapper for on a raw descriptor. Neither is variadic.
+namespace pulo_mcp
+
+const EINTR: i32 = 4
+const EAGAIN: i32 = 35
+
+/// The C library's `struct pollfd`. A negative `fd` is ignored by `poll`.
+@repr(C) @derive(Copy)
+pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern service Posix {
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+}
+
+/// Waits until `fd` reports one of `events` or `deadline_ns` passes. False means the time ran out.
+fn wait_for(fd: i32, events: i16, deadline_ns: u64) -> bool needs { Posix } {
+    while true {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let ms = std.num.min((deadline_ns - now) / 1_000_000 + 1, 60_000)
+        let fds: Vec<PollFd> = [PollFd { fd: fd, events: events, revents: 0 }]
+        let n = Posix.poll(mut fds, 1, ms.to_i32()) catch { std.os.Errno { .. } => 0i32 }
+        if n > 0 { return true }
+    }
+    false
+}

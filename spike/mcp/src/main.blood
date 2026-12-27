@@ -1,0 +1,108 @@
+/// pulo_mcp HOME_DIR WORKSPACE: the MCP server an agent talks to, over stdio.
+namespace pulo_mcp
+
+/// How long `poll` sleeps when nothing happens, which bounds how late a retry can be.
+const IDLE_MS: i32 = 250
+
+struct Server {
+    session: mcp.Session
+    out: mcp.stdio.Runner
+    presence: Presence
+    daemon: Daemon
+}
+
+/// Whether `name` can go both on the presence line and into a request path as it is.
+pub fn valid_workspace(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) {
+        if b <= 32 || b == 127 || b == '/' || b == '?' || b == '#' || b == '%' { return false }
+    }
+    true
+}
+
+/// Answers one JSON-RPC line. False once stdout is gone.
+fn serve_line(mut s: Server, line: [u8]) -> bool needs { Posix, std.os.Libc, std.sys.Stdio } fails { mcp.stdio.Error } {
+    if s.session.feed(line) is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                s.presence.ensure()
+                let result = call_tool(s.daemon, call)
+                let _ = s.session.reply_tool(call.id, move result)
+            }
+            _ => {}
+        }
+    }
+    s.out.flush(mut s.session)?
+}
+
+/// Serves until stdin ends or stdout breaks, keeping the agent registered in between.
+fn serve(mut s: Server) needs { Posix, std.os.Libc, std.sys.Stdio } fails { mcp.stdio.Error, mcp.Error, std.sys.IoError } {
+    let framer = mcp.LineFramer.new(s.session.max_message_bytes())?
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    s.presence.ensure()
+    while true {
+        s.presence.tick()
+        let fds: Vec<PollFd> = [
+            PollFd { fd: 0, events: std.os.POLLIN, revents: 0 },
+            PollFd { fd: s.presence.watch(), events: std.os.POLLIN, revents: 0 },
+        ]
+        let ready = Posix.poll(mut fds, 2, IDLE_MS) catch { std.os.Errno { .. } => 0i32 }
+        if ready <= 0 { continue }
+        if fds[1].revents != 0 { hear(mut s.presence) }
+        if fds[0].revents == 0 { continue }
+
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, 65536)? == 0 { break }
+        let at: u64 = 0
+        while at < chunk.len() {
+            match framer.feed(chunk.view_of()[at..chunk.len()], mut line) {
+                .Line(consumed) => {
+                    at += consumed
+                    if !serve_line(mut s, line.view_of())? { return }
+                }
+                .TooLong(consumed) => {
+                    at += consumed
+                    s.session.reject_oversized()
+                    if !s.out.flush(mut s.session)? { return }
+                }
+                .NeedMore => { break }
+            }
+        }
+    }
+    if framer.finish_into(mut line) is .Line {
+        let _ = serve_line(mut s, line.view_of())?
+    }
+}
+
+fn new_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("pulo", "0.1.0")
+    config.instructions = .Some(INSTRUCTIONS.clone())
+    mcp.Session.new(move config, catalog()?)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let args = std.os.args()
+        if args.len() != 2 || args[0].is_empty() || !valid_workspace(args[1]) {
+            std.sys.Stdio.eprintln("usage: pulo_mcp HOME_DIR WORKSPACE (no spaces, /, ?, # or % in WORKSPACE)")
+            return 2
+        }
+        // A daemon or client that hangs up must not end us through SIGPIPE.
+        std.sys.Process.ignore_sigpipe()
+        try {
+            let server = Server {
+                session: new_session()?,
+                out: mcp.stdio.Runner.new(),
+                presence: Presence.new(std.path.join(args[0], "agents.sock"), args[1].clone()),
+                daemon: Daemon.new(std.path.join(args[0], "pulo.sock"), args[1]),
+            }
+            serve(mut server)?
+            0
+        } catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("pulo_mcp: $message"); 1 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("pulo_mcp: $message"); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("pulo_mcp: stdin: ${kind.message()}"); 1 }
+        }
+    }
+}

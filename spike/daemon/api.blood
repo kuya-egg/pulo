@@ -1,0 +1,156 @@
+/// The daemon's HTTP API.
+namespace pulo_daemon
+
+@derive(std.Json) struct Problem { code: str, message: str, hint: str }
+@derive(std.Json) struct Failure { error: Problem }
+@derive(std.Json) struct Status { version: str, pid: i64 }
+@derive(std.Json) struct PortList { ports: Vec<Port> }
+@derive(std.Json) struct Lines { lines: Vec<str> }
+@derive(std.Json) struct Shown { id: i64, command: str, pid: i64, port: i64, status: str }
+@derive(std.Json) struct WorkspaceShown { name: str, dir: str, agents: i64, processes: Vec<Shown> }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct NewWorkspace { name: str, dir: str }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct NewProcess { command: str }
+
+const MAX_LOG_BYTES: u64 = 1048576
+
+fn problem(status: u16, code: str, message: str, hint: str) -> http.Response {
+    http.Response.json(status, Failure { error: Problem { code: code.clone(), message: message.clone(), hint: hint.clone() } })
+}
+
+fn shown(p: Process) -> Shown { Shown { id: p.id, command: p.command.clone(), pid: p.pid, port: p.port, status: p.status.clone() } }
+
+/// `[a-z][a-z0-9-]{0,30}`
+fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 31 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = b >= 97 && b <= 122
+        if !letter && (i == 0 || !((b >= 48 && b <= 57) || b == 45)) { return false }
+    }
+    true
+}
+
+/// The number after `lines=`, from 1 to 500; 100 when it isn't given.
+fn wanted_lines(query: str) -> Option<u64> {
+    for part in query.split("&") {
+        if part.starts_with("lines=") {
+            let n = std.num.parse_u64(part[6..part.len()]) ?? 0
+            return if n >= 1 && n <= 500 { .Some(n) } else { .None }
+        }
+    }
+    .Some(100)
+}
+
+/// The last lines of a log, reading no more than its last megabyte.
+fn last_lines(path: str, want: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return [] } }
+    defer std.os.close_quiet(move fd)
+    let size = fd.lseek(0, 2) ?? 0
+    let from = if size > MAX_LOG_BYTES { size - MAX_LOG_BYTES } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(size - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    // Programs can print anything; show what isn't plain text as "?".
+    let clean = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { let b = buf[i]; clean.push_byte(if b == 9 || b == 10 || (b >= 32 && b < 127) { b } else { 63 }) }
+    let all = (clean.to_str() ?? "").lines()
+    let skip = if all.len() > want { all.len() - want } else { 0 }
+    all.slice(skip, all.len())
+}
+
+service Home { fn path() -> str; fn first_port() -> i64; }
+layer HomeAt(at: str, first: i64): Home {
+    fn path() -> str { at.clone() }
+    fn first_port() -> i64 { first }
+}
+
+layer Api: http.App needs { Home, Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/status", 0)?
+        b.add(.Get, "/v1/ports", 1)?
+        b.add(.Post, "/v1/workspaces", 2)?
+        b.add(.Get, "/v1/workspaces/{w}", 3)?
+        b.add(.Post, "/v1/workspaces/{w}/run", 4)?
+        b.add(.Post, "/v1/workspaces/{w}/stop", 5)?
+        b.add(.Get, "/v1/workspaces/{w}/processes/{id}/log", 6)?
+        b.add(.Post, "/v1/workspaces/{w}/processes/{id}/stop", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        answer(Home.path(), Home.first_port(), req) catch {
+            std.NotFound { .. } => problem(500, "step_failed", "The program could not be started.", "Check that the workspace folder still exists.")
+            std.sys.IoError { .. } => problem(500, "internal", "A file or program could not be used.", "Try again.")
+            e => {
+                std.sys.Stdio.eprintln("records: $e")
+                problem(500, "internal", "Pulo's records could not be read or saved.", "Check that the disk isn't full.")
+            }
+        }
+    }
+}
+
+fn answer(home: str, first_port: i64, req: http.Request) -> http.Response
+    needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.NotFound, std.sys.IoError } {
+    if http.unmatched_response(req) is .Some(_) {
+        return problem(404, "not_found", "There is nothing at this address.", "See docs/api.md for what Pulo offers.")
+    }
+    match req.route_id {
+        0 => { return http.Response.json(200, Status { version: "0.0.1", pid: Posix.getpid().to_i64() }) }
+        1 => { return http.Response.json(200, PortList { ports: list_ports(home)? }) }
+        2 => {
+            let body = std.json.decode_bytes<NewWorkspace>(req.body_bytes()) catch { std.json.Bad { .. } => { return bad_body("{\"name\": \"agent-1\", \"dir\": \"/path\"}") } }
+            if !is_name(body.name) { return problem(422, "invalid_name", "\"${body.name}\" can't be a workspace name.", "Use up to 31 lower-case letters, digits and dashes, starting with a letter.") }
+            if !body.dir.starts_with("/") || !(std.sys.Fs.exists(body.dir) ?? false) { return problem(422, "not_found", "The folder ${body.dir} doesn't exist.", "Give the full path of a folder.") }
+            if workspace(home, body.name)? is .Some(_) { return problem(409, "name_taken", "${body.name} already exists.", "Pick another name.") }
+            // The Mac may know the folder by another name (/tmp is /private/tmp); programs report the real one.
+            let real = real_path(body.dir)?
+            let _ = change(home, "INSERT INTO workspaces (name, dir) VALUES (?, ?)", [text(body.name), text(real)])?
+            return http.Response.json(201, WorkspaceShown { name: body.name.clone(), dir: move real, agents: 0, processes: [] })
+        }
+        _ => {}
+    }
+    let name = req.param(0) ?? ""
+    let .Some(w) = workspace(home, name)? else {
+        return problem(404, "not_found", "There is no workspace called \"$name\".", "Check the name.")
+    }
+    let all = processes(home, .Some(w.name.clone()))?
+    match req.route_id {
+        3 => { return http.Response.json(200, WorkspaceShown { name: w.name.clone(), dir: w.dir.clone(), agents: w.agents, processes: all.map { p => shown(p) } }) }
+        4 => {
+            let body = std.json.decode_bytes<NewProcess>(req.body_bytes()) catch { std.json.Bad { .. } => { return bad_body("{\"command\": \"npm run dev\"}") } }
+            if body.command.trim().is_empty() || body.command.contains("\0") { return bad_body("{\"command\": \"npm run dev\"}") }
+            return http.Response.json(201, shown(start(home, w, body.command, first_port)?))
+        }
+        5 => {
+            stop_all(home, w)?
+            let after = processes(home, .Some(w.name.clone()))?
+            return http.Response.json(200, WorkspaceShown { name: w.name.clone(), dir: w.dir.clone(), agents: w.agents, processes: after.map { p => shown(p) } })
+        }
+        _ => {}
+    }
+    let id = std.num.parse_i64(req.param(1) ?? "") ?? 0
+    for p in all {
+        if p.id != id { continue }
+        if req.route_id == 7 {
+            ask_to_stop(home, p, now_ms())?
+            let after = shown(p)
+            if after.status == "running" { after.status = "stopping" }
+            return http.Response.json(200, after)
+        }
+        let .Some(want) = wanted_lines(std.text.from_utf8_slice(req.query()) ?? "") else {
+            return problem(422, "invalid_request", "lines must be from 1 to 500.", "Leave it out to get 100.")
+        }
+        return http.Response.json(200, Lines { lines: last_lines(log_path(home, p.id), want) })
+    }
+    problem(404, "not_found", "${w.name} has no program number ${req.param(1) ?? ""}.", "List the workspace to see its programs.")
+}
+
+fn bad_body(like: str) -> http.Response { problem(422, "invalid_request", "The request isn't what was expected.", "Send JSON like $like.") }
+
+test "workspace names" {
+    for good in ["a", "agent-1", "abcdefghijklmnopqrstuvwxyz-0123"] { assert is_name(good) }
+    for bad in ["", "1a", "-a", "A", "a b", "a/b", "..", "a.b", "abcdefghijklmnopqrstuvwxyz-01234", "é"] { assert !is_name(bad) }
+}
+
+test "how many log lines" {
+    assert wanted_lines("") == .Some(100) && wanted_lines("lines=7") == .Some(7) && wanted_lines("x=1&lines=500") == .Some(500)
+    assert wanted_lines("lines=0") == .None && wanted_lines("lines=501") == .None && wanted_lines("lines=x") == .None && wanted_lines("lines=-1") == .None
+}

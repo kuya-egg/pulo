@@ -39,6 +39,8 @@ spike/boot/test.sh       # boots the kernel with our own program inside
 spike/postgres/test.sh   # runs real Postgres and tries to break out of its container
 spike/reset/demo.py      # three agents, one wrecked database, one half-second restore
 spike/window/start.py    # the same three agents in a window
+spike/daemon/test.py     # cleans up after agents, even when Pulo itself is killed
+spike/mcp/with_daemon.py # an agent using Pulo's tools
 ```
 
 ## Licence

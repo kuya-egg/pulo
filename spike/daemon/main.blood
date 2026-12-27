@@ -1,0 +1,151 @@
+/// pulo_daemon HOME GRACE_MS [FIRST_PORT]
+///
+/// Serves HOME/pulo.sock, and keeps track of agents on HOME/agents.sock. When the last agent of a
+/// workspace has been gone for GRACE_MS, everything it left running is stopped.
+namespace pulo_daemon
+
+/// An agent's open connection. It ends when the agent does, however that happens.
+struct Agent { fd: i32, workspace: str, heard: std.bytes.Bytes }
+
+/// Stops what Pulo started in a workspace, and anything else holding a port from inside its folder.
+fn stop_all(home: str, w: Workspace) needs { Posix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    let now = now_ms()
+    for p in processes(home, .Some(w.name.clone()))? { ask_to_stop(home, p, now)? }
+    for port in list_ports(home)? {
+        if port.managed || port.workspace != w.name { continue }
+        if (processes(home, .Some(w.name.clone()))?.any { p => p.pid == port.pid && p.status != "exited" }) { continue }
+        let .Some(seen) = look(port.pid) else { continue }
+        let id = add_process(home, w.name, "${port.program} (not started by Pulo)", port.pid, seen.started, port.port, "stopping", now + STOP_MS, true)?
+        signal(Process { id: id, workspace: "", command: "", pid: port.pid, started: seen.started, port: 0, status: "stopping", kill_at: 0, found: true }, SIGTERM)
+    }
+}
+
+/// Notes the programs that have ended, and ends the ones that ignored being asked.
+fn check_processes(home: str) needs { Posix, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let status: Vec<i32> = [0]
+    while Posix.waitpid(-1, mut status, 1) > 0 {}
+    let now = now_ms()
+    for p in processes(home, .None)? {
+        if members(p).is_empty() {
+            let _ = change(home, "UPDATE processes SET status = 'exited' WHERE id = ?", [num(p.id)])?
+        } else if p.status == "stopping" && now >= p.kill_at {
+            signal(p, SIGKILL)
+        }
+    }
+}
+
+/// Stops the workspaces whose agents have been gone long enough.
+fn check_workspaces(home: str, grace: i64) needs { Posix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    for w in workspaces(home)? {
+        if w.agents == 0 && w.idle_since > 0 && now_ms() - w.idle_since >= grace {
+            stop_all(home, w)?
+            let _ = change(home, "UPDATE workspaces SET idle_since = 0 WHERE name = ?", [text(w.name)])?
+        }
+    }
+}
+
+fn ready(fd: i32) -> bool needs { Posix } {
+    let fds: Vec<PollFd> = [PollFd { fd: fd, events: 1, revents: 0 }]
+    (Posix.poll(mut fds, 1, 0) catch { std.os.Errno { .. } => 0i32 }) > 0
+}
+
+fn say(fd: i32, line: str) needs { Posix } { let _ = Posix.write(fd, std.bytes.of_str(line)) catch { std.os.Errno { .. } => 0i64 } }
+
+/// Lets agents in, and notices when they go.
+fn check_agents(home: str, listener: i32, mut agents: Vec<Agent>) needs { Posix, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    while ready(listener) {
+        let fd = Posix.accept(listener, .None, .None) catch { std.os.Errno { .. } => { break } }
+        agents.push(Agent { fd: fd, workspace: "", heard: std.bytes.Bytes.new() })
+    }
+    let part: Vec<u8> = Vec.filled<u8>(64, 0)
+    let i = agents.len()
+    while i > 0 {
+        i -= 1
+        if !ready(agents[i].fd) { continue }
+        let n = Posix.read(agents[i].fd, mut part) catch { std.os.Errno { .. } => 0i64 }
+        let keep = n > 0
+        if keep && agents[i].workspace.is_empty() {
+            agents[i].heard.push_bytes(part[0..n.to_u64()])
+            let line = std.text.from_utf8_slice(agents[i].heard.view_of()) ?? "?"
+            if line.ends_with("\n") {
+                let name = line.trim().clone()
+                if workspace(home, name)? is .Some(_) {
+                    let _ = change(home, "UPDATE workspaces SET agents = agents + 1, idle_since = 0 WHERE name = ?", [text(name)])?
+                    agents[i].workspace = move name
+                    say(agents[i].fd, "ok\n")
+                } else {
+                    say(agents[i].fd, "error no such workspace\n")
+                    keep = false
+                }
+            } else if agents[i].heard.len() > 64 { keep = false }
+        }
+        if !keep {
+            let _ = Posix.close(agents[i].fd)
+            if !agents[i].workspace.is_empty() {
+                let _ = change(home, "UPDATE workspaces SET agents = agents - 1, idle_since = CASE WHEN agents = 1 THEN ? ELSE 0 END WHERE name = ?", [num(now_ms()), text(agents[i].workspace)])?
+            }
+            let _ = try agents.swap_remove(i)
+        }
+    }
+}
+
+/// Opens a private socket, replacing one left behind by a daemon that is gone.
+fn listen(path: str) -> std.os.Fd needs { Posix, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    match try std.os.unix_connect(path) {
+        .Ok(fd) => { std.os.close_quiet(move fd); fail std.os.Errno { code: 48 } }
+        .Err(_) => {}
+    }
+    provide { std.mem.Arena } { let _ = Posix.unlink(std.ffi.CStr.from_str(path)?) }
+    std.os.unix_listen_with_mode(path, 64, 384)?
+}
+
+fn run(home: str, grace: i64)
+    needs { http.App, Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { bsqlite.Error, http.RouteConflict, std.Malformed, std.os.Errno, std.sys.IoError } {
+    // Private before anything is put in it.
+    std.sys.Fs.make_dir_all("$home/logs")?
+    provide { std.mem.Arena } { let _ = Posix.chmod(std.ffi.CStr.from_str(home)?, 448)? }
+    let api = listen("$home/pulo.sock")?
+    defer std.os.close_quiet(move api)
+    let presence = listen("$home/agents.sock")?
+    defer std.os.close_quiet(move presence)
+    prepare_store(home)?
+    // Agents from before are only here again once they reconnect; until then their time is running.
+    let _ = change(home, "UPDATE workspaces SET agents = 0, idle_since = ? WHERE agents > 0", [num(now_ms())])?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("ready")
+    let agents: Vec<Agent> = []
+    let door = presence.borrow().raw_fd()
+    http.serve_on_signals(api, signals, http.ServeOptions { tick_ms: .Some(100) }, { _ =>
+        try {
+            check_agents(home, door, mut agents)?
+            check_processes(home)?
+            check_workspaces(home, grace)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not look at the Mac's ports; trying again")
+            e => std.sys.Stdio.eprintln("could not save: $e; trying again")
+        }
+        .Continue
+    })?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let a = std.os.args()
+        if a.len() != 2 && a.len() != 3 { std.sys.Stdio.eprintln("usage: pulo_daemon HOME GRACE_MS [FIRST_PORT]"); return 2 }
+        let grace = std.num.parse_i64(a[1]) ?? 600_000
+        std.sys.Process.ignore_sigpipe()
+        let first = if a.len() == 3 { std.num.parse_i64(a[2]) ?? 41000 } else { 41000 }
+        provide { HomeAt(a[0].clone(), first) } {
+            provide { Api } {
+                run(a[0], grace) catch {
+                    std.os.Errno { code } => { std.sys.Stdio.eprintln(if code == 48 { "Pulo is already running" } else { "errno $code" }); return 1 }
+                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a file could not be used"); return 1 }
+                    _ => { std.sys.Stdio.eprintln("Pulo's records could not be opened"); return 1 }
+                }
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,157 @@
+/// Starting, finding and stopping programs on the Mac.
+namespace pulo_daemon
+
+/// How long a program gets to finish after being asked to.
+const STOP_MS: i64 = 3000
+const PORTS: i64 = 1000
+
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern service Posix {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn close(fd: i32) -> i32 = "close"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    /// macOS `libproc`. Sizes are in bytes, and so is what `proc_pidinfo` returns: 0 when there's no such process.
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn proc_listpgrppids(group: i32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listpgrppids"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn realpath(path: std.ffi.CStr, @ptr mut into: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+@derive(Copy) struct Seen { started: i64, group: i64 }
+
+fn le(b: Vec<u8>, at: u64, bytes: u64) -> i64 {
+    let n: i64 = 0
+    for i in 0..bytes { n = n * 256 + b[at + bytes - 1 - i].to_i64() }
+    n
+}
+
+/// When a process started, and its group. `.None` when it's gone or a zombie.
+fn look(pid: i64) -> Option<Seen> needs { Posix } {
+    if pid <= 0 { return .None }
+    let b: Vec<u8> = Vec.filled<u8>(136, 0) // struct proc_bsdinfo
+    if Posix.proc_pidinfo(pid.to_i32(), 3, 0, mut b, 136) != 136 { return .None }
+    if le(b, 4, 4) == 5 { return .None } // SZOMB
+    .Some(Seen { started: le(b, 120, 8) * 1_000_000 + le(b, 128, 8), group: le(b, 100, 4) })
+}
+
+/// The folder a process is working in, or "".
+fn folder_of(pid: i64) -> str needs { Posix } {
+    let b: Vec<u8> = Vec.filled<u8>(2352, 0) // struct proc_vnodepathinfo
+    if Posix.proc_pidinfo(pid.to_i32(), 9, 0, mut b, 2352) != 2352 { return "" }
+    let end: u64 = 152
+    while end < 1176 && b[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(b[152..end]) ?? ""
+}
+
+/// The one true name of a folder: `/tmp/x` is really `/private/tmp/x`, and that's what programs report.
+fn real_path(path: str) -> str needs { Posix } fails { std.NotFound } {
+    let b: Vec<u8> = Vec.filled<u8>(1025, 0)
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => { fail std.NotFound {} } }
+        if Posix.realpath(c, mut b) is .None { fail std.NotFound {} }
+    }
+    let end: u64 = 0
+    while b[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(b[0..end]) catch { std.Malformed { .. } => { fail std.NotFound {} } }
+}
+
+fn is_inside(folder: str, dir: str) -> bool { folder == dir || folder.starts_with("$dir/") }
+
+/// The living members of a process we recorded, oldest check first: its start time must match, or,
+/// once its first process has gone, the rest of the group must be younger than it was.
+fn members(p: Process) -> Vec<i64> needs { Posix } {
+    let out: Vec<i64> = []
+    if p.pid <= 0 { return out }
+    if look(p.pid) is .Some(first) {
+        if first.started != p.started { return out }
+        if p.found { return [p.pid] }
+    } else if p.found {
+        return out
+    }
+    let ids: Vec<i32> = Vec.filled<i32>(1024, 0)
+    let n = Posix.proc_listpgrppids(p.pid.to_i32(), mut ids, 4096)
+    for i in 0..std.num.clamp(n.to_i64(), 0, 1024).to_u64() {
+        let id = ids[i].to_i64()
+        if look(id) is .Some(s) && s.group == p.pid && s.started >= p.started { out.push(id) }
+    }
+    out
+}
+
+/// Signals a program and everything it started, but only while it is certainly still ours.
+fn signal(p: Process, sig: i32) needs { Posix } {
+    if members(p).is_empty() { return }
+    let target = if p.found { p.pid } else { 0 - p.pid }
+    let _ = Posix.kill(target.to_i32(), sig) catch { std.os.Errno { .. } => 0i32 }
+}
+
+fn ask_to_stop(home: str, p: Process, now: i64) needs { Posix, std.sys.Fs } fails { bsqlite.Error } {
+    if p.status != "running" { return }
+    let _ = change(home, "UPDATE processes SET status = 'stopping', kill_at = ? WHERE id = ?", [num(now + STOP_MS), num(p.id)])?
+    signal(p, SIGTERM)
+}
+
+/// A port nothing uses and no program has been promised.
+fn free_port(taken: Vec<Process>, first: i64) -> Option<i64> needs { std.os.Libc } {
+    for port in first..first + PORTS {
+        if (taken.any { p => p.port == port }) { continue }
+        let quick = std.os.Timespec { sec: 0, nsec: 100_000_000 }
+        let busy = false
+        for addr in [std.sys.SocketAddr.localhost(port.to_u16()), std.sys.SocketAddr.localhost_v6(port.to_u16())] {
+            match try std.os.tcp_connect_addr(addr, .Some(quick)) {
+                .Ok(fd) => { std.os.close_quiet(move fd); busy = true }
+                .Err(_) => {}
+            }
+        }
+        if !busy { return .Some(port) }
+    }
+    .None
+}
+
+/// Starts `command` in its own process group, with its output in a file.
+///
+/// It waits at a gate until it has been written down. If the daemon dies first, the gate closes and
+/// the program never runs, so there is never one that nobody knows about.
+fn start(home: str, w: Workspace, command: str, first_port: i64) -> Process
+    needs { Posix, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.NotFound } {
+    let .Some(port) = free_port(processes(home, .None)?, first_port) else { fail std.NotFound {} }
+    let id = add_process(home, w.name, command, 0, 0, port, "running", 0, false)?
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "read -r go && [ \"$$go\" = go ] && exec /bin/sh -c \"$$1\" </dev/null", "sh", command.clone()] { cmd.args.push(a.clone()) }
+    cmd.cwd = w.dir.clone()
+    let env: Vec<str> = ["PORT=$port", "PULO_WORKSPACE=${w.name}"]
+    for name in ["PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    cmd.env = .Some(move env)
+    let log = std.sys.Stream.File { path: log_path(home, id), append: true }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => {
+            let _ = change(home, "UPDATE processes SET status = 'exited' WHERE id = ?", [num(id)])?
+            fail std.NotFound {}
+        }
+    }
+    let pid = child.pid().to_i64()
+    let started = if look(pid) is .Some(s) { s.started } else { 0 }
+    let saved = try change(home, "UPDATE processes SET pid = ?, started = ? WHERE id = ?", [num(pid), num(started), num(id)])
+    // If this can't be sent, the gate closes and the program is soon noted as exited.
+    if saved is .Ok(_) { let _ = child.write_all(b"go\n") catch { std.sys.IoError { .. } => () } }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+    if saved is .Err(e) { fail e }
+    Process { id: id, workspace: w.name.clone(), command: command.clone(), pid: pid, started: started, port: port, status: "running", kill_at: 0, found: false }
+}
+
+fn log_path(home: str, id: i64) -> str { "$home/logs/$id.log" }
