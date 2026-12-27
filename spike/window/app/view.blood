@@ -1,0 +1,164 @@
+/// How the window looks: black and white, one accent for "healthy", and red only for trouble.
+namespace window
+
+const BG: u32 = 0x0c0c0d
+const SIDE: u32 = 0x131315
+const RAISED: u32 = 0x1f1f22
+const LINE: u32 = 0x29292d
+const TEXT: u32 = 0xf5f5f6
+const MUTED: u32 = 0xa3a3aa
+/// For buttons that can't be used right now.
+const FAINT: u32 = 0x77777f
+const LAGOON: u32 = 0x4fd1b0
+const TROUBLE: u32 = 0xff8a7a
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn ink(size: f32, face: u8, color: u32) -> ui.Style { ui.Style { font: ui.Font { size_pt: size, face: face, explicit_face: true, tabular_digits: true }, color: .Some(rgb(color)) } }
+
+@derive(Copy, Eq) enum Look { Main, Quiet, Trouble }
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, look: Look, enabled: bool, msg: Msg) {
+    let (bg, fg, line) = match look {
+        .Main => (rgb(TEXT), rgb(BG), rgb(TEXT))
+        .Quiet => (rgb(RAISED), rgb(TEXT), rgb(LINE))
+        .Trouble => (rgb(BG), rgb(TROUBLE), rgb(LINE))
+    }
+    let base = ui.Style {
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center }
+        bg: .Some(bg), color: .Some(fg), border_w: 1.0, border: .Some(line), radius: 7.0
+        pad: ui.Insets.xy(14.0, 7.0)
+    }
+    if enabled {
+        let st = v.style(ui.Style {
+            hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.10))
+            pressed_bg: .Some(ui.Color.over_srgb(bg, fg, 0.20))
+            focus_for: v.scope_id().child(key)
+            ..base
+        })
+        v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, msg)
+    } else {
+        let off = ui.Style { bg: .Some(rgb(BG)), border: .Some(rgb(LINE)), ..base }
+        v.row(key, ui.Box { style: v.style(off), w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text("label", label, v.style(ui.Style { font: base.font, color: .Some(rgb(FAINT)) }))
+        }
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, a: Agent) {
+    let (_, trouble) = status_text(a)
+    let busy = a.connected && (a.last.status == "starting" || a.last.status == "resetting")
+    let color = if trouble { TROUBLE } else if busy { MUTED } else { LAGOON }
+    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(color)), transition: .Inherit, animate: true }) })
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Up)
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Down)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Reset)
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)), ..ink(13.0, ui.FACE_REGULAR, TEXT) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        side(s, mut v)
+        v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) })
+        if s.agents.is_empty() { nobody(mut v) } else { detail(s, s.agents[s.chosen], mut v) }
+    }
+}
+
+fn side(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(SIDE)), pad: ui.Insets.all(10.0) })
+    v.col("side", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fill, gap: 2.0, style: panel }) { mut v =>
+        v.row("head", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 10.0) }) }) { mut v =>
+            v.text("title", "Agents", v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT)))
+        }
+        for i in 0..s.agents.len() {
+            let a = s.agents[i]
+            let on = i == s.chosen
+            let (status, trouble) = status_text(a)
+            let row = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 9.0), radius: 7.0
+                bg: .Some(rgb(if on { RAISED } else { SIDE }))
+                hover_bg: .Some(ui.Color.over_srgb(rgb(if on { RAISED } else { SIDE }), rgb(TEXT), 0.05))
+            })
+            v.row(a.name, ui.Box { style: row, gap: 10.0, align: .Center }) { mut v =>
+                v.on_click(.Choose(i))
+                v.describe(if on { ui.SELECTED } else { 0 }, status)
+                dot(mut v, a)
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("name", a.name, v.style(ink(13.0, ui.FACE_MEDIUM, TEXT)))
+                    v.text("status", status, v.style(ink(12.0, ui.FACE_REGULAR, if trouble { TROUBLE } else { MUTED })))
+                }
+            }
+        }
+    }
+}
+
+fn nobody(mut v: ui.View<Msg>) {
+    v.col("nobody", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.text("title", "No agents yet", v.style(ink(17.0, ui.FACE_SEMIBOLD, TEXT)))
+        v.text("how", "Run pulo new agent-1 in your project to make one.", v.style(ink(13.0, ui.FACE_REGULAR, MUTED)))
+    }
+}
+
+/// What to tell someone about the state they're looking at.
+fn sentence(a: Agent) -> str {
+    if !a.connected { return "Pulo lost contact with this agent. It will reconnect when it's back." }
+    match a.last.status {
+        "ready" => "The database is running and answering."
+        "damaged" => "The table pgbench_accounts was deleted. Reset brings back the original data."
+        "resetting" => "Putting back the original data. Other agents aren't affected."
+        "starting" => "Starting the database from a copy of the original."
+        _ => "The database stopped unexpectedly. Reset starts it again with the original data."
+    }
+}
+
+fn detail(s: State, a: Agent, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { pad: ui.Insets.xy(32.0, 28.0) })
+    v.col("detail", ui.Box { h: .Fill, style: page }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("name", a.name, v.style(ink(22.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.space()
+            button(mut v, "reset", "Reset", .Main, can_reset(a), .Reset)
+        }
+        v.spacer("s1", .Fill, .Fixed { pt: 8.0 })
+        let (_, trouble) = status_text(a)
+        v.text("sentence", sentence(a), v.style(ink(13.0, ui.FACE_REGULAR, if trouble { TROUBLE } else { MUTED })))
+        v.spacer("s2", .Fill, .Fixed { pt: 24.0 })
+        let known = a.last.port > 0
+        fact(mut v, "Address", if known { "127.0.0.1:${a.last.port}" } else { "–" })
+        fact(mut v, "Rows", if a.last.status == "damaged" { "0" } else if a.last.rows == 0 { "–" } else { grouped(a.last.rows) })
+        fact(mut v, "Queries answered", grouped(a.last.answered))
+        fact(mut v, "Queries failed", grouped(a.last.failed))
+        fact(mut v, "Last reset took", if a.last.reset_ms == 0 { "–" } else { seconds(a.last.reset_ms) })
+        v.spacer("s3", .Fill, .Fixed { pt: 28.0 })
+        v.text("recent", "Recent activity", v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT)))
+        v.spacer("s4", .Fill, .Fixed { pt: 8.0 })
+        if a.events.is_empty() {
+            v.text("quiet", "Nothing has happened since you opened this window.", v.style(ink(13.0, ui.FACE_REGULAR, MUTED)))
+        }
+        for i in 0..a.events.len() {
+            v.row_ix(i, ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) }) }) { mut v =>
+                v.text("what", a.events[i].text, v.style(ink(13.0, ui.FACE_REGULAR, TEXT)))
+                v.space()
+                v.text("when", ago(a.events[i].at_s, s.now_s), v.style(ink(13.0, ui.FACE_REGULAR, MUTED)))
+            }
+        }
+        v.col("fill", ui.Box { h: .Fill }) { mut v => v.spacer("s5", .Fill, .Fixed { pt: 1.0 }) }
+        v.row("demo", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("why", "Demo only: do what a careless agent might do.", v.style(ink(12.0, ui.FACE_REGULAR, MUTED)))
+            v.space()
+            button(mut v, "wreck", "Delete the table", .Trouble, can_wreck(a), .Wreck)
+        }
+    }
+}
+
+fn fact(mut v: ui.View<Msg>, name: str, value: str) {
+    v.col(name, ui.Box {}) { mut v =>
+        v.row("row", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 9.0) }) }) { mut v =>
+            v.text("name", name, v.style(ink(13.0, ui.FACE_REGULAR, MUTED)))
+            v.space()
+            v.text("value", value, v.style(ink(13.0, ui.FACE_MEDIUM, TEXT)))
+        }
+        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) })
+    }
+}

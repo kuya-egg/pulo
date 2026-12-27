@@ -1,0 +1,162 @@
+/// agent NAME PORT DIR KERNEL
+///
+/// Runs one Postgres VM from a copy of DIR/seed.disk. On the socket DIR/NAME.sock it sends a `Report`
+/// line several times a second, and takes the commands `reset` and `wreck`.
+namespace agent
+
+const TICK_MS: i32 = 200
+const TABLE: str = "pgbench_accounts"
+
+@derive(std.Json)
+struct Report {
+    name: str
+    port: u64
+    /// `starting`, `ready`, `damaged`, `resetting` or `stopped`
+    status: str
+    rows: u64
+    /// Queries answered since this program started, and those that failed while it should have been ready.
+    answered: u64
+    failed: u64
+    /// How long the last reset took, or 0.
+    reset_ms: u64
+    detail: str
+}
+
+struct Place { name: str, port: u64, dir: str, kernel: str }
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+priv extern service Posix {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+fn disk(p: Place) -> str { "${p.dir}/${p.name}.disk" }
+
+/// Puts a fresh copy of the seed disk in place, by a rename so there is never half a disk.
+fn copy_seed(p: Place) needs { Posix, std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let part = "${disk(p)}.part"
+        let _ = Posix.unlink(std.ffi.CStr.from_str(part)?)
+        let seed = std.sys.Fs.open("${p.dir}/seed.disk", .Read)?
+        defer std.os.close_quiet(move seed)
+        if !std.os.clone_file_fd_to_path(seed, part)? { fail std.os.Errno { code: 45 } }
+        let _ = Posix.rename(std.ffi.CStr.from_str(part)?, std.ffi.CStr.from_str(disk(p))?)?
+    }
+}
+
+fn start_vm(p: Place) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("${p.dir}/run_host")
+    for a in [p.kernel.clone(), "${p.dir}/init.cpio", "${p.dir}/pg.bundle", disk(p), "${p.port}", "5432", "POSTGRES_PASSWORD=trial"] { cmd.args.push(a.clone()) }
+    let log = std.sys.Stream.File { path: "${p.dir}/${p.name}.log", append: true }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: move log, own_group: true, reset_sigpipe: true })?
+}
+
+/// Asks Postgres something. `.Err` holds its own first line of explanation.
+fn ask(p: Place, sql: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("psql")
+    for a in ["-qAtX", "-h", "127.0.0.1", "-p", "${p.port}", "-U", "postgres", "-c", sql.clone()] { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 1_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { return .Err("no answer") } }
+    if out.status is .Code(0) { .Ok(out.stdout.trim().clone()) } else { .Err((out.stderr.lines().get(0) ?? "no answer").trim().clone()) }
+}
+
+fn run(p: Place) needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let path = "${p.dir}/${p.name}.sock"
+    provide { std.mem.Arena } { let _ = Posix.unlink(std.ffi.CStr.from_str(path)?) }
+    let listener = std.os.unix_listen_with_mode(path, 4, 384)?
+    defer std.os.close_quiet(move listener)
+    let report = Report { name: p.name.clone(), port: p.port, status: "starting", rows: 0, answered: 0, failed: 0, reset_ms: 0, detail: "" }
+    copy_seed(p)?
+    let vm = start_vm(p)?
+    let begin = std.perf.now_ns()
+    let client: i32 = -1
+    let part: Vec<u8> = Vec.filled<u8>(256, 0)
+    while true {
+        let waiting = report.status == "starting" || report.status == "resetting"
+        let fds: Vec<PollFd> = [
+            PollFd { fd: listener.borrow().raw_fd(), events: 1, revents: 0 },
+            PollFd { fd: client, events: 1, revents: 0 },
+            // Our own input ends when whoever started us is gone.
+            PollFd { fd: 0, events: 1, revents: 0 },
+        ]
+        let _ = Posix.poll(mut fds, 3, if waiting { 10 } else { TICK_MS }) catch { std.os.Errno { .. } => 0i32 }
+        if fds[2].revents != 0 && (Posix.read(0, mut part) catch { std.os.Errno { .. } => 0i64 }) <= 0 { break }
+        if fds[0].revents != 0 {
+            if client >= 0 { let _ = Posix.close(client) }
+            client = Posix.accept(fds[0].fd, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+        }
+        if fds[1].revents != 0 && fds[1].fd == client {
+            let n = Posix.read(client, mut part) catch { std.os.Errno { .. } => 0i64 }
+            if n <= 0 { let _ = Posix.close(client); client = -1 }
+            let order = std.text.from_utf8_slice(part[0..std.num.max(n, 0).to_u64()]) ?? ""
+            if order.contains("wreck") && report.status == "ready" { let _ = ask(p, "drop table $TABLE cascade") }
+            if order.contains("reset") && !waiting {
+                begin = std.perf.now_ns()
+                report.status = "resetting"
+                report.detail = ""
+                tell(mut client, report)
+                // Its data is about to be thrown away, so there is nothing to shut down gently.
+                vm.abort()
+                copy_seed(p)?
+                vm = start_vm(p)?
+            }
+        }
+        let gone = (vm.try_wait() catch { std.sys.IoError { .. } => .None }) is .Some(_)
+        if gone {
+            report.status = "stopped"
+            report.detail = "The VM stopped unexpectedly"
+        } else {
+            match ask(p, "select count(*) from $TABLE") {
+                .Ok(n) => {
+                    if report.status == "resetting" { report.reset_ms = (std.perf.now_ns() - begin) / 1_000_000 }
+                    report.status = "ready"
+                    report.rows = std.num.parse_u64(n) ?? 0
+                    report.answered += 1
+                    report.detail = ""
+                }
+                .Err(why) => {
+                    if why.contains("does not exist") {
+                        report.status = "damaged"
+                        report.rows = 0
+                        report.detail = move why
+                    } else if report.status == "ready" {
+                        report.failed += 1
+                    }
+                }
+            }
+        }
+        tell(mut client, report)
+    }
+    vm.close_stdin()
+    let _ = vm.wait_within(12_000_000_000) catch { std.sys.IoError { .. } => .None }
+    vm.abort()
+}
+
+/// Sends the report, and lets go of a window that has gone.
+fn tell(mut client: i32, report: Report) needs { Posix } {
+    if client < 0 { return }
+    let sent = Posix.write(client, std.bytes.of_str("${std.json.encode(report)}\n")) catch { std.os.Errno { .. } => -1i64 }
+    if sent < 0 { let _ = Posix.close(client); client = -1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let a = std.os.args()
+        if a.len() != 4 { std.sys.Stdio.eprintln("usage: agent NAME PORT DIR KERNEL"); return 2 }
+        let port = std.num.parse_u64(a[1]) ?? 0
+        std.sys.Process.ignore_sigpipe()
+        run(Place { name: a[0].clone(), port: port, dir: a[2].clone(), kernel: a[3].clone() }) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${a[0]}: a file or program could not be used"); return 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("${a[0]}: errno $code"); return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("${a[0]}: not valid"); return 1 }
+        }
+        0
+    }
+}

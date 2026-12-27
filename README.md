@@ -6,6 +6,10 @@ Pulo will give each AI agent on your Mac its own copy of a project, with its own
 
 > **Status:** early experiments. Nothing here is ready to use yet. Read the [v0.1 spec](docs/spec.md) and the [results so far](spike/RESULTS.md).
 
+![An early window showing three agents. agent-1's table was deleted, and a Reset button offers to bring the data back.](docs/images/window.png)
+
+*An early experiment, showing real databases.*
+
 ## Planned for v0.1
 
 - Run databases and other services straight from container images, on Pulo's own engine
@@ -34,6 +38,7 @@ tools/empty-disk.sh      # makes an empty Linux disk, once
 spike/boot/test.sh       # boots the kernel with our own program inside
 spike/postgres/test.sh   # runs real Postgres and tries to break out of its container
 spike/reset/demo.py      # three agents, one wrecked database, one half-second restore
+spike/window/start.py    # the same three agents in a window
 ```
 
 ## Licence

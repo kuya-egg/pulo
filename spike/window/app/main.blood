@@ -1,0 +1,177 @@
+/// window DIR NAME...            follows the agents whose sockets are DIR/NAME.sock
+/// window --render DIR           draws every state to a picture in DIR, without opening a window
+/// window --rehearse OUT DIR NAME...  presses the real buttons with no window open, saving pictures in OUT
+namespace window
+
+const W: f32 = 820.0
+const H: f32 = 560.0
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+priv extern service Posix {
+    fn close(fd: i32) -> i32 = "close"
+    fn dup(fd: i32) -> i32 = "dup"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+struct Line { path: str, fd: i32 = -1, heard: std.bytes.Bytes }
+
+/// Reads everything an agent has said since last time. Returns whether anything changed.
+fn listen(mut l: Line, mut a: Agent, now_s: u64) -> bool needs { Posix, std.os.Libc } {
+    if l.fd < 0 {
+        match try std.os.unix_connect(l.path) {
+            .Ok(fd) => {
+                l.fd = Posix.dup(fd.borrow().raw_fd())
+                std.os.close_quiet(move fd)
+                l.heard.clear()
+            }
+            .Err(_) => { let was = a.connected; lose(mut a, now_s); return was }
+        }
+    }
+    let changed = false
+    let part: Vec<u8> = Vec.filled<u8>(4096, 0)
+    while true {
+        let fds: Vec<PollFd> = [PollFd { fd: l.fd, events: 1, revents: 0 }]
+        if (Posix.poll(mut fds, 1, 0) catch { std.os.Errno { .. } => 0i32 }) == 0 { break }
+        let n = Posix.read(l.fd, mut part) catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 {
+            let _ = Posix.close(l.fd)
+            l.fd = -1
+            lose(mut a, now_s)
+            return true
+        }
+        l.heard.push_bytes(part[0..n.to_u64()])
+    }
+    while true {
+        let text = std.text.from_utf8_slice(l.heard.view_of()) catch { std.Malformed { .. } => { l.heard.clear(); break } }
+        let end = text.find("\n") catch { NotFound { .. } => { break } }
+        let r = std.json.decode<Report>(text[0..end]) catch { std.json.Bad { .. } => { l.heard.clear(); break } }
+        hear(mut a, move r, now_s)
+        changed = true
+        let rest = text[end + 1..text.len()].clone()
+        l.heard.clear()
+        l.heard.push_str(rest)
+    }
+    changed
+}
+
+struct Live { s: State, lines: Vec<Line>, begin: u64 }
+
+fn new_live(dir: str, names: [str]) -> Live {
+    let live = Live { s: State { agents: [] }, lines: [], begin: std.perf.now_ns() }
+    for n in names {
+        live.s.agents.push(new_agent(n))
+        live.lines.push(Line { path: "$dir/$n.sock", heard: std.bytes.Bytes.new() })
+    }
+    live
+}
+
+/// Takes in news and sends what was asked for. Returns whether there is something new to draw.
+fn catch_up(mut live: Live) -> bool needs { Posix, std.os.Libc } {
+    let now_s = (std.perf.now_ns() - live.begin) / 1_000_000_000
+    let changed = now_s != live.s.now_s
+    live.s.now_s = now_s
+    for i in 0..live.lines.len() { if listen(mut live.lines[i], mut live.s.agents[i], now_s) { changed = true } }
+    if live.s.order is .Some(order) {
+        let text = if order == .Reset { "reset\n" } else { "wreck\n" }
+        let _ = Posix.write(live.lines[live.s.chosen].fd, std.bytes.of_str(text)) catch { std.os.Errno { .. } => 0i64 }
+        live.s.order = .None
+    }
+    changed
+}
+
+fn follow(dir: str, names: [str]) -> u8 needs { ui.WindowHost, Posix, std.os.Libc } {
+    let sh = ui.Window.open(W, H, "Pulo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 640.0, min_h_pt: 520.0 })
+    if !sh.is_open() { return 2 }
+    let live = new_live(dir, names)
+    let scene = ui.Scene.open<Msg>(64, W, H)
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let open = true
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 16u64)
+            sh.poll_inputs_with(30u64, mut into, mut scene, mut live.s, ui.OutlineText {}, draw, on)
+        }
+        if catch_up(mut live) { scene.invalidate() }
+        if open {
+            let kind = scene.step_host_with(live.s, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+        }
+    }
+    sh.close()
+    0
+}
+
+/// Waits up to 15 seconds for the first agent to be in `status`, with the others always ready.
+fn wait_for(mut live: Live, status: str) -> bool needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let deadline = std.perf.now_ns() + 15_000_000_000
+    while std.perf.now_ns() < deadline {
+        let _ = catch_up(mut live)
+        let there = live.s.agents[0].connected && live.s.agents[0].last.status == status
+        let others = true
+        for i in 1..live.s.agents.len() { if live.s.agents[i].last.status != "ready" { others = false } }
+        if there && others { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    std.sys.Stdio.eprintln("rehearsal: agent never became $status")
+    false
+}
+
+/// Presses the button at `id` as a person would, on the real scene.
+fn press_live(mut live: Live, id: ui.Id) needs { Posix, std.os.Libc } {
+    let scene = ui.Scene.open<Msg>(64, W, H)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(live.s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut live.s, .Activate { id: id }, draw, on)
+    let _ = catch_up(mut live)
+}
+
+fn rehearse(out: str, dir: str, names: [str]) -> bool needs { ui.WindowHost, Posix, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let live = new_live(dir, names)
+    let detail = ui.key("root").child("detail")
+    if !wait_for(mut live, "ready") || !picture(live.s, "$out/1-ready.png") { return false }
+    press_live(mut live, detail.child("demo").child("wreck"))
+    if !wait_for(mut live, "damaged") || !picture(live.s, "$out/2-damaged.png") { return false }
+    press_live(mut live, detail.child("head").child("reset"))
+    if !wait_for(mut live, "resetting") || !picture(live.s, "$out/3-resetting.png") { return false }
+    if !wait_for(mut live, "ready") || !picture(live.s, "$out/4-restored.png") { return false }
+    for a in live.s.agents {
+        std.sys.Stdio.eprintln("${a.name}: ${grouped(a.last.rows)} rows, ${a.last.answered} queries answered, ${a.last.failed} failed, last reset ${seconds(a.last.reset_ms)}")
+        if a.last.rows != 700000 || a.last.failed != 0 { return false }
+    }
+    live.s.agents[0].last.reset_ms > 0
+}
+
+/// Draws one state to `path`.
+fn picture(s: State, path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(W, H, "Pulo", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return false }
+    let scene = ui.Scene.open<Msg>(64, W, H)
+    let kind = scene.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let ok = sh.screenshot(path)
+    sh.close()
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix, ui.WindowHost } {
+        let a = std.os.args()
+        if a.len() == 2 && a[0] == "--render" {
+            for name in STATES {
+                if !picture(example(name), "${a[1]}/$name.png") { std.sys.Stdio.eprintln("could not draw $name"); return 1 }
+            }
+            return 0
+        }
+        if a.len() >= 4 && a[0] == "--rehearse" {
+            std.sys.Process.ignore_sigpipe()
+            return if rehearse(a[1], a[2], a[3..a.len()]) { 0 } else { 1 }
+        }
+        if a.is_empty() { std.sys.Stdio.eprintln("usage: window DIR NAME... | window --render DIR"); return 2 }
+        std.sys.Process.ignore_sigpipe()
+        follow(a[0], a[1..a.len()])
+    }
+}

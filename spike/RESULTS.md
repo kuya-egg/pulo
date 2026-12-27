@@ -8,7 +8,8 @@
 | 4 | Connect | **Pass** |
 | 5 | Reset | **Pass** |
 | 6 | Memory | **Pass**, with one part estimated |
-| 7–9 | Window, Processes, Plumbing | Not started |
+| 7 | Window | **Pass**, but it uses more memory than we want |
+| 8–9 | Processes, Plumbing | Not started |
 
 ## 1. Boot
 
@@ -125,3 +126,29 @@ A VM keeps the memory it has used until it stops. If that becomes a problem with
 ### What we learned
 
 - **A kernel can be too small.** Valkey checks its own memory map before starting and refused to run until we added `CONFIG_PROC_PAGE_MONITOR`. Expect other images to need something too, which is why M1 tests a list of common ones.
+
+## 7. Window
+
+`spike/window/start.py` opens a window on three agents with real databases. It shows each one's state as it changes, and its Reset button works. The window is written in Blood with `pkg/ui`.
+
+The window never touches a VM. It talks over a private socket to one small program per agent, as the finished app will talk to the daemon, so it can't freeze while a database is being reset.
+
+| Shown by | What |
+| --- | --- |
+| `blood test spike/window/app` | Buttons do what they say, can't be pressed at the wrong time, and all seven states draw without a screen |
+| `start.py --test` | The real buttons, pressed with no window open: a table is deleted, then all 700,000 rows are back in 0.47 s, with no failed queries on the other agents |
+| Opening it | A real window appears on screen and closes without leaving anything running |
+
+| Measured with the window open | |
+| --- | --- |
+| Memory | 225 MB, steady over 6 s |
+| Processor time | under 1 s in 5 s, the finest this check could see |
+
+**Memory is the weak point.** It's more than one agent's idle database. [Others have reported](https://github.com/anomalyco/blood/issues/3964) that most of this comes from Apple's graphics driver at the first frame. Closing the window frees it, and the agents keep running without it in the finished design. M4 should look at drawing less often and at Blood's plans for drawing without the graphics chip.
+
+Not checked yet: VoiceOver, light mode, and clicking by hand in an automated test.
+
+### What we learned
+
+- **Measure text with the real font.** Blood's `OutlineText` only estimates widths, and cut words short in the first pictures. `step_host_with` measures properly.
+- **Look at pictures of every state.** The tests passed while the text was cut off.

@@ -1,0 +1,25 @@
+/// Every state the window is designed for, as data. Used for the pictures and the tests.
+namespace window
+
+const STATES: [str; 7] = ["ready", "damaged", "resetting", "starting", "stopped", "lost", "empty"]
+
+fn sample(name: str, port: u64, status: str) -> Agent {
+    let a = new_agent(name)
+    hear(mut a, Report {
+        name: name.clone(), port: port, status: status.clone()
+        rows: if status == "ready" { 700000 } else { 0 }
+        answered: 1284, failed: 0, reset_ms: 462, detail: ""
+    }, 0)
+    a
+}
+
+fn example(name: str) -> State {
+    if name == "empty" { return State { agents: [] } }
+    let first = sample("agent-1", 41981, if name == "lost" { "ready" } else { name.clone() })
+    first.events = [
+        Event { at_s: 95, text: "Restored in 0.46 s" }, Event { at_s: 94, text: "Reset started" }, Event { at_s: 40, text: "Table deleted" },
+    ]
+    if name == "damaged" { first.events = [Event { at_s: 99, text: "Table deleted" }] }
+    if name == "lost" { lose(mut first, 100) }
+    State { agents: [move first, sample("agent-2", 41982, "ready"), sample("agent-3", 41983, "ready")], now_s: 100 }
+}

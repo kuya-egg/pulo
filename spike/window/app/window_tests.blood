@@ -1,0 +1,73 @@
+namespace window
+
+/// Draws `s` with no window and presses the node at `id`.
+fn press(mut s: State, id: ui.Id) {
+    let scene = ui.Scene.open<Msg>(64, W, H)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: id }, draw, on)
+}
+
+fn reset_button() -> ui.Id { ui.key("root").child("detail").child("head").child("reset") }
+
+test "Reset asks for a reset of the chosen agent" {
+    let s = example("damaged")
+    press(mut s, reset_button())
+    assert s.order == .Some(.Reset)
+}
+
+test "Reset can't be pressed while it is already happening, or with nobody to ask" {
+    for name in ["resetting", "starting", "lost"] {
+        let s = example(name)
+        press(mut s, reset_button())
+        assert s.order == .None
+    }
+}
+
+test "choosing another agent shows that one" {
+    let s = example("damaged")
+    press(mut s, ui.key("root").child("side").child("agent-3"))
+    assert s.chosen == 2
+    assert s.order == .None
+}
+
+test "every state draws without a window" {
+    for name in STATES {
+        let s = example(name)
+        let scene = ui.Scene.open<Msg>(64, W, H)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene.rect_of(ui.key("root").child("side")) is .Some(_)
+        assert (scene.rect_of(ui.key("root").child("detail")) is .Some(_)) == (name != "empty")
+    }
+}
+
+test "a reset is told as it happened, newest first" {
+    let a = sample("agent-1", 41981, "damaged")
+    let r = Report { name: "agent-1", port: 41981, status: "resetting", rows: 0, answered: 9, failed: 0, reset_ms: 0, detail: "" }
+    hear(mut a, r.clone(), 10)
+    r.status = "ready"
+    r.reset_ms = 455
+    r.rows = 700000
+    hear(mut a, r.clone(), 11)
+    hear(mut a, r.clone(), 12)
+    assert a.events.len() == 2
+    assert a.events[0].text == "Restored in 0.46 s"
+    assert a.events[1].text == "Reset started"
+}
+
+test "an agent that goes away and comes back" {
+    let a = sample("agent-1", 41981, "ready")
+    lose(mut a, 5)
+    lose(mut a, 6)
+    assert status_text(a).0 == "Not responding"
+    assert a.events.len() == 1
+    hear(mut a, a.last.clone(), 7)
+    assert status_text(a).0 == "Ready"
+}
+
+test "numbers and times as people write them" {
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1234567) == "1,234,567"
+    assert seconds(462) == "0.46 s" && seconds(50) == "0.05 s" && seconds(1999) == "2.00 s"
+    assert ago(5, 5) == "just now" && ago(0, 59) == "59 s ago" && ago(0, 61) == "1 min ago" && ago(9, 3) == "just now"
+}

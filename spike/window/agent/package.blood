@@ -1,0 +1,7 @@
+/// Looks after one agent's database and reports on it, as Pulo's daemon will.
+Package {
+    name: "agent"
+    entry: "agent.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: ["accept", "close", "kill", "poll", "read", "rename", "unlink", "write"] }
+}

@@ -1,0 +1,129 @@
+/// What the window knows, and how it changes. Nothing here touches the outside world.
+namespace window
+
+/// One line from an `agent` program.
+@derive(std.Json)
+struct Report {
+    name: str
+    port: u64
+    status: str
+    rows: u64
+    answered: u64
+    failed: u64
+    reset_ms: u64
+    detail: str
+}
+
+struct Event { at_s: u64, text: str }
+
+struct Agent {
+    name: str
+    /// Whether its program is there to talk to.
+    connected: bool = false
+    last: Report
+    /// Newest first, a handful at most.
+    events: Vec<Event> = []
+}
+
+@derive(Copy, Eq) enum Order { Reset, Wreck }
+
+struct State {
+    agents: Vec<Agent>
+    chosen: u64 = 0
+    /// Seconds since the window opened.
+    now_s: u64 = 0
+    /// What a click asked for, until the main loop sends it.
+    order: Option<Order> = .None
+}
+
+@derive(Copy, Eq) enum Msg { Choose(u64), Up, Down, Reset, Wreck }
+
+const KEPT_EVENTS: u64 = 5
+
+fn new_agent(name: str) -> Agent {
+    Agent {
+        name: name.clone()
+        last: Report { name: name.clone(), port: 0, status: "", rows: 0, answered: 0, failed: 0, reset_ms: 0, detail: "" }
+    }
+}
+
+fn can_reset(a: Agent) -> bool { a.connected && (a.last.status == "ready" || a.last.status == "damaged" || a.last.status == "stopped") }
+fn can_wreck(a: Agent) -> bool { a.connected && a.last.status == "ready" }
+
+fn note(mut a: Agent, now_s: u64, text: str) {
+    let kept: Vec<Event> = [Event { at_s: now_s, text: text.clone() }]
+    for e in a.events { if kept.len() < KEPT_EVENTS { kept.push(Event { at_s: e.at_s, text: e.text.clone() }) } }
+    a.events = move kept
+}
+
+/// Takes in a report and notes what changed for the person watching.
+fn hear(mut a: Agent, move r: Report, now_s: u64) {
+    if a.connected && a.last.status != r.status {
+        let was = a.last.status.clone()
+        let text = match r.status {
+            "ready" => if was == "resetting" { "Restored in ${seconds(r.reset_ms)}" } else { "Database started" }
+            "damaged" => "Table deleted"
+            "resetting" => "Reset started"
+            "stopped" => "Database stopped"
+            _ => ""
+        }
+        if !text.is_empty() { note(mut a, now_s, text) }
+    }
+    a.connected = true
+    a.last = move r
+}
+
+fn lose(mut a: Agent, now_s: u64) {
+    if a.connected { note(mut a, now_s, "Stopped responding") }
+    a.connected = false
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let n = s.agents.len()
+    match msg {
+        .Choose(i) => { if i < n { s.chosen = i } }
+        .Up => { if s.chosen > 0 { s.chosen -= 1 } }
+        .Down => { if s.chosen + 1 < n { s.chosen += 1 } }
+        .Reset => { if n > 0 && can_reset(s.agents[s.chosen]) { s.order = .Some(.Reset) } }
+        .Wreck => { if n > 0 && can_wreck(s.agents[s.chosen]) { s.order = .Some(.Wreck) } }
+    }
+    move cmds
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `460` as `0.46 s`.
+fn seconds(ms: u64) -> str {
+    let hundredths = (ms + 5) / 10
+    let part = hundredths % 100
+    "${hundredths / 100}.${if part < 10 { "0" } else { "" }}$part s"
+}
+
+fn ago(from_s: u64, now_s: u64) -> str {
+    let d = if now_s > from_s { now_s - from_s } else { 0 }
+    if d < 2 { return "just now" }
+    if d < 60 { return "$d s ago" }
+    if d < 3600 { return "${d / 60} min ago" }
+    "${d / 3600} h ago"
+}
+
+/// The status as a person would say it, and whether it needs attention.
+fn status_text(a: Agent) -> (str, bool) {
+    if !a.connected { return ("Not responding", true) }
+    match a.last.status {
+        "ready" => ("Ready", false)
+        "damaged" => ("Data missing", true)
+        "resetting" => ("Resetting…", false)
+        "starting" => ("Starting…", false)
+        _ => ("Stopped", true)
+    }
+}
