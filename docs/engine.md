@@ -1,6 +1,6 @@
 # The engine
 
-How `pulo run` works, what it has been tested with, and what it can't do yet.
+How containers run in Pulo, both in workspaces and with `pulo box`; what that has been tested with; and what it can't do yet.
 
 ## How it works
 
@@ -10,11 +10,11 @@ How `pulo run` works, what it has been tested with, and what it can't do yet.
 4. In the VM, our own first program (`apps/guest`) unpacks the images and starts each service in a container of its own.
 5. The engine listens on `127.0.0.1` and carries connections into the VM. The VM has no network card, so there is no other way in or out.
 
-`apps/cli` is the command, `packages/engine` runs a box, `packages/image` downloads images, `packages/vz` talks to Apple's Virtualization framework, and `apps/guest` runs inside the VM.
+`apps/cli` is the command, `packages/boxes` makes and removes boxes, `packages/engine` runs one, `packages/image` downloads images, `packages/vz` talks to Apple's Virtualization framework, and `apps/guest` runs inside the VM.
 
 ## Tested images
 
-Each one starts, answers a real request, stops, and starts again. Times are from `pulo run` until the answer, with three images running at a time on one Mac.
+Each one starts, answers a real request, stops, and starts again. Times are from `pulo box run` until the answer, with three images running at a time on one Mac.
 
 | Image | First time | Again |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Two AI reviews of this code found 20 problems. All but one are fixed; the last i
 ## Known limits
 
 - A registry can send a download to a public name that leads to a private address. Pulo refuses private addresses only when they're written as numbers.
-- "Ready" means a port is open. Postgres may still refuse questions for a moment after that. Health checks come with `pulo.yaml`.
+- With `pulo box`, "ready" means a port is open, and Postgres may refuse questions for a moment longer. In `pulo.yaml`, a `ready` command such as `pg_isready` settles that.
 - Services that exit aren't started again.
 - Only public images, and only their arm64 version. Only TCP ports.
 - Services have no internet access, so one that downloads something when it starts won't work.

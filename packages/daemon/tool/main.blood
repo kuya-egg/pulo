@@ -1,0 +1,26 @@
+namespace daemon_tool
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, daemon.Sys, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
+        objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let a = std.os.args()
+        let home = std.sys.Env.var("PULO_HOME") ?? ""
+        let lib = std.sys.Env.var("PULO_LIB") ?? ""
+        if a.len() == 2 && a[0] == "engine" {
+            // The process stays the same one, as `boxes` watches it.
+            if std.sys.Env.var("PULO_TEST_ENGINE") is .Some(script) {
+                std.sys.exec_replace("/usr/bin/python3", ["python3", script.clone(), a[1].clone()], std.sys.Env.snapshot()) catch {
+                    std.os.Errno { .. } => { return 1 }
+                }
+            }
+            return engine.run(a[1], lib)
+        }
+        if !home.is_empty() && a.len() == 2 && a[0] == "daemon" && a[1] == "serve" { return daemon.serve(home, lib) }
+        if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "work" { return daemon.work(home, lib, std.num.parse_i64(a[2]) ?? 0) }
+        std.sys.Stdio.eprintln("usage: PULO_HOME=DIR daemon_tool daemon serve|work OP")
+        2
+    }
+}

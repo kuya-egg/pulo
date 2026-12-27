@@ -1,0 +1,7 @@
+/// Reads pulo.yaml: parse, check and resolve. No I/O.
+Package {
+    name: "manifest"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

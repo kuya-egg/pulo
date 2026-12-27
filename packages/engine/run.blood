@@ -27,7 +27,7 @@ fn lock(dir: str) -> i32 needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails 
 /// Everything that can be checked before a VM exists.
 fn prepare(dir: str) -> Box needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
     let text = std.sys.Fs.read_text("$dir/box.json") catch { std.Malformed { .. } => { fail Failed { why: "box.json is not text" } }, _ => ? }
-    let spec = std.json.decode<Spec>(text) catch { std.json.Bad { .. } => { fail Failed { why: "box.json is damaged; remove the box with 'pulo rm'" } } }
+    let spec = std.json.decode<Spec>(text) catch { std.json.Bad { .. } => { fail Failed { why: "box.json is damaged; remove the box with 'pulo box rm'" } } }
     let found = disks(spec.services) catch { std.Malformed { .. } => { fail Failed { why: "a box can use at most $MAX_IMAGES images" } } }
     let _ = lock(dir)? // held until the engine exits
     allow_descriptors()
@@ -42,7 +42,9 @@ fn prepare(dir: str) -> Box needs { Posix, std.os.Libc, std.sys.Clock, std.sys.F
         for p in spec.services[i].ports {
             let fd = listen_local(p.host) catch {
                 std.os.Errno { code } => {
-                    if code == std.os.EADDRINUSE { fail Failed { why: "port ${p.host} is already in use; stop the program using it, then 'pulo start ${spec.name}'" } }
+                    // Only plain names are `pulo box` names.
+                    let again = if is_name(spec.name) { "'pulo box start ${spec.name}'" } else { "start again" }
+                    if code == std.os.EADDRINUSE { fail Failed { why: "port ${p.host} is already in use; stop the program using it, then $again" } }
                     fail Failed { why: "could not listen on port ${p.host}: errno $code" }
                 }
             }
@@ -62,8 +64,9 @@ fn prepare(dir: str) -> Box needs { Posix, std.os.Libc, std.sys.Clock, std.sys.F
         }
     }
     let status = starting(spec)
+    let waiting_checks = unchecked(spec)
     Box {
-        order_services: move spec, devices: found.devices.clone(), status: move status, socket: std.os.into_raw(move socket),
+        order_services: move spec, devices: found.devices.clone(), status: move status, waiting_checks: move waiting_checks, socket: std.os.into_raw(move socket),
         listeners: move listeners, console: -1, console_log: move console_log, console_lines: Lines.new(),
         logs: move logs, said: Lines.new(), waiting: Map.new<u32, Pending>(),
     }
@@ -86,7 +89,7 @@ fn vm_config(dir: str, lib: str, b: Box, console: i32) -> vz.Config needs { std.
         let .Some(hex) = digest_hex(digest) else { fail Failed { why: "box.json has a damaged image digest" } }
         // The box folder is `<home>/boxes/<box>`.
         let bundle = "$dir/../../images/bundles/$hex.bundle"
-        if !(std.sys.Fs.exists(bundle) ?? false) { fail Failed { why: "an image of this box is gone; pull it again with 'pulo pull IMAGE@$digest'" } }
+        if !(std.sys.Fs.exists(bundle) ?? false) { fail Failed { why: "an image of this box is gone; pull it again with 'pulo box pull IMAGE@$digest'" } }
         disk_list.push(vz.Disk { path: move bundle, read_only: true })
     }
     vz.Config {

@@ -1,0 +1,107 @@
+/// What the API answers with.
+namespace daemon
+
+@derive(std.Json) struct Failure { error: Problem }
+@derive(std.Json) struct Status { version: str, pid: i64 }
+@derive(std.Json) struct ProjectShown { id: i64, name: str, root: str, trusted: bool, commands: Vec<str> }
+@derive(std.Json) struct Opened { project: ProjectShown, workspace: str }
+@derive(std.Json) struct Trusted { project: ProjectShown }
+@derive(std.Json) struct ServiceShown { name: str, status: str, address: str }
+@derive(std.Json) struct AppShown { name: str, status: str, url: str, port: i64 }
+@derive(std.Json) struct ProgramShown { id: i64, command: str, pid: i64, port: i64, status: str }
+@derive(std.Json) struct OperationShown { id: i64, workspace: i64, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
+@derive(std.Json) struct WorkspaceShown {
+    id: i64
+    project: i64
+    name: str
+    status: str
+    branch: str
+    path: str
+    kept: bool
+    agents: i64
+    changes: i64
+    services: Vec<ServiceShown>
+    apps: Vec<AppShown>
+    programs: Vec<ProgramShown>
+    operation: Option<OperationShown>
+    error: str
+}
+@derive(std.Json) struct WorkspaceList { workspaces: Vec<WorkspaceShown> }
+@derive(std.Json) struct Changes { changes: Vec<str> }
+@derive(std.Json) struct EnvShown { env: Vec<str> }
+@derive(std.Json) struct PortList { ports: Vec<Port> }
+@derive(std.Json) struct Lines { lines: Vec<str>, path: str }
+
+fn project_shown(p: Project) -> ProjectShown needs { std.sys.Fs } {
+    let commands: Vec<str> = []
+    // A broken pulo.yaml has no commands to approve; creating says what is wrong with it.
+    if (try load_manifest(p.root)) is .Ok(m) { commands = manifest.commands(m) }
+    let trusted = encoded(commands) == p.approved
+    ProjectShown { id: p.id, name: p.name.clone(), root: p.root.clone(), trusted: trusted, commands: move commands }
+}
+
+fn program_shown(p: Proc) -> ProgramShown { ProgramShown { id: p.id, command: p.command.clone(), pid: p.pid, port: p.port, status: p.status.clone() } }
+
+fn operation_shown(o: Op) -> OperationShown {
+    let problem: Option<Problem> = .None
+    if !o.error.is_empty() && (try std.json.decode<Problem>(o.error)) is .Ok(p) { problem = .Some(p.clone()) }
+    let steps = o.steps.clone()
+    // A running step holds when it started, not how long it took.
+    for i in 0..steps.len() { if steps[i].ms < 0 { steps[i].ms = 0 } }
+    OperationShown { id: o.id, workspace: o.workspace, kind: o.kind.clone(), status: o.status.clone(), steps: move steps, error: move problem, notes: o.notes.clone() }
+}
+
+fn view(home: str, w: Ws, deadline_ms: i64) -> WorkspaceShown
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let op = latest_op(home, w.id)?
+    let running = if op is .Some(o) && o.status == "running" { o.kind.clone() } else { "" }
+    let id = box_id(w.id)
+    let programs = procs_of(home, w.id)?
+    let services: Vec<ServiceShown> = []
+    let well = true
+    if (try boxes.spec(home, id)) is .Ok(spec) {
+        // A busy engine mustn't hold up the answer.
+        let status = try boxes.status_within(home, id, 40)
+        for s in spec.services {
+            let state = "stopped"
+            if status is .Ok(now) { for x in now.services { if x.name == s.name { state = x.status.clone() } } }
+            if state != "ready" { well = false }
+            let address = if s.ports.is_empty() { "" } else { "127.0.0.1:${s.ports[0].host}" }
+            services.push(ServiceShown { name: s.name.clone(), status: move state, address: move address })
+        }
+    }
+    let shown_apps: Vec<AppShown> = []
+    for a in apps(home, w.id)? {
+        let state = "stopped"
+        for p in programs {
+            if p.app != a.name { continue }
+            state = if p.status == "exited" || !alive(p) { if w.state == "stopped" { "stopped" } else { "exited" } }
+                else if !listening(a.port) { "starting" } else if unwell(a.port, a.health) { "unhealthy" } else { "ready" }
+        }
+        if state != "ready" { well = false }
+        shown_apps.push(AppShown { name: a.name.clone(), status: move state, url: "http://localhost:${a.port}", port: a.port })
+    }
+    let status = if running == "create" { "creating" } else if running == "start" { "starting" } else if running == "stop" { "stopping" }
+        else if running == "reset" { "resetting" } else if running == "destroy" { "destroying" }
+        else if w.state == "stopped" { "stopped" } else if w.state == "ready" { if well { "ready" } else { "degraded" } }
+        else { "failed" }
+    // Git can be slow in a big repo; then the last count stands.
+    let changes = w.changes
+    let left = deadline_ms - now_ms()
+    let p = project(home, w.project)?
+    if left > 0 && (try checkout(p.root, w.path)) is .Ok(found) && found is .Ours {
+        if (try changed_files(home, p, w, left.to_u64() * 1_000_000)) is .Ok(listed) && listed is .Some(paths) {
+            changes = paths.len().to_i64()
+            if changes != w.changes { let _ = change(home, "UPDATE workspaces SET changes = ? WHERE id = ?", [num(changes), num(w.id)])? }
+        }
+    }
+    let operation: Option<OperationShown> = .None
+    if op is .Some(o) { operation = .Some(operation_shown(o)) }
+    let commands: Vec<ProgramShown> = []
+    for p in programs { if p.app.is_empty() { commands.push(program_shown(p)) } }
+    WorkspaceShown {
+        id: w.id, project: w.project, name: w.name.clone(), status: status.clone(), branch: w.branch.clone(), path: w.path.clone()
+        kept: w.kept, agents: w.agents, changes: changes, services: move services, apps: move shown_apps, programs: move commands
+        operation: move operation, error: w.error.clone()
+    }
+}

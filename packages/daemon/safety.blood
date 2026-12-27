@@ -1,0 +1,245 @@
+/// What a person could lose. Losing work is the worst thing Pulo can do, so when it can't tell, it
+/// refuses and says why.
+namespace daemon
+
+/// The state of a workspace's folder.
+enum Checkout {
+    /// Nothing is there, or an empty folder.
+    Absent
+    /// Git was stopped while filling it, so nobody has worked in it.
+    HalfMade
+    /// A worktree of this project, in its place.
+    Ours { admin: str }
+    /// Something else: what, in words that finish "the folder ...".
+    Unsafe { why: str }
+}
+
+fn lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Oops } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st)
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail internal("$path can't be looked at: ${e.kind.message()}.")
+        }
+    }
+}
+
+/// Where this project's worktrees keep their own part of the repository.
+fn admin_root(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let r = git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    if !r.ok { return .None }
+    resolved("${r.out.trim()}/worktrees")
+}
+
+/// The folder a `.git` file names, links followed.
+fn gitdir_of(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/.git") catch { std.sys.IoError { .. } => { return .None }, std.Malformed { .. } => { return .None } }
+    if !text.starts_with("gitdir: ") { return .None }
+    let named = text[8..text.len()].clone().trim()
+    resolved(if named.starts_with("/") { named.clone() } else { "$folder/$named" })
+}
+
+/// A file of git's that may well not be there.
+fn text_or_nothing(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+/// What is at the workspace's path. Git is only run there once this says it is ours: a `.git`
+/// pointing anywhere else could make it run whatever that repository's settings say.
+fn checkout(root: str, path: str) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let .Some(at) = lstat(path)? else { return .Absent }
+    if !(at.kind is .Dir) { return .Unsafe { why: "is a link or a file, not a folder" } }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => { return .Unsafe { why: "can't be read" } } }
+    if entries.is_empty() { return .Absent }
+    let .Some(dot) = lstat("$path/.git")? else { return .Unsafe { why: "has lost its .git" } }
+    if !(dot.kind is .File) { return .Unsafe { why: "has a .git that isn't a worktree's" } }
+    let .Some(admin) = gitdir_of(path) else { return .Unsafe { why: "has a .git that leads nowhere" } }
+    let .Some(all) = admin_root(root)? else { return .Unsafe { why: "can't be checked, because the project's repository can't be read" } }
+    let written = text_or_nothing("$admin/gitdir").trim().clone()
+    let back = if written.starts_with("/") { written.clone() } else { "$admin/$written" }
+    if !is_inside(admin, all) || resolved(back) != .Some("$path/.git") { return .Unsafe { why: "has a .git that belongs to another folder" } }
+    let lock = text_or_nothing("$admin/locked")
+    if lock.trim() == "initializing" { return .HalfMade }
+    .Ours { admin: move admin }
+}
+
+/// What Pulo copied into a worktree: the `repo.copy` entries, and each file's hash at that time.
+@derive(std.Json) struct Copies { entries: Vec<str>, files: Map<str, str> }
+
+fn copies_of(home: str, ws: i64) -> Copies needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT copies FROM workspaces WHERE id = ?", [num(ws)])?
+    std.json.decode<Copies>(text_at(rows, 0, 0)) catch { std.json.Bad { .. } => { Copies { entries: [], files: Map.new<str, str>() } } }
+}
+
+/// The files and links at `path` under `root`, however deep.
+fn files_under(root: str, path: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { Oops } {
+    let .Some(st) = lstat("$root/$path")? else { return }
+    if !(st.kind is .Dir) { if !out.contains(path) { out.push(path.clone()) }; return }
+    if depth > 20 { fail internal("$path has folders too deep to check.") }
+    let entries = std.sys.Fs.list("$root/$path") catch { std.sys.IoError { .. } => { fail internal("$root/$path can't be read.") } }
+    for e in entries { if e.name != ".git" { files_under(root, "$path/${e.name}", mut out, depth + 1)? } }
+}
+
+/// A file's content as a hash, or "" for a link or anything unreadable.
+fn content_hash(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { return "" } }
+    if !(st.kind is .File) { return "" }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return "" } }
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    hex(h.finish())
+}
+
+/// The `repo.copy` entries to look after: those copied, and those the manifest names now.
+fn copy_entries(p: Project, known: Copies) -> Vec<str> needs { std.sys.Fs } {
+    let entries = known.entries.clone()
+    if (try load_manifest(p.root)) is .Ok(m) {
+        for c in m.copy { if !entries.contains(c) { entries.push(c.clone()) } }
+    }
+    entries
+}
+
+/// Copied files that someone has changed in the worktree since.
+fn edited_copies(home: str, p: Project, w: Ws) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let known = copies_of(home, w.id)?
+    let files: Vec<str> = []
+    for entry in copy_entries(p, known) { files_under(w.path, entry, mut files, 0)? }
+    let out: Vec<str> = []
+    for path in files {
+        let now = content_hash("${w.path}/$path")
+        let same = !now.is_empty() && (known.files.lookup(path) == .Some(now.clone()) || content_hash("${p.root}/$path") == now)
+        if !same { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Uncommitted files, leaving out copies Pulo made that nobody has touched.
+fn changed_files(home: str, p: Project, w: Ws, timeout_ns: u64) -> Option<Vec<str>>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let .Some(paths) = changed_paths(w.path, "dirty", timeout_ns) else { return .None }
+    let edited = edited_copies(home, p, w)?
+    let entries = copy_entries(p, copies_of(home, w.id)?)
+    let out: Vec<str> = []
+    for path in paths { if !(entries.any { c => is_inside(path, c) }) { out.push(path.clone()) } }
+    if edited.is_empty() { return .Some(move out) }
+    // One that git tracks and calls unchanged is in a commit, so it's safe.
+    let ask: Vec<str> = ["ls-files", "-z", "--"]
+    for path in edited { ask.push(path.clone()) }
+    let tracked = git_with(w.path, ask, ["GIT_LITERAL_PATHSPECS=1"], timeout_ns)?
+    let known = tracked.out.split("\0")
+    for path in edited { if !tracked.ok || !known.contains(path) || paths.contains(path) { out.push(path.clone()) } }
+    .Some(move out)
+}
+
+fn unknown(w: Ws, why: str) -> Oops {
+    oops(409, "uncommitted_changes", "Pulo can't tell whether ${w.name} holds work: $why.", "Look at ${w.path} first. Use --force to remove it anyway.")
+}
+
+/// Commits that only this folder knows about, at most five.
+fn lone_commits(dir: str, w: Ws, args: Vec<str>, label: str) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let ask: Vec<str> = ["log", "-5", "--format=%h %s"]
+    for a in args { ask.push(a.clone()) }
+    let r = git(dir, ask)?
+    if !r.ok { fail unknown(w, "git can't list the commits in $label") }
+    let out: Vec<str> = []
+    for line in r.out.lines() { if !line.is_empty() { out.push("commit $line") } }
+    out
+}
+
+/// What git's status leaves out: files it was told to assume unchanged, and submodules.
+fn hidden_from_status(w: Ws, admin: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let out: Vec<str> = []
+    let tagged = git(w.path, ["ls-files", "-v", "-z"])?
+    let staged = git(w.path, ["ls-files", "-s", "-z"])?
+    if !tagged.ok || !staged.ok { fail unknown(w, "git can't list its files") }
+    let flagged: Set<str> = Set.new<str>()
+    for entry in tagged.out.split("\0") {
+        if entry.len() < 3 { continue }
+        let tag = entry.byte(0)
+        // Lower case: assume-unchanged. `S`: skip-worktree.
+        if (tag >= 97 && tag <= 122) || tag == 83 { let _ = flagged.insert(entry[2..entry.len()].clone()) }
+    }
+    for entry in staged.out.split("\0") {
+        let parts = entry.split("\t")
+        if parts.len() < 2 { continue }
+        let path = entry[parts[0].len() + 1..entry.len()].clone()
+        let fields = parts[0].split(" ")
+        if fields.len() < 2 { continue }
+        if fields[0] == "160000" {
+            let sub = "${w.path}/$path"
+            if lstat("$sub/.git")? is .None { continue }
+            // Only git's own submodules are looked into; any other repository is someone's work.
+            let own = if gitdir_of(sub) is .Some(dir) { is_inside(dir, "$admin/modules") } else { false }
+            if !own { out.push("the repository in $path"); continue }
+            // Submodules of its own show as changed too, whatever is in them.
+            let .Some(changes) = changed_paths(sub, "none", 0) else { fail unknown(w, "git can't read the submodule $path") }
+            for c in changes { out.push("$path/$c") }
+            for c in lone_commits(sub, w, ["HEAD", "--branches", "--not", "--remotes"], path)? { out.push("$c (in $path)") }
+        } else if flagged.contains(path) && lstat("${w.path}/$path")? is .Some(_) {
+            let now = git(w.path, ["hash-object", "--", path.clone()])?
+            if !now.ok || now.out.trim() != fields[1] { out.push(path.clone()) }
+        }
+    }
+    out
+}
+
+/// Everything a person could miss if the folder went: changed and untracked files, edited copies,
+/// and commits no branch holds. Fails, saying why, when it can't tell.
+fn at_risk(home: str, p: Project, w: Ws) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let admin = match checkout(p.root, w.path)? {
+        .Absent => { return [] }
+        .HalfMade => { return [] }
+        .Unsafe { why } => { fail unknown(w, "the folder $why") }
+        .Ours { admin } => admin.clone()
+    }
+    let .Some(found) = changed_files(home, p, w, 0)? else { fail unknown(w, "git couldn't list the changes") }
+    for x in lone_commits(w.path, w, ["HEAD", "--not", "--branches", "--tags", "--remotes"], w.name)? { found.push(x.clone()) }
+    for x in hidden_from_status(w, admin)? { if !found.contains(x) { found.push(x.clone()) } }
+    found
+}
+
+fn require_clean(home: str, p: Project, w: Ws) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let found = at_risk(home, p, w)?
+    if found.is_empty() { return }
+    let shown = std.text.join(found.slice(0, std.num.min(found.len(), 5u64)), ", ")
+    let more = if found.len() > 5 { " and ${found.len() - 5} more" } else { "" }
+    fail oops(409, "uncommitted_changes", "${w.name} has work that would be lost.", "Found: $shown$more. Commit or move it, or use --force to remove it anyway.")
+}
+
+/// Notes what was just copied, to tell later whether anyone changed it.
+fn record_copies(home: str, w: Ws, entries: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let files: Vec<str> = []
+    for entry in entries { files_under(w.path, entry, mut files, 0)? }
+    let known = Copies { entries: entries.clone(), files: Map.new<str, str>() }
+    for path in files { known.files.insert(path.clone(), content_hash("${w.path}/$path")) }
+    let _ = change(home, "UPDATE workspaces SET copies = ? WHERE id = ?", [txt(std.json.encode(known)), num(w.id)])?
+}
+
+/// Keeps the edited copies before a reset puts fresh ones over them. Returns where, or "".
+fn keep_edited_copies(home: str, p: Project, w: Ws) -> str needs { Sys, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let edited = edited_copies(home, p, w)?
+    if edited.is_empty() { return "" }
+    // Outside the workspace's own folders, so that removing it later doesn't take them.
+    let dir = "$home/backups/${p.name}/${w.name}-${now_ms() / 1000}"
+    make_dirs(dir)?
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => { fail internal("$dir isn't a path.") } }
+        let _ = Sys.chmod(c, 448) catch { std.os.Errno { .. } => { fail internal("$dir can't be made private.") } }
+    }
+    for path in edited {
+        let to = "$dir/$path"
+        make_dirs(std.path.parent(to) ?? dir)?
+        let from = "${w.path}/$path"
+        let failed = step_failed("$path could not be saved before the reset.", "Nothing was reset. Check ${w.path}, then try again.")
+        let .Some(st) = lstat(from)? else { continue }
+        if st.kind is .File {
+            // An earlier save in the same second is the older work; never write over it.
+            if !exists(to) { let _ = std.sys.Fs.copy_file(from, to) catch { std.sys.IoError { .. } => { fail failed } } }
+        } else {
+            let target = resolved(from) ?? "(a link that leads nowhere)"
+            std.sys.write_text("$to.link", target) catch { std.sys.IoError { .. } => { fail failed } }
+        }
+    }
+    move dir
+}

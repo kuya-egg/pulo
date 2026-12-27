@@ -1,0 +1,199 @@
+/// The daemon: serves the API, starts workers, notices when they or agents go, and tidies up.
+namespace daemon
+
+/// How often an operation whose worker disappeared is run again before it is given up.
+const TRIES: i64 = 5
+
+/// An agent's open connection. It ends when the agent does, however that happens.
+struct Agent { fd: i32, workspace: i64, heard: std.bytes.Bytes }
+
+/// Starts `pulo daemon work OP`. Like any program it waits at a gate until it has been written down.
+fn spawn_worker(home: str, lib: str, op: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let program = boxes.self_path() catch { boxes.Failed { why, .. } => { fail internal(why) } }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "IFS= read -r go && [ \"$$go\" = go ] && PULO_HOME=\"$$2\" PULO_LIB=\"$$3\" exec \"$$0\" daemon work \"$$1\"", program, "$op", home.clone(), lib.clone()]
+    // Not wherever the daemon happened to be started: what a worker starts inherits this, and a
+    // program listening from inside a worktree is stopped with that workspace.
+    cmd.cwd = home.clone()
+    let log = std.sys.Stream.File { path: "$home/daemon.log", append: true }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        // The operation stays unstarted, and is tried again.
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("operation $op could not be started; trying again"); return }
+    }
+    let pid = child.pid().to_i64()
+    let started = if look(pid) is .Some(s) { s.started } else { 0 }
+    let saved = try change(home, "UPDATE operations SET pid = ?, started = ? WHERE id = ?", [num(pid), num(started), num(op)])
+    // A worker that has already gone is noticed on the next look.
+    if saved is .Ok(_) { let _ = try child.write_all(b"go\n") }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+    if saved is .Err(e) { fail e }
+}
+
+/// Deals with operations whose worker is gone: create and start are cleaned up and marked failed by
+/// a new worker; reset, stop and destroy are run again.
+fn check_operations(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    for o in running_ops(home)? {
+        if look(o.pid) is .Some(s) && s.started == o.started { continue }
+        // What the worker was running, such as a setup command, goes with it.
+        if !group_members(o.pid, o.started).is_empty() {
+            let _ = Sys.kill((0 - o.pid).to_i32(), SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            continue
+        }
+        // It may have finished just before it went.
+        let .Some(now) = find_op(home, o.id)? else { continue }
+        if now.status != "running" || now.pid != o.pid { continue }
+        std.sys.Stdio.eprintln("operation ${o.id} (${o.kind}) lost its worker")
+        if o.tries >= TRIES { drop_operation(home, now)?; continue }
+        let abandon = o.kind == "create" || o.kind == "start"
+        let _ = change(home, "UPDATE operations SET tries = tries + 1, pid = 0, started = 0, abandon = ? WHERE id = ?", [num(if abandon { 1 } else { 0 }), num(o.id)])?
+        spawn_worker(home, lib, o.id)?
+    }
+}
+
+/// Gives up on an operation whose worker keeps dying.
+fn drop_operation(home: str, o: Op) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let message = "The operation kept being interrupted."
+    let problem = std.json.encode(Problem { code: "internal", message: message.clone(), hint: "See daemon.log, then try again." })
+    let steps = o.steps.clone()
+    for i in 0..steps.len() { if steps[i].status == "running" { steps[i].status = "failed"; steps[i].ms = 0 } }
+    let _ = change(home, "UPDATE workspaces SET state = 'failed', error = ? WHERE id = ?", [txt(message), num(o.workspace)])?
+    let _ = change(home, "UPDATE operations SET status = 'failed', steps = ?, error = ? WHERE id = ?", [txt(std.json.encode(steps)), txt(problem), num(o.id)])?
+}
+
+/// Stops the workspaces whose agents have been gone long enough.
+fn check_idle(home: str, lib: str, grace: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    for w in workspaces(home)? {
+        if w.kept || w.agents > 0 || w.idle_since == 0 || now_ms() - w.idle_since < grace { continue }
+        if latest_op(home, w.id)? is .Some(o) && o.status == "running" { continue }
+        let id = add_op(home, w.id, "stop", false, fresh_steps("stop"))?
+        let _ = change(home, "UPDATE workspaces SET idle_since = 0 WHERE id = ?", [num(w.id)])?
+        spawn_worker(home, lib, id)?
+    }
+}
+
+fn ready(fd: i32) -> bool needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let fds: Vec<PollFd> = [PollFd { fd: fd, events: 1, revents: 0 }]
+    (Sys.poll(mut fds, 1, 0) catch { std.os.Errno { .. } => 0i32 }) > 0
+}
+
+fn say(fd: i32, line: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } { let _ = Sys.write(fd, std.bytes.of_str(line)) catch { std.os.Errno { .. } => 0i64 } }
+
+/// Lets agents in, and notices when they go. An agent sends its workspace's number and a newline.
+fn check_agents(home: str, listener: i32, mut agents: Vec<Agent>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    while ready(listener) {
+        let fd = Sys.accept(listener, .None, .None) catch { std.os.Errno { .. } => { break } }
+        agents.push(Agent { fd: fd, workspace: 0, heard: std.bytes.Bytes.new() })
+    }
+    let part: Vec<u8> = Vec.filled<u8>(64, 0)
+    let i = agents.len()
+    while i > 0 {
+        i -= 1
+        if !ready(agents[i].fd) { continue }
+        let n = Sys.read(agents[i].fd, mut part) catch { std.os.Errno { .. } => 0i64 }
+        let keep = n > 0
+        if keep && agents[i].workspace == 0 {
+            agents[i].heard.push_bytes(part[0..n.to_u64()])
+            let line = std.text.from_utf8_slice(agents[i].heard.view_of()) ?? "?"
+            if line.ends_with("\n") {
+                let id = std.num.parse_i64(line.trim()) ?? 0
+                if find_workspace(home, id)? is .Some(_) {
+                    let _ = change(home, "UPDATE workspaces SET agents = agents + 1, idle_since = 0 WHERE id = ?", [num(id)])?
+                    agents[i].workspace = id
+                    say(agents[i].fd, "ok\n")
+                } else {
+                    say(agents[i].fd, "error no such workspace\n")
+                    keep = false
+                }
+            } else if agents[i].heard.len() > 64 { keep = false }
+        }
+        if !keep {
+            let _ = Sys.close(agents[i].fd)
+            if agents[i].workspace != 0 {
+                let _ = change(home, "UPDATE workspaces SET agents = agents - 1, idle_since = CASE WHEN agents = 1 THEN ? ELSE 0 END WHERE id = ?", [num(now_ms()), num(agents[i].workspace)])?
+            }
+            let _ = try agents.swap_remove(i)
+        }
+    }
+}
+
+/// Opens a private socket, replacing one left behind by a daemon that is gone.
+fn listen(path: str) -> std.os.Fd needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    match try std.os.unix_connect(path) {
+        .Ok(fd) => { std.os.close_quiet(move fd); fail std.os.Errno { code: 48 } }
+        .Err(_) => {}
+    }
+    provide { std.mem.Arena } { let _ = Sys.unlink(std.ffi.CStr.from_str(path)?) }
+    std.os.unix_listen_with_mode(path, 64, 384)?
+}
+
+/// Makes Pulo's folder, private before anything is put in it, and returns its real path.
+fn prepare_home(home: str) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs } fails { Oops } {
+    make_dirs(home)?
+    let .Some(real) = resolved(home) else { fail internal("$home can't be used.") }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(real) catch { std.Malformed { .. } => { fail internal("$home isn't a path.") } }
+        let _ = Sys.chmod(c, 448) catch { std.os.Errno { .. } => { fail internal("$real must be a folder of your own; set PULO_HOME to another one.") } }
+    }
+    for dir in ["logs", "worktrees", "seeds", "boxes", "images", "trash"] { make_dirs("$real/$dir")? }
+    move real
+}
+
+/// `pulo daemon serve`: returns when asked to with SIGTERM or SIGINT, leaving everything running.
+pub fn serve(home: str, lib: str) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let grace = std.num.parse_i64(std.sys.Env.var("PULO_GRACE_MS") ?? "600000") ?? 600_000
+    run(home, lib, grace) catch {
+        Oops { message, .. } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln(if code == 48 { "error: Pulo is already running" } else { "error: ${std.os.Errno { code: code }.message()}; is PULO_HOME too long for a socket?" })
+            return 1
+        }
+        _ => { std.sys.Stdio.eprintln("error: the daemon could not listen; check PULO_HOME"); return 1 }
+    }
+    0
+}
+
+fn run(home: str, lib: str, grace: i64)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { Oops, http.RouteConflict, std.Malformed, std.os.Errno, std.sys.IoError } {
+    let at = prepare_home(home)?
+    // Two daemons must never both look after the same records; the lock goes when this one does.
+    let taken = std.sys.Fs.try_lock_path("$at/daemon.lock")?
+    let .Some(lock) = move taken else { fail std.os.Errno { code: 48 } }
+    defer lock.release()
+    let api = listen("$at/pulo.sock")?
+    defer std.os.close_quiet(move api)
+    let presence = listen("$at/agents.sock")?
+    defer std.os.close_quiet(move presence)
+    prepare_store(at)?
+    // Agents from before are only here again once they reconnect; until then their time is running.
+    let _ = change(at, "UPDATE workspaces SET agents = 0, idle_since = ? WHERE agents > 0", [num(now_ms())])?
+    // What happened while no daemon was looking is dealt with before the first request.
+    check_programs(at)?
+    check_operations(at, lib)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("ready")
+    let agents: Vec<Agent> = []
+    let door = presence.borrow().raw_fd()
+    let kept_at = at.clone()
+    provide { DirsAt(kept_at, lib.clone()) } {
+        provide { Api } {
+            http.serve_on_signals(api, signals, http.ServeOptions { tick_ms: .Some(50) }, { _ =>
+                try {
+                    check_agents(at, door, mut agents)?
+                    check_programs(at)?
+                    check_operations(at, lib)?
+                    check_idle(at, lib, grace)?
+                } catch {
+                    Oops { message, .. } => std.sys.Stdio.eprintln("$message Trying again.")
+                }
+                .Continue
+            })?
+        }
+    }
+}

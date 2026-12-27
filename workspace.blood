@@ -1,5 +1,5 @@
 Workspace {
-    members: ["apps/cli", "apps/guest", "packages/vz", "packages/engine", "packages/image", "packages/image/tool", "spike/pull", "spike/boot/guest", "spike/boot/host", "spike/postgres/guest", "spike/postgres/host", "spike/postgres/probe", "spike/daemon", "spike/mcp", "spike/window/agent", "spike/window/app"]
+    members: ["apps/cli", "apps/guest", "packages/vz", "packages/engine", "packages/boxes", "packages/daemon", "packages/daemon/tool", "packages/image", "packages/manifest", "packages/image/tool", "spike/pull", "spike/boot/guest", "spike/boot/host", "spike/postgres/guest", "spike/postgres/host", "spike/postgres/probe", "spike/daemon", "spike/mcp", "spike/window/agent", "spike/window/app"]
     toolchain: "0.0.25"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

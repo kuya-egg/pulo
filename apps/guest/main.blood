@@ -12,11 +12,14 @@ const STOP_NS: u64 = 10_000_000_000
 const UNPACK_CGROUP: str = "/sys/fs/cgroup/pulo.unpack"
 const LINE_MAX: u64 = 8192
 const EAGAIN: i32 = 11
+/// How long one run of a ready check may take, and how long until the next.
+const CHECK_NS: u64 = 5_000_000_000
+const CHECK_PAUSE_NS: u64 = 500_000_000
 /// How many of a service's ports are watched, so an image that lists thousands can't keep us busy.
 const PORTS_MAX: u64 = 32
 
 @derive(std.Json)
-struct Wanted { name: str, device: str, env: Vec<str>, memory_mb: u64, command: Vec<str> }
+struct Wanted { name: str, device: str, env: Vec<str>, memory_mb: u64, command: Vec<str>, ports: Vec<u16>, ready: str }
 
 /// `now_ns` is the Mac's clock: a new VM would otherwise think it is 1970.
 @derive(std.Json)
@@ -35,6 +38,24 @@ struct Service {
     waiting: Vec<u16>
     /// The start of a line whose end hasn't arrived.
     line: std.bytes.Bytes
+    plan: Plan
+    check: Check
+}
+
+/// How far a service's ready check has come.
+struct Check {
+    /// What `Running.report` has said so far.
+    said: std.bytes.Bytes
+    /// Who to run it as; known once the container is complete.
+    person: Option<Person> = .None
+    /// Whether it must first have an open port, and whether it has one.
+    wants_port: bool
+    open: bool = false
+    passed: bool = false
+    /// The process of the one running now, or 0.
+    pid: i32 = 0
+    /// When the running one is killed, or the next one may start.
+    at: u64 = 0
 }
 
 fn say(conn: i32, event: str, service: str, value: i64, text: str) needs { Lx } {
@@ -240,18 +261,45 @@ fn serve(conn: i32, mut at: str) needs { Lx, std.sys.Clock, std.sys.Fs, std.sys.
         say(conn, "unpacked", w.name, source.ms.to_i64(), "")
         let bundle = source.bundle.clone()
         if !w.command.is_empty() { bundle.cmd = w.command.clone() }
-        let ports = bundle.ports.clone()
+        let ports = w.ports.clone()
         ports.truncate(PORTS_MAX)
         let stop_signal = signal_number(bundle.stop_signal)
         let env = merge_env(w.env, bundle.env)
-        let plan = Plan { index: i, name: w.name.clone(), image: source.dir.clone(), bundle: move bundle, env: move env, memory_mb: w.memory_mb, hosts: hosts.clone() }
+        let plan = Plan { index: i, name: w.name.clone(), image: source.dir.clone(), bundle: move bundle, env: move env, memory_mb: w.memory_mb, hosts: hosts.clone(), ready: w.ready.clone() }
         at = "start ${w.name}"
         let running = start_service(plan)?
-        services.push(Service { index: i, name: w.name.clone(), running: move running, alive: true, stop_signal: stop_signal, waiting: move ports, line: std.bytes.Bytes.new() })
+        let check = Check { said: std.bytes.Bytes.new(), wants_port: !ports.is_empty() }
+        services.push(Service { index: i, name: w.name.clone(), running: move running, alive: true, stop_signal: stop_signal, waiting: move ports, line: std.bytes.Bytes.new(), plan: move plan, check: move check })
         say(conn, "started", w.name, 0, "")
     }
     watch(conn, mut services)?
     let _ = try Lx.kill(tunnel, 9)
+}
+
+/// Hears who the service runs as. That ends the pipe, as does the service failing to start.
+fn read_report(mut s: Service, mut buf: Vec<u8>) needs { Lx } {
+    let n = Lx.read(s.running.report, mut buf) catch { std.os.Errno { code } => { if code == EINTR { return }; 0i64 } }
+    if n > 0 { s.check.said.push_bytes(buf[0..n.to_u64()]) }
+    let said = std.text.from_utf8_slice(s.check.said.view_of()) ?? ""
+    if n > 0 && !said.ends_with("\n") && said.len() < 1048576 { return }
+    let person = try std.json.decode<Person>(said)
+    if person is .Ok(p) { s.check.person = .Some(p.clone()) }
+    let _ = Lx.close(s.running.report)
+    s.running.report = -1
+}
+
+/// Starts the service's ready check when it's time, and kills one that takes too long. Its end is
+/// noticed where the others are, so nothing here waits.
+fn run_checks(mut s: Service, now: u64) needs { Lx } {
+    if !s.alive || s.plan.ready == "" || s.check.passed { return }
+    if s.check.pid != 0 {
+        if now >= s.check.at { kill_check(s.plan); s.check.at = now + 1_000_000_000 }
+        return
+    }
+    let .Some(person) = s.check.person else { return }
+    if now < s.check.at || (s.check.wants_port && !s.check.open) || s.running.pidfd < 0 { return }
+    s.check.pid = start_check(s.plan, person, s.running.pidfd) catch { std.os.Errno { .. } => 0i32 }
+    s.check.at = now + if s.check.pid == 0 { CHECK_PAUSE_NS } else { CHECK_NS }
 }
 
 /// Follows the services until the Mac says stop, or is gone, and they have all ended.
@@ -267,11 +315,23 @@ fn watch(conn: i32, mut services: Vec<Service>) needs { Lx } fails { std.os.Errn
             let pid = Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 }
             if pid <= 0 { break }
             for i in 0..services.len() {
-                if services[i].running.keeper != pid { continue }
+                if services[i].check.pid == pid {
+                    // What it left running must not outlive it.
+                    kill_check(services[i].plan)
+                    services[i].check.pid = 0
+                    services[i].check.at = std.perf.now_ns() + CHECK_PAUSE_NS
+                    if exit_code(status[0]) == 0 && services[i].alive && deadline == 0 {
+                        services[i].check.passed = true
+                        say(conn, "healthy", services[i].name, 0, "")
+                    }
+                }
+                // Numbers get reused, so the one of a service that has ended means nothing.
+                if !services[i].alive || services[i].running.keeper != pid { continue }
                 // All its processes are gone, so its output has an end: pass on the last words first.
                 while services[i].running.output >= 0 && read_output(conn, mut services[i], mut buf) {}
                 if services[i].running.output >= 0 { end_output(conn, mut services[i]) }
                 services[i].alive = false
+                kill_check(services[i].plan)
                 say(conn, "exited", services[i].name, exit_code(status[0]).to_i64(), "")
             }
         }
@@ -288,26 +348,30 @@ fn watch(conn: i32, mut services: Vec<Service>) needs { Lx } fails { std.os.Errn
                 if !services[i].alive { continue }
                 let left: Vec<u16> = []
                 for port in services[i].waiting {
-                    if answers(services[i].index, port) { say(conn, "ready", services[i].name, port.to_i64(), "") } else { left.push(port) }
+                    if answers(services[i].index, port) { services[i].check.open = true; say(conn, "ready", services[i].name, port.to_i64(), "") } else { left.push(port) }
                 }
                 services[i].waiting = left
             }
             probed = std.perf.now_ns()
         }
+        if deadline == 0 { for i in 0..services.len() { run_checks(mut services[i], std.perf.now_ns()) } }
         // The Mac comes first in the list; -1 is skipped by Linux.
         let fds: Vec<PollFd> = [PollFd { fd: if deadline == 0 { conn } else { -1 }, events: 1, revents: 0 }]
         for s in services { fds.push(PollFd { fd: s.running.output, events: 1, revents: 0 }) }
-        let ms: i32 = if waiting || deadline != 0 { 50 } else { 250 }
+        for s in services { fds.push(PollFd { fd: s.running.report, events: 1, revents: 0 }) }
+        let checking = services.any { s => s.check.pid != 0 }
+        let ms: i32 = if waiting || checking || deadline != 0 { 50 } else { 250 }
         let count = fds.len()
         let ready = Lx.poll(mut fds, count, ms) catch { std.os.Errno { .. } => 0i32 }
         if ready <= 0 { continue }
         for i in 0..services.len() {
             if fds[i + 1].revents != 0 { let _ = read_output(conn, mut services[i], mut buf) }
+            if fds[1 + services.len() + i].revents != 0 { read_report(mut services[i], mut buf) }
         }
         if fds[0].revents != 0 {
             // `stop`, or the Mac is gone: either way, finish cleanly.
             let _ = read_line(conn)?
-            for s in services { if s.alive { let _ = try Lx.kill(s.running.init, s.stop_signal) } }
+            for s in services { if s.alive { kill_check(s.plan); let _ = try Lx.kill(s.running.init, s.stop_signal) } }
             deadline = std.perf.now_ns() + STOP_NS
         }
     }

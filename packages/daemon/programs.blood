@@ -1,0 +1,214 @@
+/// Starting, finding and stopping programs on the Mac.
+namespace daemon
+
+/// How long a program gets to finish after being asked to.
+const STOP_MS: i64 = 3000
+
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+pub extern service Sys {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn close(fd: i32) -> i32 = "close"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    /// macOS `libproc`. Sizes are in bytes, and so is what `proc_pidinfo` returns: 0 when there's no such process.
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn proc_listpgrppids(group: i32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listpgrppids"
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u64], @ptr mut len: [u64], new: Option<std.ffi.Ptr<u8>>, new_len: u64) -> i32 = "sysctlbyname"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+@derive(Copy) struct Seen { started: i64, group: i64 }
+
+fn le(b: Vec<u8>, at: u64, bytes: u64) -> i64 {
+    let n: i64 = 0
+    for i in 0..bytes { n = n * 256 + b[at + bytes - 1 - i].to_i64() }
+    n
+}
+
+/// When a process started, and its group. `.None` when it's gone or a zombie.
+fn look(pid: i64) -> Option<Seen> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    if pid <= 0 { return .None }
+    let b: Vec<u8> = Vec.filled<u8>(136, 0) // struct proc_bsdinfo
+    if Sys.proc_pidinfo(pid.to_i32(), 3, 0, mut b, 136) != 136 { return .None }
+    if le(b, 4, 4) == 5 { return .None } // SZOMB
+    .Some(Seen { started: le(b, 120, 8) * 1_000_000 + le(b, 128, 8), group: le(b, 100, 4) })
+}
+
+/// The folder a process is working in, or "".
+fn folder_of(pid: i64) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let b: Vec<u8> = Vec.filled<u8>(2352, 0) // struct proc_vnodepathinfo
+    if Sys.proc_pidinfo(pid.to_i32(), 9, 0, mut b, 2352) != 2352 { return "" }
+    let end: u64 = 152
+    while end < 1176 && b[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(b[152..end]) ?? ""
+}
+
+/// When the Mac started, in microseconds.
+fn booted_us() -> i64 needs { Sys } {
+    let time: Vec<u64> = [0, 0] // struct timeval
+    let size: Vec<u64> = [16]
+    let _ = Sys.sysctlbyname(c"kern.boottime", mut time, mut size, .None, 0)
+    time[0].to_i64() * 1_000_000
+}
+
+/// The living members of a group we recorded: its first process's start time must match, or, once
+/// that has gone, the rest of the group must be younger than it was.
+fn group_members(pid: i64, started: i64) -> Vec<i64> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let out: Vec<i64> = []
+    if pid <= 0 { return out }
+    if look(pid) is .Some(first) {
+        if first.started != started { return out }
+    } else if started < booted_us() {
+        // Recorded before the Mac last started: the number now means some other program's group.
+        return out
+    }
+    let ids: Vec<i32> = Vec.filled<i32>(1024, 0)
+    let n = Sys.proc_listpgrppids(pid.to_i32(), mut ids, 4096)
+    for i in 0..std.num.clamp(n.to_i64(), 0, 1024).to_u64() {
+        let id = ids[i].to_i64()
+        if look(id) is .Some(s) && s.group == pid && s.started >= started { out.push(id) }
+    }
+    out
+}
+
+fn alive(p: Proc) -> bool needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    if p.found { return if look(p.pid) is .Some(s) { s.started == p.started } else { false } }
+    !group_members(p.pid, p.started).is_empty()
+}
+
+/// Signals a program and everything it started, but only while it is certainly still ours.
+fn signal(p: Proc, sig: i32) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    if !alive(p) { return }
+    let target = if p.found { p.pid } else { 0 - p.pid }
+    let _ = Sys.kill(target.to_i32(), sig) catch { std.os.Errno { .. } => 0i32 }
+}
+
+fn ask_to_stop(home: str, p: Proc, now: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if p.status != "running" { return }
+    set_proc(home, p.id, "stopping", now + STOP_MS)?
+    signal(p, SIGTERM)
+}
+
+/// Notes the programs that have ended, and ends the ones that ignored being asked.
+fn check_programs(home: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let status: Vec<i32> = [0]
+    while Sys.waitpid(-1, mut status, 1) > 0 {}
+    let now = now_ms()
+    for p in live_procs(home)? {
+        if !alive(p) { set_proc(home, p.id, "exited", 0)? }
+        else if p.status == "stopping" && now >= p.kill_at { signal(p, SIGKILL) }
+    }
+}
+
+/// Stops what Pulo started in a workspace, and anything else holding a port from inside its folder.
+/// Returns once all of it has gone.
+fn stop_programs(home: str, w: Ws) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let now = now_ms()
+    for p in procs_of(home, w.id)? { if p.status != "exited" { ask_to_stop(home, p, now)? } }
+    for port in list_ports(home)? {
+        if port.managed || !is_inside(folder_of(port.pid), w.path) { continue }
+        if (procs_of(home, w.id)?.any { p => p.pid == port.pid && p.status != "exited" }) { continue }
+        let .Some(seen) = look(port.pid) else { continue }
+        let p = Proc { id: 0, workspace: w.id, app: "", command: "${port.program} (not started by Pulo)", pid: port.pid, started: seen.started, port: port.port, status: "stopping", kill_at: now + STOP_MS, found: true }
+        let _ = add_proc(home, p)?
+        signal(p, SIGTERM)
+    }
+    for _ in 0..300 {
+        let left = false
+        for p in procs_of(home, w.id)? {
+            if p.status == "exited" { continue }
+            if !alive(p) { set_proc(home, p.id, "exited", 0)?; continue }
+            left = true
+            if now_ms() >= p.kill_at { signal(p, SIGKILL) }
+        }
+        if !left { return }
+        std.time.sleep(std.time.millis(20))
+    }
+    fail step_failed("Some programs of ${w.name} did not stop.", "See 'pulo ports', stop them, then try again.")
+}
+
+/// The program waits at this gate until it has been written down. If whoever started it dies first,
+/// the gate closes and it never runs, so there is never one that nobody knows about.
+const GATE: str = "IFS= read -r log && [ -n \"$$log\" ] && exec /bin/sh -c \"$$1\" </dev/null >>\"$$log\" 2>&1"
+
+/// Starts `command` in its own process group. `log` may hold `%n`, the program's number.
+fn start_program(home: str, ws: i64, app: str, command: str, cwd: str, env: Vec<str>, port: i64, log: str) -> Proc
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let failed = step_failed("The program could not be started.", "Check that the workspace folder still exists.")
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", GATE, "sh", command.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail failed }
+    }
+    let pid = child.pid().to_i64()
+    let started = if look(pid) is .Some(s) { s.started } else { 0 }
+    let p = Proc { id: 0, workspace: ws, app: app.clone(), command: command.clone(), pid: pid, started: started, port: port, status: "running", kill_at: 0, found: false }
+    let saved = try add_proc(home, p)
+    // Unsaved, the gate is left to close.
+    if saved is .Ok(id) {
+        p.id = id
+        let line: str = "${log.replace("%n", "$id")}\n"
+        // One that has already gone is soon noted as exited.
+        let _ = try child.write_all(std.bytes.of_str(line))
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+    if saved is .Err(e) { fail e }
+    move p
+}
+
+/// Whether anything answers on this port, on IPv4 or IPv6.
+fn listening(port: i64) -> bool needs { std.os.Libc } {
+    let quick = std.os.Timespec { sec: 0, nsec: 100_000_000 }
+    for addr in [std.sys.SocketAddr.localhost(port.to_u16()), std.sys.SocketAddr.localhost_v6(port.to_u16())] {
+        match try std.os.tcp_connect_addr(addr, .Some(quick)) {
+            .Ok(fd) => { std.os.close_quiet(move fd); return true }
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether an app says something is wrong with it. One that is only slow to answer gets the benefit of
+/// the doubt, because someone is waiting for the list this is for.
+fn unwell(port: i64, path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() { return false }
+    for host in ["127.0.0.1", "[::1]"] {
+        let code = http_code(host, port, path, "0.3")
+        if code != "000" { return !(code.starts_with("2") || code.starts_with("3")) }
+    }
+    false
+}
+
+/// What `path` answers with, or "000" when nothing does in time.
+fn http_code(host: str, port: i64, path: str, seconds: str) -> str needs { std.sys.Process } {
+    let slash = if path.starts_with("/") { "" } else { "/" }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-gs", "--noproxy", "*", "-m", seconds.clone(), "-o", "/dev/null", "-w", "%{http_code}", "http://$host:$port$slash$path"]
+    let out = try std.sys.Process.run_status(cmd)
+    if out is .Ok(o) { o.stdout.trim().clone() } else { "000" }
+}
+
+/// Whether an app is up: its health path answers 2xx or 3xx, or without one its port is open.
+fn healthy(port: i64, path: str) -> bool needs { std.os.Libc, boxes.Sys, engine.Posix, std.sys.Process } {
+    if path.is_empty() { return listening(port) }
+    for host in ["127.0.0.1", "[::1]"] {
+        let code = http_code(host, port, path, "2")
+        if code.starts_with("2") || code.starts_with("3") { return true }
+    }
+    false
+}

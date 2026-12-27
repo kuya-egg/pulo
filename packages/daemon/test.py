@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""The daemon on real Git repos: every workspace operation, and the daemon and its workers killed in
+the middle of them. Boxes are the real ones, with a small Python program in the place of each VM.
+
+test.py [CASE...]   runs all cases at once, or only those named. Stops itself after 50 seconds.
+test.py vm          the one case with real VMs: run tools/build.sh first. Needs psql.
+
+DAEMON=path skips the build. Needs the images in ~/.cache/pulo/test-images (tests/pulo.py gets
+them). Uses ports 49000-49999.
+"""
+import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pulo", "test-images")
+W = os.path.realpath(tempfile.mkdtemp(prefix="pulo-d.", dir="/tmp"))
+TOOLS = f"{W}/tools"  # every program the tests start has this folder in its arguments
+
+SCRIPTS = {
+    # Speaks for an engine: holds box.json, answers on engine.sock, and serves each service's port.
+    # GET shows the disk, POST adds a line to it.
+    "engine.py": """import fcntl,http.server,json,os,socket,sys,threading
+box = sys.argv[1]
+held = open(box + '/box.json')
+fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+spec = json.load(held)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def answer(self, data):
+        self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        self.answer(open(box + '/disk', 'rb').read())
+    def do_POST(self):
+        with open(box + '/disk', 'ab') as f: f.write(self.rfile.read(int(self.headers['Content-Length'])) + b'\\n')
+        self.answer(b'')
+# A service told to FAIL does so in workspaces' boxes only, so the seed is still made.
+if os.path.basename(box).startswith('w.') and any('FAIL=1' in s['env'] for s in spec['services']): sys.exit(1)
+for s in spec['services']:
+    open(box + '/logs/' + s['name'] + '.log', 'a').write('started\\n')
+    for p in s['ports']:
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', p['host']), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+path = box + '/engine.sock'
+if os.path.exists(path): os.remove(path)
+door = socket.socket(socket.AF_UNIX); door.bind(path); door.listen()
+while True:
+    c = door.accept()[0]
+    said = c.recv(64)
+    status = 'running' if said == b'status\\n' else 'stopping'
+    services = [dict(name=s['name'], status='ready', code=0, ports=[dict(p, open=True) for p in s['ports']]) for s in spec['services']]
+    try: c.sendall(json.dumps(dict(status=status, services=services, error='')).encode() + b'\\n')
+    except OSError: pass
+    c.close()
+    if status == 'stopping':
+        os.remove(path)
+        os._exit(0)
+""",
+    "nap.py": "import sys,time\ntime.sleep(float(sys.argv[1]))\nprint('napped')\n",
+    "seed.py": """import glob,os,urllib.request
+for path in sorted(glob.glob('db/*.sql')):
+    urllib.request.urlopen(os.environ['DB'], data=open(path,'rb').read().strip(), timeout=5)
+""",
+    "web.py": """import http.server,os,urllib.request
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        out = b'ok' if self.path=='/health' else (os.environ['API']+' '+os.environ['PULO_WORKSPACE']).encode()
+        self.send_response(200); self.send_header('Content-Length',str(len(out))); self.end_headers(); self.wfile.write(out)
+print('listening', flush=True)
+http.server.ThreadingHTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()
+""",
+    # Writes a file as it is asked to stop.
+    "late.py": "import signal,sys,time\ndef end(*a):\n    open('late.txt','w').write('late')\n    sys.exit(0)\nsignal.signal(signal.SIGTERM,end)\nprint('up', flush=True)\ntime.sleep(60)\n",
+    "listen.py": "import socket,sys,time\ns=socket.socket(); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)\n",
+}
+
+MANIFEST = f"""version: 1
+name: demo
+repo:
+  copy: [.env.local]
+  setup: /usr/bin/python3 {TOOLS}/nap.py 0.2 && echo set >> setup.out
+services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+    env:
+      PASSWORD: ${{secret.db}}
+env:
+  DB: http://${{services.db.address}}
+  API: ${{apps.web.url}}
+seed:
+  run:
+    - /usr/bin/python3 {TOOLS}/nap.py 0.2
+    - /usr/bin/python3 {TOOLS}/seed.py
+  inputs: [db/*.sql]
+apps:
+  web:
+    run: exec /usr/bin/python3 {TOOLS}/web.py
+    health: /health
+"""
+
+
+class Unix(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("pulo", timeout=10)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)
+        self.sock.connect(self.path)
+
+
+def sh(*args, cwd=None, check=True):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=10)
+    assert not check or r.returncode == 0, (args, r.stderr)
+    return r.stdout.strip()
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def until(what, check, seconds=15):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = check()
+        if got:
+            return got
+        time.sleep(0.03)
+    raise AssertionError(f"never happened: {what}")
+
+
+def listens(port):
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def get(url):
+    return urllib.request.urlopen(url, timeout=5).read().decode()
+
+
+class Pulo:
+    def __init__(self, name, first, manifest=MANIFEST, commit=True, grace=600_000, health=60_000, lib=None):
+        self.base = f"{W}/{name}"
+        self.home = f"{self.base}/home"
+        self.repo = f"{self.base}/my repo"  # a space, as people have them
+        os.makedirs(self.repo)
+        os.mkdir(f"{self.base}/lib")
+        open(f"{self.base}/lib/empty.ext4", "w").close()  # the stand-in engine's disk starts empty
+        os.mkdir(self.home, 0o700)
+        os.symlink(CACHE, f"{self.home}/images")
+        sh("git", "init", "-q", "-b", "main", cwd=self.repo)
+        sh("git", "config", "user.email", "t@example.com", cwd=self.repo)
+        sh("git", "config", "user.name", "T", cwd=self.repo)
+        write(f"{self.repo}/pulo.yaml", manifest)
+        write(f"{self.repo}/.gitignore", ".env.local\nsetup.out\n")
+        write(f"{self.repo}/.env.local", "KEY=1\n")
+        write(f"{self.repo}/db/1.sql", "one\n")
+        if commit:
+            sh("git", "add", "pulo.yaml", ".gitignore", "db", cwd=self.repo)
+            sh("git", "commit", "-qm", "first", cwd=self.repo)
+        self.env = dict(os.environ, PULO_HOME=self.home, PULO_LIB=lib or f"{self.base}/lib", PULO_FIRST_PORT=str(first),
+                        PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), LANGUAGE="de", LC_ALL="de_DE.UTF-8")
+        if not lib:
+            self.env["PULO_TEST_ENGINE"] = f"{TOOLS}/engine.py"
+        self.first = first
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([DAEMON, "daemon", "serve"], env=self.env, cwd=self.base, stderr=subprocess.PIPE, text=True)
+        line = self.proc.stderr.readline()
+        while line and line != "ready\n":
+            line = self.proc.stderr.readline()
+        assert line, "the daemon did not start"
+        threading.Thread(target=lambda p=self.proc: [None for _ in p.stderr], daemon=True).start()
+
+    def kill_daemon(self):
+        self.proc.kill()
+        self.proc.wait()
+
+    def call(self, method, path, body=None):
+        c = Unix(f"{self.home}/pulo.sock")
+        c.request(method, path, None if body is None else json.dumps(body))
+        r = c.getresponse()
+        out = r.status, json.loads(r.read())
+        c.close()
+        return out
+
+    def ok(self, method, path, body=None):
+        code, out = self.call(method, path, body)
+        assert code < 300, (method, path, code, out)
+        return out
+
+    def refused(self, code, method, path, body=None):
+        status, out = self.call(method, path, body)
+        assert status >= 400 and out["error"]["code"] == code and out["error"]["message"] and out["error"]["hint"], (method, path, status, out)
+        return out["error"]
+
+    def open(self, trust=True):
+        p = self.ok("POST", "/v1/projects/open", {"dir": self.repo})["project"]
+        self.p = f"/v1/projects/{p['id']}"
+        if trust:
+            self.ok("POST", f"{self.p}/trust", {"commands": p["commands"]})
+        return p
+
+    def finished(self, op, seconds=15):
+        return until(f"operation {op['id']} finishes", lambda: (lambda o: o if o["status"] != "running" else None)(self.ok("GET", f"/v1/operations/{op['id']}")), seconds)
+
+    def done(self, op):
+        o = self.finished(op)
+        assert o["status"] == "done", (o, self.ws_log(o["workspace"]))
+        return o
+
+    def ws_log(self, ws):
+        out = [open(f"{self.home}/daemon.log").read()[-2000:]]
+        return "\n".join(out)
+
+    def new(self, name, **more):
+        op = self.ok("POST", f"{self.p}/workspaces", dict(name=name, **more))
+        self.done(op)
+        return self.show(op["workspace"])
+
+    def show(self, ws):
+        return self.ok("GET", f"/v1/workspaces/{ws}")
+
+    def act(self, ws, verb, body=None):
+        return self.done(self.ok("POST", f"/v1/workspaces/{ws}/{verb}", body))
+
+    def db(self, w):
+        return get(f"http://{w['services'][0]['address']}").split()
+
+    def put(self, w, row):
+        urllib.request.urlopen(f"http://{w['services'][0]['address']}", data=row.encode(), timeout=5)
+
+    def sql(self, query):
+        return sh("/usr/bin/sqlite3", "-cmd", ".timeout 10000", f"{self.home}/state.db", query)
+
+    def programs(self):
+        """Command lines of everything alive that belongs to this case, the daemon aside."""
+        out = sh("/bin/ps", "-axo", "pid=,command=")
+        mine = []
+        for line in out.splitlines():
+            pid, command = line.strip().split(None, 1)
+            if int(pid) != self.proc.pid and (f"{self.base}/" in command or f"{W}/" in command and self.owns(int(pid))):
+                mine.append(command[:200])
+        return mine
+
+    def owns(self, pid):
+        return f"{self.base}/" in sh("/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn", check=False)
+
+    def nothing_left(self):
+        assert self.sql("SELECT count(*) FROM workspaces; SELECT count(*) FROM apps; SELECT count(*) FROM programs") == "0\n0\n0"
+        until("all programs are gone", lambda: not self.programs(), 5)
+        # A dotted folder is a box half made or half removed by a killed worker; `boxes` sweeps it next time.
+        assert not [b for b in os.listdir(f"{self.home}/boxes") if b != ".lock"], os.listdir(f"{self.home}/boxes")
+        assert not os.listdir(f"{self.home}/worktrees/demo"), os.listdir(f"{self.home}/worktrees/demo")
+        assert len(sh("git", "worktree", "list", cwd=self.repo).splitlines()) == 1
+        assert not os.listdir(f"{self.home}/logs"), os.listdir(f"{self.home}/logs")
+
+
+def case_lifecycle():
+    p = Pulo("life", 49000)
+    project = p.open(trust=False)
+    assert project["name"] == "demo" and project["root"] == p.repo and not project["trusted"] and project["commands"][0].startswith("setup: ")
+    p.refused("not_trusted", "POST", f"{p.p}/workspaces", {"name": "a"})
+    p.refused("not_trusted", "POST", f"{p.p}/trust", {"commands": ["setup: rm -rf /"]})
+    p.ok("POST", f"{p.p}/trust", {"commands": project["commands"]})
+    w = p.new("a")
+    assert w["status"] == "ready" and w["branch"] == "pulo/a" and w["path"] == f"{p.home}/worktrees/demo/a" and w["kept"], w
+    assert w["changes"] == 0 and w["services"][0]["status"] == "ready" and w["apps"][0]["status"] == "ready", w
+    assert [s["status"] for s in w["operation"]["steps"]] == ["done"] * 8, w["operation"]
+    assert p.db(w) == ["one"], "seeded"
+    assert get(w["apps"][0]["url"]) == f"{w['apps'][0]['url']} a"
+    assert open(f"{w['path']}/.env.local").read() == "KEY=1\n" and open(f"{w['path']}/setup.out").read() == "set\n"
+    env = dict(e.split("=", 1) for e in p.ok("GET", f"/v1/workspaces/{w['id']}/env")["env"])
+    assert env["DB"] == f"http://{w['services'][0]['address']}" and env["PULO_WORKSPACE"] == "a" and env["PULO_HOME"] == p.home, env
+    secret = json.load(open(f"{p.home}/secrets.json"))["demo"]["db"]
+    assert len(secret) == 32 and os.stat(f"{p.home}/secrets.json").st_mode & 0o777 == 0o600
+    for name, has in (("setup", "napped"), ("seed", "napped"), ("web", "listening"), ("db", "started")):
+        log = p.ok("GET", f"/v1/workspaces/{w['id']}/logs/{name}?lines=5")
+        assert any(has in line for line in log["lines"]) and os.path.isabs(log["path"]), (name, log)
+    for name in ("nope", "..", "run-x"):
+        p.refused("not_found", "GET", f"/v1/workspaces/{w['id']}/logs/{name}")
+    inside = p.ok("POST", "/v1/projects/open", {"dir": f"{w['path']}/db"})
+    assert inside["workspace"] == "a" and inside["project"]["id"] == project["id"] and inside["project"]["trusted"]
+    ports = p.ok("GET", "/v1/ports")["ports"]
+    assert any(x["port"] == w["apps"][0]["port"] and x["workspace"] == "a" and x["project"] == "demo" and x["managed"] for x in ports), ports
+
+    second = p.new("b")
+    assert [s["detail"] for s in second["operation"]["steps"] if s["name"] == "seed"] == ["already built"]
+    assert second["services"][0]["address"] != w["services"][0]["address"] and second["apps"][0]["port"] != w["apps"][0]["port"]
+    assert [x["name"] for x in p.ok("GET", f"{p.p}/workspaces")["workspaces"]] == ["a", "b"]
+
+    write(f"{w['path']}/new.txt", "unsaved")
+    assert p.show(w["id"])["changes"] == 1
+    p.refused("uncommitted_changes", "POST", f"/v1/workspaces/{w['id']}/destroy", {"force": False})
+    last = p.act(w["id"], "destroy", {"force": True})
+    assert p.ok("GET", f"/v1/operations/{last['id']}")["status"] == "done"
+    p.refused("not_found", "GET", f"/v1/workspaces/{w['id']}")
+    assert listens(second["apps"][0]["port"]) and p.db(second) == ["one"]
+    p.act(second["id"], "destroy")
+    assert sh("git", "branch", "--list", "pulo/*", cwd=p.repo).split() == ["pulo/a", "pulo/b"]
+    p.nothing_left()
+    assert len(os.listdir(f"{p.home}/seeds/{project['id']}")) >= 1, "the newest seed stays"
+
+
+def case_reset():
+    p = Pulo("reset", 49100)
+    p.open()
+    w, other = p.new("a"), p.new("b")
+    p.put(w, "mine")
+    p.put(other, "theirs")
+    write(f"{w['path']}/db/1.sql", "one\n")
+    write(f"{w['path']}/scratch.txt", "kept")
+    op = p.act(w["id"], "reset", {"code": False})
+    assert op["notes"] == [] and p.db(w) == ["one"] and p.db(other) == ["one", "theirs"]
+    assert open(f"{w['path']}/scratch.txt").read() == "kept"
+
+    write(f"{w['path']}/db/2.sql", "two\n")
+    op = p.act(w["id"], "reset")
+    assert op["notes"] and "migrations" in op["notes"][0], op
+
+    base = sh("git", "rev-parse", "HEAD", cwd=p.repo)
+    write(f"{w['path']}/db/1.sql", "changed\n")
+    sh("git", "commit", "-qam", "agent work", cwd=w["path"])
+    head = sh("git", "rev-parse", "HEAD", cwd=w["path"])
+    write(f"{w['path']}/scratch.txt", "unsaved")
+    op = p.act(w["id"], "reset", {"code": True})
+    assert op["notes"] == [], op
+    assert sh("git", "rev-parse", "HEAD", cwd=w["path"]) == base and sh("git", "status", "--porcelain", cwd=w["path"]) == ""
+    assert not os.path.exists(f"{w['path']}/scratch.txt") and open(f"{w['path']}/.env.local").read() == "KEY=1\n"
+    backup = sh("git", "for-each-ref", "--format=%(refname)", "refs/pulo/backup/a", cwd=p.repo).split()
+    assert len(backup) == 1, backup
+    assert sh("git", "show", f"{backup[0]}:scratch.txt", cwd=p.repo) == "unsaved" and sh("git", "show", f"{backup[0]}:db/2.sql", cwd=p.repo) == "two"
+    assert sh("git", "rev-parse", f"{backup[0]}^", cwd=p.repo) == head
+    assert p.db(w) == ["one"] and p.show(w["id"])["status"] == "ready"
+
+
+def case_refusals():
+    p = Pulo("refuse", 49200, commit=False, health=1500)
+    p.open()
+    p.refused("invalid_request", "POST", f"{p.p}/workspaces", {"name": "a"})  # no commits
+    sh("git", "add", "pulo.yaml", ".gitignore", "db", cwd=p.repo)
+    sh("git", "commit", "-qm", "first", cwd=p.repo)
+    p.refused("invalid_name", "POST", f"{p.p}/workspaces", {"name": "../x"})
+    p.refused("invalid_request", "POST", f"{p.p}/workspaces", {"nme": "a"})
+    p.refused("not_found", "POST", f"{p.p}/workspaces", {"name": "a", "from": "--upload-pack=x"})
+    p.refused("not_found", "POST", "/v1/projects/open", {"dir": W})
+    p.refused("not_found", "GET", "/v1/nothing")
+    sh("git", "branch", "pulo/taken", cwd=p.repo)
+    p.refused("branch_exists", "POST", f"{p.p}/workspaces", {"name": "taken"})
+    os.makedirs(f"{p.home}/worktrees/demo/there")
+    p.refused("name_taken", "POST", f"{p.p}/workspaces", {"name": "there"})
+    os.rmdir(f"{p.home}/worktrees/demo/there")
+
+    # A `copy` entry that is a link out of the repo is refused; the retry goes on from there.
+    write(f"{p.base}/outside", "secret")
+    os.remove(f"{p.repo}/.env.local")
+    os.symlink(f"{p.base}/outside", f"{p.repo}/.env.local")
+    op = p.ok("POST", f"{p.p}/workspaces", {"name": "taken", "reuse_branch": True})
+    p.refused("workspace_busy", "POST", f"/v1/workspaces/{op['workspace']}/destroy", {"force": True})
+    failed = p.finished(op)
+    assert failed["status"] == "failed" and failed["error"]["code"] == "step_failed" and "outside" in failed["error"]["message"], failed
+    w = p.show(op["workspace"])
+    assert w["status"] == "failed" and w["error"] and not os.path.exists(f"{w['path']}/.env.local") and w["services"][0]["status"] == "stopped", w
+    p.refused("name_taken", "POST", f"{p.p}/workspaces", {"name": "taken"})
+    p.refused("step_failed", "POST", f"/v1/workspaces/{w['id']}/reset", {"code": False})
+    os.remove(f"{p.repo}/.env.local")
+    write(f"{p.repo}/.env.local", "KEY=2\n")
+    p.act(w["id"], "start")
+    assert p.show(w["id"])["status"] == "ready" and open(f"{w['path']}/.env.local").read() == "KEY=2\n"
+
+    # A half-made folder holds nobody's work, so removing it needs no --force.
+    os.remove(f"{p.repo}/.env.local")
+    op = p.ok("POST", f"{p.p}/workspaces", {"name": "h"})
+    assert p.finished(op)["status"] == "failed"
+    write(f"{p.repo}/.env.local", "KEY=2\n")
+    p.act(op["workspace"], "destroy")
+
+    # A failing setup: the log says why; a fixed and approved command carries on.
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace("echo set >> setup.out", "echo broke && exit 3"))
+    p.refused("not_trusted", "POST", f"{p.p}/workspaces", {"name": "s"})
+    p.open()
+    op = p.ok("POST", f"{p.p}/workspaces", {"name": "s"})
+    failed = p.finished(op)
+    assert failed["status"] == "failed" and "exit 3" in failed["error"]["message"] and "broke" in failed["error"]["message"], failed
+    assert [s["status"] for s in failed["steps"]][:4] == ["done", "done", "done", "failed"], failed
+    write(f"{p.repo}/pulo.yaml", MANIFEST)
+    p.open()
+    p.act(op["workspace"], "start")
+
+    # An app that ends at once, and a removed folder.
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace(f"exec /usr/bin/python3 {TOOLS}/web.py", "echo no && exit 1"))
+    p.open()
+    op = p.ok("POST", f"{p.p}/workspaces", {"name": "x"})
+    failed = p.finished(op)
+    assert failed["status"] == "failed" and "web exited" in failed["error"]["message"], failed
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace(f"exec /usr/bin/python3 {TOOLS}/web.py", f"exec /usr/bin/python3 {TOOLS}/listen.py {p.first + 80}"))
+    p.open()
+    failed = p.finished(p.ok("POST", f"{p.p}/workspaces", {"name": "y"}))
+    said = failed["error"]["message"]
+    assert failed["status"] == "failed" and f"listens on port {p.first + 80}, not on $PORT" in said, failed
+    assert not listens(p.first + 80), "a failed create leaves nothing running"
+
+    shutil.rmtree(w["path"])
+    write(f"{p.repo}/pulo.yaml", MANIFEST)
+    p.open()
+    gone = p.finished(p.ok("POST", f"/v1/workspaces/{w['id']}/start"))
+    assert gone["status"] == "failed" and "gone" in gone["error"]["message"], gone
+    for ws in p.ok("GET", f"{p.p}/workspaces")["workspaces"]:
+        p.act(ws["id"], "destroy", {"force": True})
+    p.nothing_left()
+
+
+def case_programs():
+    p = Pulo("programs", 49300)
+    p.open()
+    w = p.new("a")
+    base = f"/v1/workspaces/{w['id']}"
+    one = p.ok("POST", f"{base}/run", {"command": f"echo \"$PORT $PULO_WORKSPACE\"; exec /usr/bin/python3 {TOOLS}/nap.py 60"})
+    two = p.ok("POST", f"{base}/run", {"command": f"/usr/bin/python3 {TOOLS}/nap.py 60"})
+    assert one["port"] not in (two["port"], w["apps"][0]["port"]) and one["status"] == "running"
+    until("output is logged", lambda: p.ok("GET", f"{base}/logs/run-{one['id']}")["lines"] == [f"{one['port']} a"])
+    assert p.ok("POST", f"{base}/programs/{one['id']}/stop", {})["status"] == "stopping"
+    until("it is stopped", lambda: {x["id"]: x["status"] for x in p.show(w["id"])["programs"]} == {one["id"]: "exited", two["id"]: "running"})
+    # Started from inside the worktree without telling Pulo.
+    port = p.first + 90
+    stray = subprocess.Popen(["/usr/bin/python3", f"{TOOLS}/listen.py", str(port)], cwd=w["path"], start_new_session=True)
+    until("the stray listens", lambda: listens(port))
+    p.act(w["id"], "stop")
+    assert stray.wait(5) != 0
+    s = p.show(w["id"])
+    assert s["status"] == "stopped" and not listens(w["apps"][0]["port"]) and s["services"][0]["status"] == "stopped", s
+    until("nothing runs", lambda: not p.programs(), 5)
+    p.put_ok = p.act(w["id"], "start")
+    s = p.show(w["id"])
+    assert s["status"] == "ready" and s["apps"][0]["port"] == w["apps"][0]["port"], "ports are kept"
+    os.kill(int(p.sql("SELECT pid FROM programs WHERE app = 'web' AND status = 'running'")), signal.SIGKILL)
+    until("a dead app shows", lambda: p.show(w["id"])["status"] == "degraded")
+
+
+def case_agents():
+    p = Pulo("agents", 49400, grace=300)
+    p.open()
+    w = p.new("a")
+    p.sql("UPDATE workspaces SET kept = 0")
+
+    def arrive():
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(f"{p.home}/agents.sock")
+        s.sendall(f"{w['id']}\n".encode())
+        assert s.recv(64) == b"ok\n"
+        return s
+
+    first, second = arrive(), arrive()
+    first.close()
+    time.sleep(0.6)
+    assert p.show(w["id"])["status"] == "ready" and p.show(w["id"])["agents"] == 1
+    second.close()
+    until("it stops after the last agent left", lambda: p.show(w["id"])["status"] == "stopped")
+    until("nothing runs", lambda: not p.programs(), 5)
+
+
+def case_restart():
+    p = Pulo("restart", 49500)
+    p.open()
+    w = p.new("a")
+    run = p.ok("POST", f"/v1/workspaces/{w['id']}/run", {"command": f"exec /usr/bin/python3 {TOOLS}/nap.py 60"})
+    again = subprocess.run([DAEMON, "daemon", "serve"], env=p.env, capture_output=True, text=True, timeout=5)
+    assert again.returncode == 1 and "already running" in again.stderr, again.stderr
+    for name, mode in (("", 0o700), ("pulo.sock", 0o600), ("agents.sock", 0o600)):
+        assert os.stat(f"{p.home}/{name}").st_mode & 0o777 == mode, name
+    p.proc.terminate()
+    assert p.proc.wait(5) == 0, "SIGTERM stops it cleanly"
+    os.remove(f"{p.home}/pulo.sock")
+    started = [subprocess.Popen([DAEMON, "daemon", "serve"], env=p.env, cwd=p.base, stderr=subprocess.PIPE, text=True) for _ in range(6)]
+    said = [d.stderr.readline() for d in started]
+    assert said.count("ready\n") == 1 and sum("already running" in x for x in said) == 5, said
+    winner = started[said.index("ready\n")]
+    assert all(d.wait(5) == 1 for d in started if d is not winner) and winner.poll() is None
+    winner.terminate()
+    assert winner.wait(5) == 0
+    assert listens(w["apps"][0]["port"]), "workspaces keep running"
+    p.start()
+    s = p.show(w["id"])
+    assert s["status"] == "ready" and s["programs"][0]["id"] == run["id"] and s["programs"][0]["status"] == "running", s
+    p.act(w["id"], "destroy", {"force": True})
+    p.nothing_left()
+
+
+def refused_rm(p, w, *names):
+    """Removing is refused, saying what would be lost, and the folder stays."""
+    base = f"/v1/workspaces/{w['id']}"
+    error = p.refused("uncommitted_changes", "POST", f"{base}/destroy", {"force": False})
+    for name in names:
+        assert name in error["hint"] + error["message"], (name, error)
+    assert os.path.lexists(w["path"])
+    return error
+
+
+def case_work_is_safe():
+    p = Pulo("safe", 49050)
+    p.open()
+    w = p.new("a")
+    base, path = f"/v1/workspaces/{w['id']}", w["path"]
+    assert p.ok("GET", f"{base}/changes")["changes"] == []
+
+    # A copied file someone edited is their work, though git ignores it.
+    write(f"{p.repo}/.env.local", "KEY=root changed later\n")
+    assert p.ok("GET", f"{base}/changes")["changes"] == [], "a change in the main checkout isn't the workspace's"
+    write(f"{path}/.env.local", "KEY=mine\n")
+    assert p.ok("GET", f"{base}/changes")["changes"] == [".env.local"] and p.show(w["id"])["changes"] == 1
+    refused_rm(p, w, ".env.local")
+
+    # Everything a reset with --code deletes or overwrites is saved, however the branch ignores it.
+    with open(f"{path}/.gitignore", "a") as g:
+        g.write("notes/\n*.db\ndb/1.sql\nstaged.bin\n")
+    sh("git", "rm", "-q", "--cached", "db/1.sql", cwd=path)
+    sh("git", "commit", "-qam", "ignore more", cwd=path)
+    lost = {"notes/n.txt": "note", "x.db": "rows", "db/1.sql": "edited", "staged.bin": "staged"}
+    for name, text in lost.items():
+        write(f"{path}/{name}", text)
+    sh("git", "add", "-f", "staged.bin", cwd=path)
+    sh("git", "update-index", "--assume-unchanged", "pulo.yaml", cwd=path)
+    with open(f"{path}/pulo.yaml", "a") as g:
+        g.write("# quietly\n")
+    assert "pulo.yaml" in p.ok("GET", f"{base}/changes")["changes"]
+    op = p.act(w["id"], "reset", {"code": True})
+    kept = op["notes"][0].rsplit(" ", 1)[1]
+    assert open(f"{kept}/.env.local").read() == "KEY=mine\n" and os.stat(kept).st_mode & 0o777 == 0o700, op
+    assert open(f"{path}/.env.local").read() == "KEY=root changed later\n"
+    ref = sh("git", "for-each-ref", "--format=%(refname)", "refs/pulo/backup/a", cwd=p.repo)
+    for name, text in lost.items():
+        there = os.path.exists(f"{path}/{name}") and open(f"{path}/{name}").read() == text
+        assert there or sh("git", "show", f"{ref}:{name}", cwd=p.repo, check=False) == text, f"{name} is lost"
+    assert "# quietly" in sh("git", "show", f"{ref}:pulo.yaml", cwd=p.repo)
+
+    # Copied files that a branch commits are safe, and stop being anyone's worry.
+    write(f"{path}/.env.local", "KEY=committed\n")
+    sh("git", "add", "-f", ".env.local", cwd=path)
+    sh("git", "commit", "-qm", "track it", cwd=path)
+    assert ".env.local" not in p.ok("GET", f"{base}/changes")["changes"]
+
+    # What only the branch ignored is still there, and now shows as new.
+    shutil.rmtree(f"{path}/notes", ignore_errors=True)
+    if os.path.exists(f"{path}/x.db"):
+        os.remove(f"{path}/x.db")
+
+    # Commits that no branch holds.
+    sh("git", "checkout", "-q", "--detach", cwd=path)
+    write(f"{path}/kept.txt", "x")
+    sh("git", "add", "kept.txt", cwd=path)
+    sh("git", "commit", "-qm", "only here", cwd=path)
+    assert sh("git", "status", "--porcelain", cwd=path) == ""
+    refused_rm(p, w, "only here")
+    sh("git", "checkout", "-q", "pulo/a", cwd=path)
+
+    # Written while Pulo was stopping things: refused at the last moment.
+    late = p.ok("POST", f"{base}/run", {"command": f"exec /usr/bin/python3 {TOOLS}/late.py"})
+    until("it runs", lambda: p.ok("GET", f"{base}/logs/run-{late['id']}")["lines"] == ["up"])
+    op = p.finished(p.ok("POST", f"{base}/destroy", {"force": False}))
+    assert op["status"] == "failed" and op["error"]["code"] == "uncommitted_changes" and "late.txt" in op["error"]["hint"], op
+    assert open(f"{path}/late.txt").read() == "late"
+    assert os.path.exists(f"{p.home}/boxes/w.{w['id']}/disk"), "it refused after deleting the data"
+    os.remove(f"{path}/late.txt")
+
+    # A folder that lost its .git, or became a link to someone else's checkout, is left alone.
+    dot = open(f"{path}/.git").read()
+    write(f"{path}/unsaved.txt", "work")
+    os.remove(f"{path}/.git")
+    refused_rm(p, w, "lost its .git")
+    write(f"{path}/.git", dot)
+    os.rename(path, f"{path}.aside")
+    os.symlink(p.repo, path)
+    write(f"{p.repo}/main-only.txt", "main's")
+    refused_rm(p, w, "link")
+    head = sh("git", "symbolic-ref", "HEAD", cwd=p.repo)
+    op = p.finished(p.ok("POST", f"{base}/reset", {"code": True}))
+    assert op["status"] == "failed", op
+    assert sh("git", "symbolic-ref", "HEAD", cwd=p.repo) == head and open(f"{p.repo}/main-only.txt").read() == "main's"
+    p.act(w["id"], "destroy", {"force": True})
+    assert open(f"{p.repo}/main-only.txt").read() == "main's" and not os.path.lexists(path)
+    assert len(sh("git", "worktree", "list", cwd=p.repo).splitlines()) == 1
+    shutil.rmtree(f"{path}.aside")
+    assert open(f"{kept}/.env.local").read() == "KEY=mine\n", "rm took the copies a reset had kept"
+
+    # Git set to write relative paths between a repository and its worktrees.
+    sh("git", "config", "worktree.useRelativePaths", "true", cwd=p.repo)
+    r = p.new("r")
+    sh("git", "worktree", "repair", "--relative-paths", r["path"], cwd=p.repo)
+    assert p.ok("GET", f"/v1/workspaces/{r['id']}/changes")["changes"] == []
+
+    # Work inside a submodule, and inside a submodule of that.
+    for name in ("inner", "outer"):
+        sh("git", "init", "-q", f"{p.base}/{name}")
+        write(f"{p.base}/{name}/f", name)
+        sh("git", "add", ".", cwd=f"{p.base}/{name}")
+        sh("git", "commit", "-qm", name, cwd=f"{p.base}/{name}")
+    allow = ("git", "-c", "protocol.file.allow=always", "submodule")
+    sh(*allow, "add", "-q", f"{p.base}/inner", "in", cwd=f"{p.base}/outer")
+    sh("git", "commit", "-qam", "in", cwd=f"{p.base}/outer")
+    sh(*allow, "add", "-q", f"{p.base}/outer", "out", cwd=r["path"])
+    sh(*allow, "update", "-q", "--init", "--recursive", cwd=r["path"])
+    sh("git", "commit", "-qam", "out", cwd=r["path"])
+    assert p.ok("GET", f"/v1/workspaces/{r['id']}/changes")["changes"] == []
+    write(f"{r['path']}/out/in/f", "deep work")
+    refused_rm(p, r, "out/in")
+    p.act(r["id"], "destroy", {"force": True})
+    p.nothing_left()
+
+
+def case_careful():
+    failing = MANIFEST.replace("      PASSWORD: ${secret.db}\n", "      PASSWORD: ${secret.db}\n      FAIL: \"1\"\n")
+    p = Pulo("careful", 49150, manifest=failing)
+    p.open()
+
+    # A retried create that needs another box also builds its seed again.
+    op = p.ok("POST", f"{p.p}/workspaces", {"name": "a"})
+    failed = p.finished(op)
+    assert failed["status"] == "failed" and failed["error"]["code"] == "engine_failed", failed
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace("image: postgres:18-alpine", "image: valkey/valkey:8-alpine"))
+    p.open()
+    again = p.act(op["workspace"], "start")
+    assert [s["detail"] for s in again["steps"] if s["name"] == "seed"] == ["built"], again
+    w = p.show(op["workspace"])
+    base, path = f"/v1/workspaces/{w['id']}", w["path"]
+
+    # A worker that died after making the worktree, before saying so: what is in it is kept.
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace(f"exec /usr/bin/python3 {TOOLS}/web.py", "exit 1"))
+    p.open()
+    b = p.ok("POST", f"{p.p}/workspaces", {"name": "b"})
+    assert p.finished(b)["status"] == "failed"
+    p.sql(f"UPDATE operations SET steps = replace(steps, '\"name\":\"worktree\",\"status\":\"done\"', '\"name\":\"worktree\",\"status\":\"waiting\"') WHERE id = {b['id']}")
+    theirs = p.show(b["workspace"])
+    write(f"{theirs['path']}/fix.txt", "by hand")
+    write(f"{p.repo}/pulo.yaml", MANIFEST)
+    p.open()
+    p.act(b["workspace"], "start")
+    assert open(f"{theirs['path']}/fix.txt").read() == "by hand"
+    refused_rm(p, theirs, "fix.txt")
+
+    # A .git that leads somewhere else never gets git run on it.
+    dot = open(f"{path}/.git").read()
+    sh("git", "init", "-q", f"{path}/fake")
+    write(f"{path}/x.sh", f"#!/bin/sh\ntouch {p.base}/ran\n")
+    os.chmod(f"{path}/x.sh", 0o755)
+    sh("git", "-C", f"{path}/fake", "config", "core.fsmonitor", f"{path}/x.sh")
+    sh("git", "-C", f"{path}/fake", "config", "core.worktree", path)
+    write(f"{path}/.git", "gitdir: ./fake/.git\n")
+    refused_rm(p, w, "belongs to another folder")
+    p.show(w["id"])
+    assert not os.path.exists(f"{p.base}/ran"), "the agent's script was run"
+    write(f"{path}/.git", dot)
+    shutil.rmtree(f"{path}/fake")
+    os.remove(f"{path}/x.sh")
+
+    # A record from before the Mac last started names a group that is someone else's now.
+    shell = subprocess.Popen(["/bin/sh", "-c", f"/usr/bin/python3 {TOOLS}/nap.py 40 >/dev/null & echo $!"], cwd=p.base, start_new_session=True, stdout=subprocess.PIPE, text=True)
+    child = int(shell.stdout.readline())
+    shell.wait(5)
+    p.sql(f"INSERT INTO programs (id, workspace, app, command, pid, started, port, status) VALUES (90, {w['id']}, '', 'old', {shell.pid}, 1, 0, 'running')")
+    until("it is noted as gone", lambda: p.sql("SELECT status FROM programs WHERE id = 90") == "exited")
+    p.act(w["id"], "stop")
+    os.kill(child, 0)  # still there
+    os.kill(child, signal.SIGKILL)
+
+    # What the commands get to see is approved too.
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace("env:\n  DB:", "env:\n  NODE_OPTIONS: --require ./x.js\n  DB:"))
+    p.refused("not_trusted", "POST", f"{base}/start")
+    p.refused("not_trusted", "POST", f"{base}/run", {"command": "true"})
+    write(f"{p.repo}/pulo.yaml", MANIFEST)
+    for ws in (w["id"], b["workspace"]):
+        p.act(ws, "destroy", {"force": True})
+    p.nothing_left()
+
+
+def chaos(name, first, what):
+    """Kills the daemon, the worker or both at random moments of create, reset and destroy."""
+    p = Pulo(name, first)
+    p.open()
+    rng = random.Random()
+    kills = {"create": 0, "reset": 0, "destroy": 0}
+
+    def kill_during(op):
+        time.sleep(rng.uniform(0, 0.9 if op["kind"] == "create" else 0.35))
+        target = what if what != "both" else rng.choice(["daemon", "worker", "daemon+worker"])
+        if "worker" in target:
+            pid = p.sql(f"SELECT pid FROM operations WHERE id = {op['id']} AND status = 'running' AND pid > 0")
+            if pid and f"{DAEMON} daemon work {op['id']}" in sh("/bin/ps", "-o", "command=", "-p", pid, check=False):
+                os.kill(int(pid), signal.SIGKILL)
+                kills[op["kind"]] += 1
+        if "daemon" in target:
+            if p.ok("GET", f"/v1/operations/{op['id']}")["status"] == "running" and "worker" not in target:
+                kills[op["kind"]] += 1
+            p.kill_daemon()
+            p.start()
+
+    def survive(method, path, body):
+        op = p.ok(method, path, body)
+        kill_during(op)
+        end = p.finished(op)
+        assert end["status"] in ("done", "failed"), end
+        assert not any(s["status"] == "running" for s in end["steps"]), end
+        return op, end
+
+    begin = time.time()
+    rounds = 0
+    while rounds < 1 or (time.time() - begin < 12 and rounds < 4):
+        rounds += 1
+        op, end = survive("POST", f"{p.p}/workspaces", {"name": "a"})  # the same name every round
+        ws = op["workspace"]
+        base = f"/v1/workspaces/{ws}"
+        if end["status"] == "failed":
+            assert p.show(ws)["status"] == "failed"
+            p.act(ws, "start")
+        w = p.show(ws)
+        assert w["status"] == "ready" and p.db(w) == ["one"], w
+        p.put(w, "junk")
+        write(f"{w['path']}/mine.txt", f"round {rounds}")
+        _, end = survive("POST", f"{base}/reset", {"code": True})
+        if end["status"] == "failed":
+            p.act(ws, "reset", {"code": True})
+        w = p.show(ws)
+        assert w["status"] == "ready" and p.db(w) == ["one"] and not os.path.exists(f"{w['path']}/mine.txt"), w
+        saved = sh("git", "log", "--all", "--format=%H", "--", "mine.txt", cwd=p.repo).split()
+        assert any(sh("git", "show", f"{c}:mine.txt", cwd=p.repo, check=False) == f"round {rounds}" for c in saved), "the backup was lost"
+        _, end = survive("POST", f"{base}/destroy", {"force": False})
+        if end["status"] == "failed":
+            p.act(ws, "destroy", {"force": True})
+        p.nothing_left()
+        sh("git", "branch", "-qD", "pulo/a", cwd=p.repo)
+    print(f"        {name}: {rounds} rounds, killed {kills}", flush=True)
+
+
+def case_kill_worker():
+    chaos("worker", 49600, "worker")
+
+
+def case_kill_daemon():
+    chaos("daemon", 49700, "daemon")
+
+
+def case_kill_both():
+    chaos("both", 49800, "both")
+
+
+def psql(w, statement):
+    url = dict(e.split("=", 1) for e in w["env"])["DATABASE_URL"]
+    return sh("psql", url, "-qAtX", "-v", "ON_ERROR_STOP=1", "-c", statement)
+
+
+def case_vm():
+    """Two workspaces with Postgres in real VMs: one wrecks its data and gets it back."""
+    lib = f"{ROOT}/dist/lib"
+    assert os.path.exists(f"{lib}/init.cpio"), "run tools/build.sh first"
+    # About 100 MB of rows.
+    fill = "create table notes as select n, repeat(md5(n::text), 12) body from generate_series(1, 220000) n"
+    write(f"{TOOLS}/seed.sql", fill)
+    p = Pulo("vm", 49900, lib=lib, manifest=f"""version: 1
+name: demo
+services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+    data: /var/lib/postgresql
+    env:
+      POSTGRES_PASSWORD: ${{secret.db}}
+    ready: pg_isready -U postgres
+env:
+  DATABASE_URL: postgres://postgres:${{secret.db}}@${{services.db.address}}/postgres
+seed:
+  run:
+    - psql "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -f {TOOLS}/seed.sql
+""")
+    p.open()
+
+    def timed(what, work):
+        begin = time.time()
+        out = work()
+        print(f"        {what}: {time.time() - begin:.1f} s", flush=True)
+        return out
+
+    def new(name):
+        w = p.new(name)
+        w["env"] = p.ok("GET", f"/v1/workspaces/{w['id']}/env")["env"]
+        return w
+
+    one = timed("first create, seeding the database", lambda: new("a"))
+    two = timed("second create, from the seed", lambda: new("b"))
+    assert psql(two, "select count(*) from notes") == "220000"
+    print(f"        database: {psql(two, 'select pg_size_pretty(pg_database_size(current_database()))')}", flush=True)
+    stop, failures, asked = threading.Event(), [], [0]
+
+    def keep_asking():
+        try:
+            while not stop.is_set():
+                assert psql(two, "select count(*) from notes") == "220000"
+                asked[0] += 1
+        except Exception as e:
+            failures.append(e)
+
+    other = threading.Thread(target=keep_asking)
+    other.start()
+    try:
+        psql(one, "drop table notes")
+        before = asked[0]
+        timed("reset", lambda: p.act(one["id"], "reset"))
+        assert psql(one, "select count(*) from notes") == "220000"
+        during = asked[0] - before
+    finally:
+        stop.set()
+        other.join(timeout=15)
+    assert not failures and during > 0, (failures, during)
+    print(f"        the other answered {during} queries during the reset, none failed", flush=True)
+    ports = p.ok("GET", "/v1/ports")["ports"]
+    assert {x["workspace"] for x in ports if x["workspace"]} == {"a", "b"}, ports
+    timed("destroy both", lambda: [p.act(w["id"], "destroy") for w in (one, two)])
+    p.nothing_left()
+
+
+def attempt(case):
+    begin = time.time()
+    try:
+        case()
+        print(f"ok    {case.__name__[5:]} ({time.time() - begin:.1f} s)", flush=True)
+        return True
+    except Exception as e:
+        import traceback
+        at = [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.filename == __file__]
+        print(f"FAIL  {case.__name__[5:]} (lines {at}): {type(e).__name__}: {str(e)[:3000]}", flush=True)
+        return False
+
+
+def clean():
+    # Daemons first, so nothing starts anything new.
+    for _ in range(3):
+        subprocess.run(["/usr/bin/pkill", "-9", "-f", os.path.basename(W)], capture_output=True)
+        time.sleep(0.1)
+    shutil.rmtree(W, ignore_errors=True)
+
+
+def give_up():
+    print("FAIL  out of time", flush=True)
+    clean()
+    os._exit(1)
+
+
+DAEMON = os.environ.get("DAEMON")
+ok = False
+try:
+    for name, text in SCRIPTS.items():
+        write(f"{TOOLS}/{name}", text)
+    built = f"{W}/daemon_tool"
+    if DAEMON:
+        shutil.copy(DAEMON, built)  # its path marks what belongs to this run
+    else:
+        subprocess.run(["blood", "build", "daemon_tool.main", "--release", "-o", built], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=200)
+    DAEMON = built
+    assert os.path.isdir(CACHE), f"{CACHE} is missing; tests/pulo.py fills it"
+    if sys.argv[1:] == ["vm"]:  # macOS only lets a signed program start a VM
+        subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", f"{ROOT}/apps/cli/entitlements.plist", built], check=True, capture_output=True, timeout=30)
+    watchdog = threading.Timer(50, give_up)
+    watchdog.daemon = True
+    watchdog.start()
+    cases = [v for k, v in list(globals().items()) if k.startswith("case_") and (k[5:] in sys.argv[1:] or len(sys.argv) == 1 and k != "case_vm")]
+    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+        ok = all(list(pool.map(attempt, cases)))
+finally:
+    clean()
+sys.exit(not ok)

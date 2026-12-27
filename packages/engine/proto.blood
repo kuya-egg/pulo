@@ -3,7 +3,7 @@
 namespace engine
 
 @derive(std.Json)
-struct Wanted { name: str, device: str, env: Vec<str>, memory_mb: u64, command: Vec<str> }
+struct Wanted { name: str, device: str, env: Vec<str>, memory_mb: u64, command: Vec<str>, ports: Vec<u16>, ready: str }
 
 @derive(std.Json)
 struct Order { version: u64, now_ns: i64, services: Vec<Wanted> }
@@ -28,7 +28,9 @@ fn order(spec: Spec, devices: [str], now_ns: i64) -> str {
     let services: Vec<Wanted> = []
     for i in 0..spec.services.len() {
         let s = spec.services[i]
-        services.push(Wanted { name: s.name.clone(), device: devices[i].clone(), env: s.env.clone(), memory_mb: s.memory_mb, command: s.command.clone() })
+        let ports: Vec<u16> = []
+        for p in s.ports { ports.push(p.container) }
+        services.push(Wanted { name: s.name.clone(), device: devices[i].clone(), env: s.env.clone(), memory_mb: s.memory_mb, command: s.command.clone(), ports: move ports, ready: s.ready.clone() })
     }
     std.json.encode(Order { version: 1, now_ns: now_ns, services: move services })
 }
@@ -43,8 +45,20 @@ fn starting(spec: Spec) -> Status {
     Status { status: "starting", services: move services, error: "" }
 }
 
+/// For each service, whether it has a ready check that hasn't passed yet.
+fn unchecked(spec: Spec) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for s in spec.services { out.push(s.ready != "") }
+    out
+}
+
+/// Ready once a port is open, if it has any, and its check has passed, if it has one.
+fn settle(mut s: ServiceState, waiting: bool) {
+    if s.status == "running" && !waiting && (s.ports.is_empty() || (s.ports.any { p => p.open })) { s.status = "ready" }
+}
+
 /// Brings the status up to date with one line from the guest.
-fn apply(mut status: Status, line: [u8]) -> Effect {
+fn apply(mut status: Status, mut waiting: Vec<bool>, line: [u8]) -> Effect {
     let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => { return .Note { line: "ignored a line from the VM that was not text" } } }
     let e = std.json.decode<GuestEvent>(text) catch { std.json.Bad { .. } => { return .Note { line: "ignored a line from the VM that was not an event" } } }
     if e.event == "stopped" { return .Stopped }
@@ -57,19 +71,23 @@ fn apply(mut status: Status, line: [u8]) -> Effect {
     let effect: Effect = .Nothing
     match e.event {
         "started" => {
-            if status.services[at].status == "starting" {
-                status.services[at].status = if status.services[at].ports.is_empty() { "ready" } else { "running" }
-            }
+            if status.services[at].status == "starting" { status.services[at].status = "running" }
+            settle(mut status.services[at], waiting[at])
         }
         "ready" => {
             if status.services[at].status != "exited" {
                 for i in 0..status.services[at].ports.len() {
                     if status.services[at].ports[i].container.to_i64() == e.value {
                         status.services[at].ports[i].open = true
-                        status.services[at].status = "ready"
+                        if status.services[at].status == "starting" { status.services[at].status = "running" }
                     }
                 }
+                settle(mut status.services[at], waiting[at])
             }
+        }
+        "healthy" => {
+            waiting[at] = false
+            settle(mut status.services[at], false)
         }
         "exited" => { gone(mut status.services[at], e.value) }
         "failed" => {
@@ -103,12 +121,13 @@ priv fn two_services() -> Spec {
 }
 
 priv fn say(mut status: Status, event: str, service: str, value: i64) -> Effect {
-    apply(mut status, std.bytes.of_str(std.json.encode(GuestEvent { event: event.clone(), service: service.clone(), value: value, text: "why" })))
+    let waiting: Vec<bool> = [false, false]
+    apply(mut status, mut waiting, std.bytes.of_str(std.json.encode(GuestEvent { event: event.clone(), service: service.clone(), value: value, text: "why" })))
 }
 
 test "the order names every service and its disk" {
     let text = order(two_services(), ["vdb", "vdc"], 5)
-    assert text == r#"{"version":1,"now_ns":5,"services":[{"name":"db","device":"vdb","env":["A=1"],"memory_mb":512,"command":[]},{"name":"job","device":"vdc","env":[],"memory_mb":64,"command":["true"]}]}"#
+    assert text == r#"{"version":1,"now_ns":5,"services":[{"name":"db","device":"vdb","env":["A=1"],"memory_mb":512,"command":[],"ports":[5432],"ready":""},{"name":"job","device":"vdc","env":[],"memory_mb":64,"command":["true"],"ports":[],"ready":""}]}"#
 }
 
 test "a box runs once everything has started, and a service is ready when a port opens" {
@@ -127,6 +146,21 @@ test "a box runs once everything has started, and a service is ready when a port
     assert s.services[0].status == "exited"
 }
 
+test "a service with a check is ready once a port is open and the check has passed" {
+    let spec = two_services()
+    spec.services[0].ready = "pg_isready"
+    spec.services[1].ready = "true"
+    let s = starting(spec)
+    let waiting = unchecked(spec)
+    for line in [r#"{"event":"started","service":"db","value":0,"text":""}"#, r#"{"event":"started","service":"job","value":0,"text":""}"#, r#"{"event":"ready","service":"db","value":5432,"text":""}"#] {
+        let _ = apply(mut s, mut waiting, std.bytes.of_str(line))
+    }
+    assert s.services[0].status == "running" && s.services[1].status == "running"
+    let _ = apply(mut s, mut waiting, std.bytes.of_str(r#"{"event":"healthy","service":"db","value":0,"text":""}"#))
+    let _ = apply(mut s, mut waiting, std.bytes.of_str(r#"{"event":"healthy","service":"job","value":0,"text":""}"#))
+    assert s.services[0].status == "ready" && s.services[1].status == "ready"
+}
+
 test "failures and the end" {
     let s = starting(two_services())
     assert say(mut s, "failed", "job", 0) is .Log { service: 1, .. }
@@ -137,8 +171,9 @@ test "failures and the end" {
 
 test "junk from the VM changes nothing" {
     let s = starting(two_services())
-    assert apply(mut s, b"not json") is .Note { .. }
-    assert apply(mut s, [255, 254]) is .Note { .. }
+    let waiting: Vec<bool> = [false, false]
+    assert apply(mut s, mut waiting, b"not json") is .Note { .. }
+    assert apply(mut s, mut waiting, [255, 254]) is .Note { .. }
     assert say(mut s, "exited", "nobody", 1) is .Note { .. }
     assert s.status == "starting" && s.services[0].status == "starting"
 }

@@ -1,0 +1,61 @@
+/// Test only: calls the library the way the daemon does, for what `pulo box` has no command for.
+///
+/// Build: blood build boxes.driver.main. Run: driver VERB ID [ARG...], with PULO_HOME and PULO_LIB.
+namespace boxes.driver
+
+fn env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").clone() }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { _ => {} } }
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0 } }
+
+/// `create ID DISK EXTRA_PORTS [NAME IMAGE READY KEY=VALUE]...`, where READY, DISK and KEY=VALUE may be "".
+fn wants(rest: [str]) -> Vec<boxes.Want> {
+    let out: Vec<boxes.Want> = []
+    let i: u64 = 0
+    while i + 4 <= rest.len() {
+        let env: Vec<str> = if rest[i + 3] == "" { [] } else { [rest[i + 3].clone()] }
+        out.push(boxes.Want { name: rest[i].clone(), image: rest[i + 1].clone(), env: move env, memory_mb: 512, ready: rest[i + 2].clone(), port: 0 })
+        i += 4
+    }
+    move out
+}
+
+fn run(a: [str]) -> u8
+    needs {
+        vz.Vz, engine.Posix, boxes.Sys, image.Ns, image.Posix, image.Cc, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
+        std.sys.Process, std.sys.Signals, std.sys.Stdio, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool,
+    }
+    fails { boxes.Failed } {
+    let home = env("PULO_HOME")
+    let id = a[1].clone()
+    match a[0] {
+        "engine" => { return engine.run(id, env("PULO_LIB")) }
+        "create" => { let _ = boxes.create(home, env("PULO_LIB"), id, wants(a[4..a.len()]), [], 0, 0, number(a[3]), a[2])? }
+        "start" => { boxes.start(home, id)? }
+        "stop" => {
+            let trouble = boxes.stop(home, id)?
+            if trouble != "" { say(trouble) }
+        }
+        "cut" => { boxes.cut(home, id)? }
+        "swap" => { boxes.swap_disk(home, id, a[2])? }
+        "save" => { boxes.save_disk(home, id, a[2])? }
+        "remove" => { boxes.remove(home, id)? }
+        "status" => { say(std.json.encode(boxes.status(home, id)?)) }
+        "spec" => { say(std.json.encode(boxes.spec(home, id)?)) }
+        _ => { return 2 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
+        objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let a = std.os.args()
+        if a.len() < 2 { return 2 }
+        run(a) catch { boxes.Failed { code, why } => { std.sys.Stdio.eprintln("error: $why"); code } }
+    }
+}

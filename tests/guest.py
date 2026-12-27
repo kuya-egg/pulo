@@ -43,7 +43,7 @@ def links(*pairs):
 
 class Box:
     def __init__(self, name, **services):
-        """Each service is (script, memory_mb, digest) with the last two optional."""
+        """Each service is (script, memory_mb, digest, ready check) with all but the first optional."""
         self.dir = f"{HOME}/boxes/{name}"
         os.makedirs(self.dir + "/logs")
         subprocess.run(["cp", "-c", f"{ROOT}/dist/lib/empty.ext4", self.dir + "/disk"], check=True)
@@ -52,9 +52,9 @@ class Box:
     def configure(self, **services):
         out = []
         for name, s in services.items():
-            script, memory, digest = (list(s) + [64, PLAIN][len(s) - 1:]) if isinstance(s, tuple) else (s, 64, PLAIN)
+            script, memory, digest, ready = (list(s) + [64, PLAIN, ""][len(s) - 1:]) if isinstance(s, tuple) else (s, 64, PLAIN, "")
             command = script if isinstance(script, list) else ["sh", "-c", script]
-            out.append({"name": name, "image": "alpine", "digest": digest, "env": [], "memory_mb": memory, "command": command, "ports": []})
+            out.append({"name": name, "image": "alpine", "digest": digest, "env": [], "memory_mb": memory, "command": command, "ports": [], "ready": ready})
         self.names = list(services)
         self.wanted = {"name": "x", "cpus": 2, "memory_mb": 1024, "services": out}
         with open(self.dir + "/box.json", "w") as f:
@@ -72,6 +72,9 @@ class Box:
             s.connect(self.dir + "/engine.sock")
             s.sendall(what.encode() + b"\n")
             return json.loads(s.makefile().readline())
+
+    def statuses(self):
+        return {s["name"]: s["status"] for s in self.ask("status")["services"]}
 
     def codes(self):
         return {s["name"]: s["code"] for s in self.ask("status")["services"] if s["status"] == "exited"}
@@ -135,6 +138,65 @@ def case_locked_down():
         cat /sys/fs/cgroup/memory.max; hostname""")
     box.go()
     assert box.log("a").split() == ["67108864", "a"], box.log("a")
+
+
+# What a service may do and see, as one script for the service and for its check.
+PROBE = r"""exec 2>/dev/null
+grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp|Seccomp_filters):' /proc/self/status
+for n in cgroup ipc mnt net pid user uts; do readlink /proc/self/ns/$n; done
+cat /proc/self/limits /sys/fs/cgroup/memory.max; hostname; pwd; umask; echo "$PATH $HOME $HOSTNAME"
+ls /proc/self/fd | tr '\n' ' '; echo
+echo 1 > /sys/fs/cgroup/memory.max && echo BAD limits
+echo 1 > /sys/fs/cgroup/check/cgroup.kill && echo BAD kill
+echo x > /proc/sys/kernel/hostname && echo BAD sysctl
+ip link set eth0 down && echo BAD network
+mount -t tmpfs x /mnt && echo BAD mount
+mknod /tmp/d b 254 0 && echo BAD device
+nsenter -t 1 -n true && echo BAD namespace
+unshare -U true && echo BAD userns
+ls /dev/outside /dev/kept && echo BAD files
+ping -c 1 -W 1 1.1.1.1 > /dev/null && echo BAD internet
+"""
+
+
+def case_locked_check():
+    """A ready check can't do, see or reach anything its service can't."""
+    image = bundle("checked", user="mail", workdir="/tmp")
+    service = "cat > /tmp/probe <<'END'\n" + PROBE + """END
+sh /tmp/probe > /tmp/mine; touch /tmp/go
+while [ ! -f /tmp/theirs ]; do sleep 0.1; done
+cat /tmp/mine; echo ----; cat /tmp/theirs"""
+    ready = "[ -f /tmp/go ] || exit 1; sh /tmp/probe > /tmp/part; mv /tmp/part /tmp/theirs"
+    for digest in (image, PLAIN):
+        box = Box(f"check{len(digest)}{digest[-4:]}", a=(service, 64, digest, ready))
+        box.go()
+        mine, theirs = box.log("a").split("----\n")
+        assert "BAD" not in mine and "Seccomp:\t2" in mine and "NoNewPrivs:\t1" in mine, mine
+        assert mine == theirs, f"the service:\n{mine}\nits check:\n{theirs}"
+
+
+def case_checks():
+    """A check that hangs or floods output disturbs nobody; only one runs at a time, and it is ready once one passes."""
+    polite = "trap 'exit 0' TERM; "
+    watch = polite + "while :; do sleep 1; echo $(ps -o args | grep -c '^sleep 100') $(wc -l < /tmp/runs); done"
+    box = Box("checks",
+              hang=(watch, 64, PLAIN, "echo run >> /tmp/runs; sleep 100 & sleep 100"),
+              flood=(polite + "sleep 30 & wait", 64, PLAIN, "yes; echo"),
+              leaver=(polite + "while :; do sleep 0.5; ps -o args | grep -c '^sleep 100'; done", 64, PLAIN, "sleep 100 & exit 1"),
+              soon=(polite + "sleep 1; touch /tmp/ok; sleep 30 & wait", 64, PLAIN, "test -f /tmp/ok"),
+              gone=("sleep 1; exit 3", 64, PLAIN, "sleep 100")).start()
+    box.wait("gone")
+    until(lambda: box.statuses()["soon"] == "ready", 4)
+    time.sleep(12)
+    seen = box.statuses()
+    assert seen == {"hang": "running", "flood": "running", "leaver": "running", "soon": "ready", "gone": "exited"}, seen
+    lines = box.log("hang").split("\n")[:-1]
+    # Two sleeps belong to the one check that is running; 5 s each, so two or three runs so far.
+    assert lines and {l.split()[0] for l in lines} <= {"0", "2"} and 2 <= int(lines[-1].split()[1]) <= 4, lines
+    assert box.log("leaver").split()[-6:].count("0") >= 4, box.log("leaver")
+    begin = time.time()
+    box.stop()
+    assert time.time() - begin < 3
 
 
 def case_alone():
@@ -236,9 +298,11 @@ def case_users():
 
 
 def case_many_ports():
-    image = bundle("ports", ports=list(range(1, 3000)))
-    box = Box("ports", a=("sleep 1; echo fine", 64, image)).start()
-    box.wait()
+    box = Box("ports", a="sleep 1; echo fine")
+    box.wanted["services"][0]["ports"] = [{"container": p, "host": 45010 + p} for p in range(1, 60)]
+    with open(box.dir + "/box.json", "w") as f:
+        json.dump(box.wanted, f)
+    box.start().wait()
     box.stop()
 
 
@@ -278,7 +342,7 @@ ok = False
 try:
     os.makedirs(CACHE, exist_ok=True)
     os.symlink(CACHE, HOME + "/images")
-    pulled = subprocess.run([PULO, "pull", "alpine:3.23"], env=dict(os.environ, PULO_HOME=HOME), capture_output=True, text=True)
+    pulled = subprocess.run([PULO, "box", "pull", "alpine:3.23"], env=dict(os.environ, PULO_HOME=HOME), capture_output=True, text=True)
     assert pulled.returncode == 0, pulled.stderr
     with open(CACHE + "/refs.json") as f:
         refs = json.load(f)

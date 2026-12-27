@@ -30,6 +30,8 @@ struct Box {
     order_services: Spec
     devices: Vec<str>
     status: Status
+    /// See `unchecked`.
+    waiting_checks: Vec<bool>
     socket: i32
     listeners: Vec<Listener>
     console: i32
@@ -94,7 +96,7 @@ fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio 
         return
     }
     for line in b.said.push(part[0..n.to_u64()]) {
-        match apply(mut b.status, line) {
+        match apply(mut b.status, mut b.waiting_checks, line) {
             .Nothing => {}
             .Log { service, line } => { b.logs[service].line(line) }
             .Note { line } => {
@@ -200,6 +202,13 @@ fn serve_client(mut b: Box, i: u64) -> bool needs { Posix } {
     if said == "stop\n" {
         b.clients[i].wants_stop = true
         begin_stop(mut b)
+        return true
+    }
+    // The power goes now: the disk is about to be thrown away.
+    if said == "cut\n" {
+        b.clients[i].wants_stop = true
+        if !b.failed { b.status.status = "stopping" }
+        b.done = true
         return true
     }
     !said.contains("\n") && b.clients[i].said.len() < 64

@@ -1,0 +1,129 @@
+/// A project's pulo.yaml, approval, secrets and the environment its commands get.
+namespace daemon
+
+fn invalid_manifest(why: str) -> Oops { oops(422, "invalid_manifest", why, "Fix pulo.yaml in the project's main folder; 'pulo init' writes a starter one.") }
+
+/// Read from the main checkout only, so an agent editing its own copy changes nothing.
+fn load_manifest(root: str) -> manifest.Manifest needs { std.sys.Fs } fails { Oops } {
+    let path = "$root/pulo.yaml"
+    if !exists(path) { fail invalid_manifest("There is no pulo.yaml in $root.") }
+    let text = read_text(path)?
+    manifest.parse(text) catch {
+        manifest.Invalid { line, why, hint } => {
+            let at = if line == 0 { "pulo.yaml" } else { "pulo.yaml line $line" }
+            fail oops(422, "invalid_manifest", "$at: $why", hint)
+        }
+    }
+}
+
+fn encoded(commands: Vec<str>) -> str { std.json.encode(commands) }
+
+fn require_trust(p: Project, m: manifest.Manifest) fails { Oops } {
+    if encoded(manifest.commands(m)) != p.approved {
+        fail oops(409, "not_trusted", "The commands in pulo.yaml haven't been approved.", "Read them and approve with 'pulo trust'.")
+    }
+}
+
+/// The project's passwords, making any that are new. They never change once made.
+fn secrets_of(home: str, project: str, names: Vec<str>) -> Map<str, str> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Random } fails { Oops } {
+    let message = "secrets.json in Pulo's folder can't be used."
+    try {
+        let lock = std.sys.Fs.lock_path("$home/secrets.lock")?
+        defer lock.release()
+        let path = "$home/secrets.json"
+        let all: Map<str, Map<str, str>> = if std.sys.Fs.exists(path)? {
+            let text = std.sys.Fs.read_text(path)?
+            std.json.decode<Map<str, Map<str, str>>>(text) catch { std.json.Bad { .. } => { fail internal(message) } }
+        } else { Map.new<str, Map<str, str>>() }
+        let mine = all.lookup(project) ?? Map.new<str, str>()
+        let added = false
+        for name in names {
+            if mine.contains(name) { continue }
+            let secret = std.bytes.Bytes.new()
+            for b in std.sys.Random.bytes(32)? { secret.push_byte("abcdefghijklmnopqrstuvwxyz012345".byte((b % 32).to_u64())) }
+            mine.insert(name.clone(), secret.into_str_lossy())
+            added = true
+        }
+        if added {
+            let _ = all.remove(project)
+            all.insert(project.clone(), mine.clone())
+            let part = "$path.part"
+            std.sys.write_text(part, "")?
+            provide { std.mem.Arena } {
+                let c = std.ffi.CStr.from_str(part) catch { std.Malformed { .. } => { fail internal(message) } }
+                let _ = Sys.chmod(c, 384) catch { std.os.Errno { .. } => { fail internal(message) } }
+            }
+            std.sys.write_text(part, std.json.encode(all))?
+            std.sys.Fs.rename(part, path)?
+        }
+        mine
+    } catch {
+        _ => { fail internal(message) }
+    }
+}
+
+/// Where one set of services and apps can be reached, for `${...}` in the manifest.
+fn values(secrets: Map<str, str>, services: Vec<engine.Service>, apps: Vec<App>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    secrets.for_each { name, value => out.insert("secret.$name", value.clone()) }
+    for s in services {
+        if s.ports.is_empty() { continue }
+        let port = s.ports[0].host
+        out.insert("services.${s.name}.address", "127.0.0.1:$port")
+        out.insert("services.${s.name}.host", "127.0.0.1")
+        out.insert("services.${s.name}.port", "$port")
+    }
+    for a in apps {
+        out.insert("apps.${a.name}.url", "http://localhost:${a.port}")
+        out.insert("apps.${a.name}.port", "${a.port}")
+    }
+    out
+}
+
+fn resolve(list: Vec<str>, known: Map<str, str>) -> Vec<str> fails { Oops } {
+    manifest.resolve(list, { key => known.lookup(key) }) catch {
+        manifest.Invalid { why, hint, .. } => { fail oops(422, "invalid_manifest", "pulo.yaml: $why", hint) }
+    }
+}
+
+/// `KEY=VALUE` lists laid over each other: a later one wins.
+fn layered(lists: Vec<Vec<str>>) -> Vec<str> {
+    let set = Map.new<str, str>()
+    for list in lists {
+        for entry in list {
+            let parts = entry.split("=")
+            if parts.len() < 2 { continue }
+            set.insert(parts[0].clone(), entry.clone())
+        }
+    }
+    let out: Vec<str> = []
+    set.for_each { _, entry => out.push(entry.clone()) }
+    out
+}
+
+fn base_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in ["PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    env
+}
+
+/// What the manifest's `env` adds for a workspace, with everything filled in.
+fn workspace_env(home: str, p: Project, w: Ws, m: manifest.Manifest) -> Vec<str>
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Oops } {
+    let secrets = secrets_of(home, p.name, manifest.secrets(m))?
+    let spec = box_spec(home, box_id(w.id))?
+    let env = resolve(m.env, values(secrets, spec.services, apps(home, w.id)?))?
+    env.push("PULO_WORKSPACE=${w.name}")
+    env.push("PULO_HOME=$home")
+    env
+}
+
+fn box_spec(home: str, id: str) -> engine.Spec needs { std.sys.Fs } fails { Oops } {
+    boxes.spec(home, id) catch {
+        boxes.Failed { why, .. } => { fail step_failed("The workspace's services aren't set up: $why.", "Wait for it to be created, or remove it with 'pulo rm'.") }
+    }
+}
+
+test "later settings win" {
+    assert layered([["A=1", "B=2"], ["A=3=4"]]) == ["A=3=4", "B=2"]
+}

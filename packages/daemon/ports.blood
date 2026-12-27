@@ -1,0 +1,89 @@
+/// Who is listening on which port, on the whole Mac.
+namespace daemon
+
+@derive(std.Json)
+struct Port { port: i64, address: str, pid: i64, program: str, workspace: str, managed: bool, project: str }
+
+/// Reads `lsof -F pcn`: a `p` line starts a process, then `c` its name, then an `n` line per socket.
+fn parse_lsof(out: str) -> Vec<Port> {
+    let ports: Vec<Port> = []
+    let pid: i64 = 0
+    let program = ""
+    for line in out.lines() {
+        if line.len() < 2 { continue }
+        let rest = line[1..line.len()].clone()
+        match line.byte(0) {
+            112 => { pid = std.num.parse_i64(rest) ?? 0 }
+            99 => { program = move rest }
+            110 => {
+                let cut = rest.len()
+                while cut > 0 && rest.byte(cut - 1) != 58 { cut -= 1 }
+                if cut < 2 { continue }
+                let port = std.num.parse_i64(rest[cut..rest.len()]) ?? 0
+                let address = rest[0..cut - 1].clone()
+                if port > 0 && !(ports.any { p => p.port == port && p.pid == pid && p.address == address }) {
+                    ports.push(Port { port: port, address: move address, pid: pid, program: program.clone(), workspace: "", managed: false, project: "" })
+                }
+            }
+            _ => {}
+        }
+    }
+    ports
+}
+
+/// Every listening port, with the workspace it belongs to.
+fn list_ports(home: str) -> Vec<Port> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    cmd.args = ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
+    cmd.timeout_ns = 5_000_000_000
+    // lsof reports failure when it finds nothing, so its exit code says little.
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { fail internal("The Mac's ports could not be listed.") } }
+    let ports = parse_lsof(out.stdout)
+    let known = live_procs(home)?
+    let places = workspaces(home)?
+    let owners = projects(home)?
+    for i in 0..ports.len() {
+        let pid = ports[i].pid
+        let seen = look(pid)
+        let owner: i64 = 0
+        for p in known {
+            let ours = if p.found { false } else if seen is .Some(s) { s.group == p.pid && s.started >= p.started } else { false }
+            if ours { owner = p.workspace; ports[i].managed = true }
+        }
+        // A service's port is held by its box's engine.
+        if !ports[i].managed {
+            for w in places {
+                let spec = try boxes.spec(home, box_id(w.id))
+                if spec is .Ok(s) {
+                    for service in s.services {
+                        if !(service.ports.any { p => p.host.to_i64() == ports[i].port }) { continue }
+                        owner = w.id
+                        ports[i].managed = true
+                        ports[i].program = service.name.clone()
+                    }
+                }
+            }
+        }
+        let folder = if ports[i].managed { "" } else { folder_of(pid) }
+        for w in places {
+            if w.id != owner && (ports[i].managed || !is_inside(folder, w.path)) { continue }
+            ports[i].workspace = w.name.clone()
+            for p in owners { if p.id == w.project { ports[i].project = p.name.clone() } }
+        }
+    }
+    ports
+}
+
+test "ports are read from lsof" {
+    let p = parse_lsof("p12\ncnode\nf3\nn127.0.0.1:3000\nf4\nn[::1]:3000\nf5\nn*:9229\np40\ncpostgres\nf1\nn*:5432\nf2\nn*:5432\n")
+    assert p.len() == 4
+    assert p[0].port == 3000 && p[0].address == "127.0.0.1" && p[0].pid == 12 && p[0].program == "node"
+    assert p[1].address == "[::1]" && p[1].port == 3000
+    assert p[3].port == 5432 && p[3].pid == 40 && p[3].address == "*"
+    assert parse_lsof("").is_empty() && parse_lsof("garbage\np\nn:\n").is_empty()
+}
+
+test "a folder is only inside another at a slash" {
+    assert is_inside("/a/b", "/a/b") && is_inside("/a/b/c", "/a/b")
+    assert !is_inside("/a/bc", "/a/b") && !is_inside("", "/a/b") && !is_inside("/a", "/a/b")
+}

@@ -1,4 +1,4 @@
-/// `ps` and `logs`: what a box is doing.
+/// `box ps` and `box logs`: what a box is doing.
 namespace pulo
 
 const CHUNK: u64 = 1_048_576
@@ -9,20 +9,9 @@ struct Shown { name: str, status: str, services: Vec<engine.ServiceState>, error
 @derive(std.Json)
 struct Listing { boxes: Vec<Shown> }
 
-/// What the engine says, or what the folder shows when there is no engine.
-fn shown(home: str, name: str) -> Shown needs { engine.Posix, std.os.Libc, std.sys.Fs } fails { Failed } {
-    let dir = box_dir(home, name)
-    if ask(dir, "status", 2000) is .Some(s) {
-        return Shown { name: name.clone(), status: s.status.clone(), services: s.services.clone(), error: s.error.clone() }
-    }
-    let status = if alive(dir) { "starting" } else { "stopped" }
-    let services: Vec<engine.ServiceState> = []
-    for s in read_spec(home, name)?.services {
-        let ports: Vec<engine.PortState> = []
-        for p in s.ports { ports.push(engine.PortState { container: p.container, host: p.host, open: false }) }
-        services.push(engine.ServiceState { name: s.name.clone(), status: status.clone(), code: 0, ports: move ports })
-    }
-    Shown { name: name.clone(), status: status.clone(), services: move services, error: "" }
+fn shown(home: str, name: str) -> Shown needs { engine.Posix, std.os.Libc, std.sys.Fs } fails { boxes.Failed } {
+    let s = boxes.status_within(home, name, 2000)?
+    Shown { name: name.clone(), status: s.status.clone(), services: s.services.clone(), error: s.error.clone() }
 }
 
 fn status_word(b: Shown, s: engine.ServiceState) -> str {
@@ -65,22 +54,22 @@ fn boxes_table(boxes: Vec<Shown>) -> str {
 }
 
 /// The end of `run` and `start`: the box's services and where to reach them.
-fn print_box(home: str, name: str, json: bool) needs { engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+fn print_box(home: str, name: str, json: bool) needs { engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { boxes.Failed, std.sys.IoError } {
     let b = shown(home, name)?
     if json { say("${std.json.encode(b)}\n")? } else { say(boxes_table([move b]))? }
 }
 
 fn print_boxes(home: str, json: bool) needs { engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let boxes: Vec<Shown> = []
-    for name in box_names(home) {
+    let found: Vec<Shown> = []
+    for name in boxes.names(home) {
         match try shown(home, name) {
-            .Ok(b) => boxes.push(b.clone())
+            .Ok(b) => found.push(b.clone())
             .Err(e) => std.sys.Stdio.eprintln("error: ${e.why}")
         }
     }
-    if json { say("${std.json.encode(Listing { boxes: move boxes })}\n")? }
-    else if boxes.is_empty() { say("No boxes. Make one with 'pulo run BOX IMAGE'.\n")? }
-    else { say(boxes_table(boxes))? }
+    if json { say("${std.json.encode(Listing { boxes: move found })}\n")? }
+    else if found.is_empty() { say("No boxes. Make one with 'pulo box run BOX IMAGE'.\n")? }
+    else { say(boxes_table(found))? }
 }
 
 /// Puts `name | ` before every line when several logs are shown together.
@@ -117,9 +106,9 @@ fn print_from(path: str, prefix: str, from: u64) -> u64 needs { std.os.Libc, std
     at
 }
 
-fn print_logs(home: str, name: str, service: str, follow: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
-    let spec = read_spec(home, name)?
-    let dir = box_dir(home, name)
+fn print_logs(home: str, name: str, service: str, follow: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { boxes.Failed, std.sys.IoError } {
+    let spec = boxes.spec(home, name)?
+    let dir = boxes.dir(home, name)
     let names: Vec<str> = []
     for s in spec.services { names.push(s.name.clone()) }
     if service != "" {

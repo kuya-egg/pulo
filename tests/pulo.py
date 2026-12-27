@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Drives the real `pulo` from end to end. Build it first: tools/build.sh.
 
+pulo.py [CASE...]   three cases at a time, all or only those named. Stops itself after 50 seconds,
+so name a few.
+
+What `pulo box` has no command for is tried through packages/boxes/driver.blood, built here.
 Needs psql, and the network the first time. Uses ports 42000-43999 and keeps downloaded images in
 ~/.cache/pulo/test-images, so later runs don't download. PULO_BIN names another binary."""
 import concurrent.futures
@@ -26,6 +30,14 @@ MYSQL = "mysql:8.4"
 PASSWORD = ["-e", "db.POSTGRES_PASSWORD=trial"]
 
 homes = []
+build = tempfile.mkdtemp(prefix="pulo-t-build.", dir="/tmp")
+DRIVER = os.path.join(build, "driver")
+
+
+def build_driver():
+    subprocess.run(["blood", "build", "boxes.driver.main", "-o", DRIVER], cwd=ROOT, check=True, capture_output=True, timeout=40)
+    subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", "apps/cli/entitlements.plist", DRIVER],
+                   cwd=ROOT, check=True, capture_output=True, timeout=10)
 
 
 class Home:
@@ -39,9 +51,17 @@ class Home:
         self.env.pop("PULO_LIB", None)
 
     def run(self, *args, code=0, **env):
-        done = subprocess.run([PULO, *args], env=dict(self.env, **env), capture_output=True, text=True, timeout=30)
-        assert done.returncode == code, "pulo %s: exit %d, wanted %d\n%s%s" % (
-            " ".join(args), done.returncode, code, done.stdout, done.stderr)
+        """`pulo box ARGS`."""
+        return self.call([PULO, "box", *args], code, env)
+
+    def lib(self, *args, code=0):
+        """A call into packages/boxes, as the daemon makes them."""
+        return self.call([DRIVER, *args], code, {"PULO_LIB": os.path.join(os.path.dirname(PULO), "lib")})
+
+    def call(self, command, code, env):
+        done = subprocess.run(command, env=dict(self.env, **env), capture_output=True, text=True, timeout=30)
+        assert done.returncode == code, "%s: exit %d, wanted %d\n%s%s" % (
+            " ".join(command[1:]), done.returncode, code, done.stdout, done.stderr)
         return done
 
     def box(self, name):
@@ -64,7 +84,7 @@ class Home:
 
 
 def engines(folder):
-    found = subprocess.run(["pgrep", "-f", "pulo engine %s" % folder], capture_output=True, text=True)
+    found = subprocess.run(["pgrep", "-f", " engine %s/" % folder], capture_output=True, text=True)
     return [int(p) for p in found.stdout.split()]
 
 
@@ -210,7 +230,7 @@ def no_memory():
 
 def refusals():
     h = Home(42300)
-    assert "pulo run BOX" in h.run().stdout
+    assert "pulo box run BOX" in h.run().stdout
     for args in [("run", "Demo", POSTGRES), ("run", "../demo", POSTGRES), ("run", "a" * 32, POSTGRES),
                  ("run", "demo", "Db=" + POSTGRES), ("run", "demo"), ("stop", ".."), ("rm",), ("frob",)]:
         said = h.run(*args, code=2).stderr
@@ -239,7 +259,7 @@ def range_full():
 
 def together(h, *commands):
     """Runs commands at the same moment. Returns [(exit code, what it said)]."""
-    started = [subprocess.Popen([PULO, *c], env=h.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for c in commands]
+    started = [subprocess.Popen([PULO, "box", *c], env=h.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for c in commands]
     return [(p.communicate(timeout=30)[0], p.returncode)[::-1] for p in started]
 
 
@@ -275,6 +295,11 @@ def mac_shuts_down():
 
 def settings():
     h = Home(42600)
+    os.makedirs(os.path.join(h.dir, "boxes", "broken", "logs"))
+    with open(os.path.join(h.dir, "boxes", "broken", "box.json"), "w") as f:
+        f.write("{")
+    h.run("rm", "broken")
+    assert not os.path.exists(os.path.join(h.dir, "boxes", "broken"))
     assert "has no value" in h.run("run", "demo", POSTGRES, "-e", "PULO_NOT_SET", code=1).stderr
     assert "this Mac has" in h.run("run", "demo", VALKEY, "-m", "64g", code=1).stderr or os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") > 65 << 30
     assert "too long" in h.run("run", "demo", VALKEY, "-e", "A=" + "x" * 60000, code=1).stderr
@@ -290,7 +315,79 @@ def settings():
     assert "folder of your own" in h.run("run", "x", VALKEY, code=1, PULO_HOME="/private/var/empty").stderr
 
 
-CASES = [lifecycle, exits, no_memory, refusals, range_full, at_once, mac_shuts_down, settings]
+def first_query(port):
+    """One try, so a database that isn't quite ready fails."""
+    done = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "-qAtX", "-c", "select 1"],
+                          env=dict(os.environ, PGPASSWORD="trial", PGCONNECT_TIMEOUT="5"), capture_output=True, text=True, timeout=10)
+    assert done.stdout == "1\n", done.stderr
+
+
+def ready_check():
+    """With pg_isready as the check, the very first query after a start works."""
+    h = Home(42700)
+    h.lib("create", "w.1", "", "0", "db", POSTGRES, "pg_isready", "POSTGRES_PASSWORD=trial")
+    port = json.loads(h.lib("spec", "w.1").stdout)["services"][0]["ports"][0]["host"]
+    for i in range(21):  # the first start also makes the database
+        h.lib("start", "w.1")
+        first_query(port)
+        h.lib("stop", "w.1")
+
+
+def disks():
+    h = Home(42800)
+    h.lib("create", "w.2", "", "0", "cache", VALKEY, "valkey-cli ping | grep -q PONG", "")
+    port = json.loads(h.lib("spec", "w.2").stdout)["services"][0]["ports"][0]["host"]
+    seed, disk = os.path.join(h.dir, "seed.disk"), os.path.join(h.box("w.2"), "disk")
+    h.lib("start", "w.2")
+    assert "+OK" in valkey(port, "SET word seeded\r\nSAVE")
+    for args in (("save", "w.2", seed), ("swap", "w.2", disk)):
+        assert "is running; stop it first" in h.lib(*args, code=1).stderr
+    h.lib("stop", "w.2")
+    h.lib("save", "w.2", seed)
+    h.lib("start", "w.2")
+    assert "+OK" in valkey(port, "SET word changed\r\nSAVE")
+    ours = engines(h.dir) + holders(disk)
+    h.lib("cut", "w.2")
+    until("the power to be off", lambda: not any(running(p) for p in ours))
+    assert json.loads(h.lib("status", "w.2").stdout)["status"] == "stopped"
+    h.lib("swap", "w.2", seed)
+    h.lib("start", "w.2")
+    assert "seeded" in valkey(port, "GET word")
+    h.lib("stop", "w.2")
+    # A new box can start from the saved disk, and what it does stays off the original.
+    h.lib("create", "seed.3", seed, "0", "cache", VALKEY, "", "")
+    other = json.loads(h.lib("spec", "seed.3").stdout)["services"][0]["ports"][0]["host"]
+    h.lib("start", "seed.3")
+    assert "seeded" in valkey(other, "GET word")
+    assert not [n for n in os.listdir(h.dir) + os.listdir(h.box("w.2")) if n.endswith(".new")]
+    h.lib("remove", "w.2")
+    h.lib("remove", "seed.3")
+
+
+def dotted():
+    """The daemon's boxes don't show in `pulo box ps`, but their ports are taken."""
+    h = Home(42900)
+    h.lib("create", "w.4", "", "2")
+    spec = json.loads(h.lib("spec", "w.4").stdout)
+    assert spec["reserved"] == [42900, 42901] and spec["services"] == [], spec
+    assert os.stat(os.path.join(h.box("w.4"), "box.json")).st_mode & 0o777 == 0o600
+    h.lib("start", "w.4")
+    assert json.loads(h.lib("status", "w.4").stdout)["status"] == "running" and not engines(h.dir)
+    assert "No boxes" in h.run("ps").stdout
+    h.lib("create", "w.5", "", "1", "cache", VALKEY, "", "")
+    spec = json.loads(h.lib("spec", "w.5").stdout)
+    assert [p["host"] for p in spec["services"][0]["ports"]] == [42902] and spec["reserved"] == [42903], spec
+    h.run("run", "demo", VALKEY)
+    assert h.services()["valkey"]["ports"][0]["host"] == 42904
+    assert [b["name"] for b in json.loads(h.run("ps", "--json").stdout)["boxes"]] == ["demo"]
+    assert "can't be a box name" in h.run("rm", "w.4", code=2).stderr
+    assert "already exists" in h.lib("create", "w.4", "", "0", code=1).stderr
+    for _ in range(2):  # removing what is gone is fine
+        h.lib("remove", "w.4")
+    assert not os.path.exists(h.box("w.4"))
+
+
+CASES = [lifecycle, exits, no_memory, refusals, range_full, at_once, mac_shuts_down, settings, ready_check, disks, dotted]
 
 
 def pull_missing():
@@ -304,7 +401,7 @@ def pull_missing():
     if not missing:
         return
     print("downloading", ", ".join(missing), flush=True)
-    h = Home(42900)
+    h = Home(42950)
     with concurrent.futures.ThreadPoolExecutor() as pool:
         list(pool.map(lambda image: h.run("pull", image), missing))
 
@@ -312,6 +409,7 @@ def pull_missing():
 def cleanup():
     for h in homes:
         h.close()
+    shutil.rmtree(build, ignore_errors=True)
 
 
 def give_up(*_):
@@ -347,14 +445,14 @@ def main():
 
     try:
         pull_missing()
-        threads = [threading.Thread(target=one, args=(c,), daemon=True) for c in CASES]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        cases = [c for c in CASES if not sys.argv[1:] or c.__name__ in sys.argv[1:]]
+        if any(c in (ready_check, disks, dotted) for c in cases):
+            build_driver()
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            list(pool.map(one, cases))
     finally:
         cleanup()
-    print("%d of %d passed in %.1f s" % (len(CASES) - len(failed), len(CASES), time.time() - began))
+    print("%d of %d passed in %.1f s" % (len(cases) - len(failed), len(cases), time.time() - began))
     sys.exit(1 if failed else 0)
 
 

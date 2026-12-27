@@ -15,6 +15,7 @@ class Guest:
         os.makedirs(os.path.join(self.box, "logs"))
         service = {"name": "db", "image": "x", "digest": "sha256:" + "0" * 64, "env": ["A=1"],
                    "memory_mb": 512, "command": [], "ports": [{"container": 5432, "host": p} for p in ports]}
+        self.spec = {"name": "demo", "cpus": 2, "memory_mb": 2048, "services": [service]}
         with open(os.path.join(self.box, "box.json"), "w") as f:
             json.dump({"name": "demo", "cpus": 2, "memory_mb": 2048, "services": [service]}, f)
         self.control = self.listen("1024")
@@ -75,7 +76,7 @@ class Guest:
 def lifecycle(g, binary):
     order = g.boot(binary)
     assert order["version"] == 1 and order["now_ns"] > 0, order
-    assert order["services"] == [{"name": "db", "device": "vdb", "env": ["A=1"], "memory_mb": 512, "command": []}], order
+    assert order["services"] == [{"name": "db", "device": "vdb", "env": ["A=1"], "memory_mb": 512, "command": [], "ports": [5432], "ready": ""}], order
     assert g.until(lambda s: s["status"] == "starting")["services"][0]["status"] == "starting"
     g.say("started")
     status = g.until(lambda s: s["status"] == "running")
@@ -130,6 +131,24 @@ def lifecycle(g, binary):
     assert "héllo ?]0;x? 日本\ttab\n" == g.log("db.log"), repr(g.log("db.log"))
     assert g.log("console.log").startswith("fake console: hello?]0;title?\n"), repr(g.log("console.log"))
     assert not os.path.exists(os.path.join(g.box, "engine.sock"))
+
+
+def checked_then_cut(g, binary):
+    g.spec["services"][0]["ready"] = "pg_isready"
+    with open(os.path.join(g.box, "box.json"), "w") as f:
+        json.dump(g.spec, f)
+    assert g.boot(binary)["services"][0]["ready"] == "pg_isready"
+    g.say("started")
+    g.say("ready", value=5432)
+    status = g.until(lambda s: s["services"][0]["ports"][0]["open"])
+    assert status["services"][0]["status"] == "running", status
+    g.say("healthy")
+    g.until(lambda s: s["services"][0]["status"] == "ready")
+    began = time.time()
+    final = g.ask("cut")
+    assert final["status"] == "stopping" and time.time() - began < 3, final
+    out, _ = g.engine.communicate(timeout=10)
+    assert g.engine.returncode == 0, out
 
 
 def crowd(g, binary):
@@ -213,7 +232,7 @@ def guest_hangs(g, binary):
 
 
 CASES = {lifecycle: [44000], crowd: [44010, 44011], two_engines: [44020], port_taken: [44030],
-         box_failed: [44040], vm_gone: [44050], rotation: [44060], guest_hangs: [44070]}
+         box_failed: [44040], checked_then_cut: [44080], vm_gone: [44050], rotation: [44060], guest_hangs: [44070]}
 
 
 def main():

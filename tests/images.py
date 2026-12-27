@@ -40,7 +40,7 @@ IMAGES = {
 
 def pulo(*args, first=46000):
     env = dict(os.environ, PULO_HOME=HOME, PULO_FIRST_PORT=str(first))
-    done = subprocess.run([PULO, *args], env=env, capture_output=True, text=True)
+    done = subprocess.run([PULO, "box", *args], env=env, capture_output=True, text=True)
     assert done.returncode == 0, f"pulo {args[0]}: exit {done.returncode}\n{done.stdout[-600:]}{done.stderr[-1500:]}"
     return done.stdout
 

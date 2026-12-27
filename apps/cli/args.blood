@@ -1,15 +1,34 @@
 /// What the command line asks for. No input or output here.
 namespace pulo
 
-const HELP: str = "pulo runs container images on your Mac.
+const HELP: str = "pulo gives each coding agent its own copy of a project.
 
-  pulo pull IMAGE
-  pulo run BOX [NAME=]IMAGE... [-e [NAME.]KEY[=VALUE]]... [-m [NAME=]SIZE]... [--json]
-  pulo ps [--json]
-  pulo logs BOX [NAME] [-f]
-  pulo stop BOX
-  pulo start BOX
-  pulo rm BOX
+In your project:
+  pulo init                  write a starter pulo.yaml
+  pulo trust [--yes]         approve the commands in pulo.yaml
+  pulo new NAME [--from REF] [--reuse-branch]
+  pulo ls
+  pulo show [NAME]           where the code is, URLs, ports, connection strings
+  pulo path NAME
+  pulo env [NAME]
+  pulo logs NAME [WHAT] [-f] WHAT is an app, a service, setup, seed or run-N
+  pulo run NAME -- COMMAND...
+  pulo stop|start NAME
+  pulo reset NAME [--code]   fresh data; --code also resets the code
+  pulo rm NAME [--force] [--yes]
+  pulo ports
+  pulo daemon start|stop|status
+Every command takes --json. In a workspace's folder, show and env need no NAME.
+
+Single containers, without a project:
+
+  pulo box pull IMAGE
+  pulo box run BOX [NAME=]IMAGE... [-e [NAME.]KEY[=VALUE]]... [-m [NAME=]SIZE]... [--json]
+  pulo box ps [--json]
+  pulo box logs BOX [NAME] [-f]
+  pulo box stop BOX
+  pulo box start BOX
+  pulo box rm BOX
 
 NAME is a service in a box; without one it's taken from the image, as in postgres.
 Without =VALUE, -e takes the value from your shell. Use that for passwords: other users of this Mac
@@ -19,7 +38,7 @@ SIZE is memory for a service, such as 256m or 1g (1g if not given).
 
 const DEFAULT_MEMORY_MB: u64 = 1024
 
-/// One service asked for by `run`.
+/// One service asked for by `box run`.
 struct Want { name: str, image: str, env: Vec<str> = [], memory_mb: u64 = DEFAULT_MEMORY_MB }
 
 enum Command {
@@ -131,12 +150,27 @@ fn parse(a: [str]) -> Command fails { Usage } {
     if a.is_empty() || a[0] == "help" || a[0] == "-h" || a[0] == "--help" { return .Help }
     let rest = a[1..a.len()]
     match a[0] {
+        "box" => {
+            if rest.is_empty() { return .Help }
+            parse_box(rest[0], rest[1..rest.len()])?
+        }
+        "engine" => {
+            if rest.len() != 1 { fail usage("pulo engine DIR") }
+            .Engine { dir: rest[0].clone() }
+        }
+        _ => { fail usage("there is no command \"${a[0]}\"") }
+    }
+}
+
+/// `pulo box VERB ...`
+fn parse_box(verb: str, rest: [str]) -> Command fails { Usage } {
+    match verb {
         "pull" => {
-            if rest.len() != 1 { fail usage("pull needs one image: pulo pull IMAGE") }
+            if rest.len() != 1 { fail usage("pull needs one image: pulo box pull IMAGE") }
             .Pull { image: rest[0].clone() }
         }
         "run" => {
-            if rest.len() < 2 { fail usage("run needs a box name and an image: pulo run BOX IMAGE") }
+            if rest.len() < 2 { fail usage("run needs a box name and an image: pulo box run BOX IMAGE") }
             parse_run(rest[0], rest[1..rest.len()])?
         }
         "ps" => {
@@ -147,24 +181,20 @@ fn parse(a: [str]) -> Command fails { Usage } {
             let words: Vec<str> = []
             let follow = false
             for w in rest { if w == "-f" { follow = true } else { words.push(w.clone()) } }
-            if words.is_empty() || words.len() > 2 { fail usage("pulo logs BOX [NAME] [-f]") }
+            if words.is_empty() || words.len() > 2 { fail usage("pulo box logs BOX [NAME] [-f]") }
             .Logs { name: box_name(words[0])?, service: if words.len() == 2 { words[1].clone() } else { "" }, follow: follow }
         }
         "stop" | "start" | "rm" => {
-            if rest.len() != 1 { fail usage("pulo ${a[0]} BOX") }
+            if rest.len() != 1 { fail usage("pulo box $verb BOX") }
             let name = box_name(rest[0])?
-            if a[0] == "stop" { .Stop { name: move name } } else if a[0] == "start" { .Start { name: move name } } else { .Rm { name: move name } }
+            if verb == "stop" { .Stop { name: move name } } else if verb == "start" { .Start { name: move name } } else { .Rm { name: move name } }
         }
-        "engine" => {
-            if rest.len() != 1 { fail usage("pulo engine DIR") }
-            .Engine { dir: rest[0].clone() }
-        }
-        _ => { fail usage("there is no command \"${a[0]}\"") }
+        _ => { fail usage("there is no command \"box $verb\"") }
     }
 }
 
 fn wants(line: str) -> Vec<Want> fails { Usage } {
-    let .Run { services, .. } = parse(line.split(" "))? else { fail usage("not a run") }
+    let .Run { services, .. } = parse("box $line".split(" "))? else { fail usage("not a run") }
     services.clone()
 }
 
@@ -197,11 +227,13 @@ test "bad usage is refused" {
         "run demo", "run Demo postgres", "run ../x postgres", "run demo console=alpine", "run demo postgres postgres", "run demo a=x b=y -e K=V",
         "run demo postgres -e", "run demo a=x b=y -e other.K=V", "run demo postgres -m 1", "run demo postgres -m 1t", "run demo postgres -m 1m",
         "run demo postgres -x", "run demo My/Image:1=", "ps -a", "logs", "logs ../etc", "stop", "rm a b", "frob",
-    ] { assert refused(line) }
+    ] { assert refused("box $line") }
+    for line in ["box frob", "run demo postgres", "ps"] { assert refused(line) }
 }
 
 test "the other commands" {
     assert parse([])? is .Help
-    assert parse(["logs", "demo", "-f", "db"])? is .Logs { follow: true, .. }
-    assert parse(["ps", "--json"])? is .Ps { json: true }
+    assert parse(["box"])? is .Help
+    assert parse(["box", "logs", "demo", "-f", "db"])? is .Logs { follow: true, .. }
+    assert parse(["box", "ps", "--json"])? is .Ps { json: true }
 }

@@ -1,0 +1,291 @@
+/// Everything Pulo knows about workspaces, in one SQLite file. Nothing that matters is only in
+/// memory, so the daemon or a worker can be killed at any moment.
+namespace daemon
+
+const SCHEMA: [str; 5] = [
+    "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, root TEXT NOT NULL UNIQUE, approved TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id), name TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', error TEXT NOT NULL DEFAULT '', kept INTEGER NOT NULL DEFAULT 1, agents INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, seed_key TEXT NOT NULL DEFAULT '', inputs TEXT NOT NULL DEFAULT '', box_key TEXT NOT NULL DEFAULT '', changes INTEGER NOT NULL DEFAULT 0, copies TEXT NOT NULL DEFAULT '', UNIQUE (project, name))",
+    "CREATE TABLE IF NOT EXISTS apps (workspace INTEGER NOT NULL REFERENCES workspaces(id), ord INTEGER NOT NULL, name TEXT NOT NULL, port INTEGER NOT NULL, health TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS programs (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces(id), app TEXT NOT NULL, command TEXT NOT NULL, pid INTEGER NOT NULL, started INTEGER NOT NULL, port INTEGER NOT NULL, status TEXT NOT NULL, kill_at INTEGER NOT NULL DEFAULT 0, found INTEGER NOT NULL DEFAULT 0)",
+    // No link to workspaces: an operation is still read after it has destroyed its workspace.
+    "CREATE TABLE IF NOT EXISTS operations (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL, kind TEXT NOT NULL, arg INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, steps TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '[]', pid INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, abandon INTEGER NOT NULL DEFAULT 0)",
+]
+
+fn num(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+fn txt(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+fn records(e: bsqlite.Error) -> Oops { oops(500, "internal", "Pulo's records could not be read or saved: $e.", "Check that the disk isn't full, then try again.") }
+
+fn open(home: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = connect("$home/state.db")?
+    // The daemon and the workers write at the same time; each waits for the other.
+    db.set_busy_timeout(std.time.seconds(20))
+    let _ = db.exec("PRAGMA foreign_keys = ON") catch { e => { bsqlite.Database.close(move db); fail records(e) } }
+    db
+}
+
+/// Opening reads the file before any busy timeout can be set, and fails while another process is
+/// writing, so it is tried again.
+fn connect(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let tries: u64 = 0
+    while true {
+        match try bsqlite.Database.open_rw(path) {
+            .Ok(db) => { return db }
+            .Err(e) => {
+                if !(e is .Busy) || tries == 5000 { fail records(e) }
+            }
+        }
+        tries += 1
+        std.time.sleep(std.time.millis(2))
+    }
+    fail records(.Busy)
+}
+
+/// Runs one statement and returns how many rows it changed.
+fn change(home: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    db.exec_params(sql, params) catch { e => { fail records(e) } }
+}
+
+fn query(home: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    db.query_params(sql, params) catch { e => { fail records(e) } }
+}
+
+fn prepare_store(home: str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    for sql in SCHEMA { let _ = db.exec(sql) catch { e => { fail records(e) } } }
+}
+
+fn int_at(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { if rows.cell(row, col) is .Some(.Int(n)) { n } else { 0 } }
+fn text_at(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(.Text(b)) { std.text.from_utf8_slice(b.view_of()) ?? "" } else { "" }
+}
+
+struct Project { id: i64, name: str, root: str, approved: str }
+
+fn projects(home: str) -> Vec<Project> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, name, root, approved FROM projects ORDER BY id", [])?
+    let out: Vec<Project> = []
+    for i in 0..rows.len() { out.push(Project { id: int_at(rows, i, 0), name: text_at(rows, i, 1), root: text_at(rows, i, 2), approved: text_at(rows, i, 3) }) }
+    out
+}
+
+fn project(home: str, id: i64) -> Project needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for p in move projects(home)? { if p.id == id { return move p } }
+    fail oops(404, "not_found", "There is no project number $id.", "Open the project folder again.")
+}
+
+struct Ws {
+    id: i64
+    project: i64
+    name: str
+    branch: str
+    path: str
+    base: str
+    state: str
+    error: str
+    kept: bool
+    agents: i64
+    idle_since: i64
+    created: bool
+    seed_key: str
+    inputs: str
+    box_key: str
+    changes: i64
+}
+
+const WS: str = "SELECT id, project, name, branch, path, base, state, error, kept, agents, idle_since, created, seed_key, inputs, box_key, changes FROM workspaces"
+
+fn read_workspaces(rows: bsqlite.RowSet) -> Vec<Ws> {
+    let out: Vec<Ws> = []
+    for i in 0..rows.len() {
+        out.push(Ws {
+            id: int_at(rows, i, 0), project: int_at(rows, i, 1), name: text_at(rows, i, 2), branch: text_at(rows, i, 3), path: text_at(rows, i, 4)
+            base: text_at(rows, i, 5), state: text_at(rows, i, 6), error: text_at(rows, i, 7), kept: int_at(rows, i, 8) != 0, agents: int_at(rows, i, 9)
+            idle_since: int_at(rows, i, 10), created: int_at(rows, i, 11) != 0, seed_key: text_at(rows, i, 12), inputs: text_at(rows, i, 13)
+            box_key: text_at(rows, i, 14), changes: int_at(rows, i, 15)
+        })
+    }
+    out
+}
+
+fn workspaces(home: str) -> Vec<Ws> needs { std.sys.Clock, std.sys.Fs } fails { Oops } { read_workspaces(query(home, "$WS ORDER BY id", [])?) }
+
+fn find_workspace(home: str, id: i64) -> Option<Ws> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for w in move read_workspaces(query(home, "$WS WHERE id = ?", [num(id)])?) { return .Some(move w) }
+    .None
+}
+
+fn workspace(home: str, id: i64) -> Ws needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some(w) = find_workspace(home, id)? else { fail oops(404, "not_found", "There is no workspace number $id.", "It may have been removed; 'pulo ls' lists them.") }
+    move w
+}
+
+fn box_id(ws: i64) -> str { "w.$ws" }
+fn log_dir(home: str, ws: i64) -> str { "$home/logs/$ws" }
+
+@derive(std.Json) struct Step { name: str, status: str, detail: str, ms: i64 }
+@derive(std.Json) struct Problem { code: str, message: str, hint: str }
+
+struct Op {
+    id: i64
+    workspace: i64
+    kind: str
+    /// `--code` for reset, `force` for destroy.
+    arg: bool
+    status: str
+    steps: Vec<Step>
+    error: str
+    notes: Vec<str>
+    pid: i64
+    started: i64
+    tries: i64
+    abandon: bool
+}
+
+const OP: str = "SELECT id, workspace, kind, arg, status, steps, error, notes, pid, started, tries, abandon FROM operations"
+
+fn read_ops(rows: bsqlite.RowSet) -> Vec<Op> {
+    let out: Vec<Op> = []
+    for i in 0..rows.len() {
+        let steps = std.json.decode<Vec<Step>>(text_at(rows, i, 5)) catch { std.json.Bad { .. } => { let none: Vec<Step> = []; none } }
+        let notes = std.json.decode<Vec<str>>(text_at(rows, i, 7)) catch { std.json.Bad { .. } => { let none: Vec<str> = []; none } }
+        out.push(Op {
+            id: int_at(rows, i, 0), workspace: int_at(rows, i, 1), kind: text_at(rows, i, 2), arg: int_at(rows, i, 3) != 0, status: text_at(rows, i, 4)
+            steps: move steps, error: text_at(rows, i, 6), notes: move notes, pid: int_at(rows, i, 8), started: int_at(rows, i, 9)
+            tries: int_at(rows, i, 10), abandon: int_at(rows, i, 11) != 0
+        })
+    }
+    out
+}
+
+fn find_op(home: str, id: i64) -> Option<Op> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for o in move read_ops(query(home, "$OP WHERE id = ?", [num(id)])?) { return .Some(move o) }
+    .None
+}
+
+fn running_ops(home: str) -> Vec<Op> needs { std.sys.Clock, std.sys.Fs } fails { Oops } { read_ops(query(home, "$OP WHERE status = 'running' ORDER BY id", [])?) }
+
+/// The workspace's latest operation.
+fn latest_op(home: str, ws: i64) -> Option<Op> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for o in move read_ops(query(home, "$OP WHERE workspace = ? ORDER BY id DESC LIMIT 1", [num(ws)])?) { return .Some(move o) }
+    .None
+}
+
+/// The steps of the workspace's last create, so a retry knows what is already done.
+fn last_create(home: str, ws: i64) -> Vec<Step> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for o in move read_ops(query(home, "$OP WHERE workspace = ? AND kind = 'create' ORDER BY id DESC LIMIT 1", [num(ws)])?) { return o.steps.clone() }
+    []
+}
+
+struct App { name: str, port: i64, health: str }
+
+fn apps(home: str, ws: i64) -> Vec<App> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT name, port, health FROM apps WHERE workspace = ? ORDER BY ord", [num(ws)])?
+    let out: Vec<App> = []
+    for i in 0..rows.len() { out.push(App { name: text_at(rows, i, 0), port: int_at(rows, i, 1), health: text_at(rows, i, 2) }) }
+    out
+}
+
+struct Proc {
+    id: i64
+    workspace: i64
+    /// "" for a command started with `run`.
+    app: str
+    command: str
+    /// Also its process group.
+    pid: i64
+    /// When it started, in microseconds. IDs get reused, so an ID alone proves nothing.
+    started: i64
+    port: i64
+    /// `running`, `stopping` or `exited`
+    status: str
+    /// When to stop asking nicely, in ms.
+    kill_at: i64
+    /// A program Pulo found in the workspace but didn't start, so it isn't a process group of ours.
+    found: bool
+}
+
+const PROC: str = "SELECT id, workspace, app, command, pid, started, port, status, kill_at, found FROM programs"
+
+fn read_procs(rows: bsqlite.RowSet) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    for i in 0..rows.len() {
+        out.push(Proc {
+            id: int_at(rows, i, 0), workspace: int_at(rows, i, 1), app: text_at(rows, i, 2), command: text_at(rows, i, 3), pid: int_at(rows, i, 4)
+            started: int_at(rows, i, 5), port: int_at(rows, i, 6), status: text_at(rows, i, 7), kill_at: int_at(rows, i, 8), found: int_at(rows, i, 9) != 0
+        })
+    }
+    out
+}
+
+fn procs_of(home: str, ws: i64) -> Vec<Proc> needs { std.sys.Clock, std.sys.Fs } fails { Oops } { read_procs(query(home, "$PROC WHERE workspace = ? ORDER BY id", [num(ws)])?) }
+
+fn live_procs(home: str) -> Vec<Proc> needs { std.sys.Clock, std.sys.Fs } fails { Oops } { read_procs(query(home, "$PROC WHERE status <> 'exited' ORDER BY id", [])?) }
+
+/// Adds a program and returns its number.
+fn add_proc(home: str, p: Proc) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate { tx =>
+        let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM programs")?
+        let id = int_at(next, 0, 0)
+        let _ = tx.exec_params(
+            "INSERT INTO programs (id, workspace, app, command, pid, started, port, status, kill_at, found) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [num(id), num(p.workspace), txt(p.app), txt(p.command), num(p.pid), num(p.started), num(p.port), txt(p.status), num(p.kill_at), num(if p.found { 1 } else { 0 })],
+        )?
+        id
+    } catch { e => { fail records(e) } }
+}
+
+fn set_proc(home: str, id: i64, status: str, kill_at: i64) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let _ = change(home, "UPDATE programs SET status = ?, kill_at = ? WHERE id = ?", [txt(status), num(kill_at), num(id)])?
+}
+
+/// The names of the steps each kind of operation goes through, in order.
+fn step_names(kind: str) -> Vec<str> {
+    if kind == "create" { return ["reserve", "worktree", "copy", "setup", "seed", "disk", "services", "apps"] }
+    if kind == "start" { return ["services", "apps"] }
+    if kind == "stop" { return ["apps", "services"] }
+    if kind == "reset" { return ["stop", "power", "code", "disk", "services", "apps"] }
+    ["check", "stop", "box", "worktree", "records"]
+}
+
+fn fresh_steps(kind: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for name in step_names(kind) { out.push(Step { name: name.clone(), status: "waiting", detail: "", ms: 0 }) }
+    out
+}
+
+/// Starts an operation on a workspace, unless one is already running there. Returns its number.
+fn add_op(home: str, ws: i64, kind: str, arg: bool, steps: Vec<Step>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let json = std.json.encode(steps)
+    let id = db.transaction_immediate { tx =>
+        let busy = tx.query_params("SELECT kind FROM operations WHERE workspace = ? AND status = 'running'", [num(ws)])?
+        if busy.len() > 0 { 0 - 1 }
+        else {
+            let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM operations")?
+            let id = int_at(next, 0, 0)
+            let _ = tx.exec_params("INSERT INTO operations (id, workspace, kind, arg, status, steps) VALUES (?, ?, ?, ?, 'running', ?)", [num(id), num(ws), txt(kind), num(if arg { 1 } else { 0 }), txt(json)])?
+            id
+        }
+    } catch { e => { fail records(e) } }
+    if id < 0 { fail busy_with(home, ws)? }
+    id
+}
+
+fn doing(kind: str) -> str {
+    if kind == "create" { "being created" } else if kind == "start" { "starting" } else if kind == "stop" { "stopping" } else if kind == "reset" { "resetting" } else { "being removed" }
+}
+
+fn busy_with(home: str, ws: i64) -> Oops needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let name = if find_workspace(home, ws)? is .Some(w) { w.name.clone() } else { "it" }
+    let what = if latest_op(home, ws)? is .Some(o) { doing(o.kind) } else { "busy" }
+    oops(409, "workspace_busy", "$name is already $what.", "Wait for that to finish, then try again.")
+}

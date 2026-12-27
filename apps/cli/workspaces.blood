@@ -1,0 +1,813 @@
+/// The workspace commands: each one asks the daemon and shows what it says.
+namespace pulo
+
+const POLL_MS: u64 = 150
+/// How long a daemon may be gone, while we follow an operation, before we give up.
+const LOST_NS: u64 = 5_000_000_000
+const LOG_LINES: u64 = 100
+const LOG_CHUNK: u64 = 262_144
+
+const STARTER: str = r#"# How Pulo runs this project. Uncomment what you need, then:
+#   pulo trust      approve the commands in this file
+#   pulo new NAME   make a workspace
+version: 1
+name: NAME
+
+# repo:
+#   setup: npm install          # runs once in each new workspace
+#   copy: [.env.local]          # untracked files to copy into each workspace
+
+# services:                     # containers, one set per workspace
+#   db:
+#     image: postgres:18-alpine
+#     port: 5432
+#     data: /var/lib/postgresql
+#     env:
+#       POSTGRES_PASSWORD: $${secret.db}     # Pulo makes the password
+#     ready: pg_isready -U postgres
+
+# env:                          # given to setup, seed and every app
+#   DATABASE_URL: postgres://postgres:$${secret.db}@$${services.db.address}/postgres
+
+# seed:                         # fills the database that every workspace starts from
+#   run: [npm run migrate, npm run seed]
+#   inputs: [db/**]             # changing these files makes a new seed
+
+# apps:                         # run on your Mac, inside the workspace
+#   web:
+#     run: npm run dev          # must listen on $$PORT
+#     health: /
+"#
+
+enum Action {
+    Init
+    Trust { yes: bool }
+    New { name: str, from: str, reuse: bool }
+    Ls
+    Show { name: str }
+    Path { name: str }
+    Env { name: str }
+    Logs { name: str, what: str, follow: bool }
+    Run { name: str, command: str }
+    Stop { name: str }
+    Start { name: str }
+    Reset { name: str, code: bool, yes: bool }
+    Rm { name: str, force: bool, yes: bool }
+    Ports
+    Daemon { what: str }
+    Serve
+    Work { op: i64 }
+    Wrong { why: str }
+}
+
+struct WorkspaceCommand { action: Action, json: bool }
+
+fn wrong(why: str) -> Action { .Wrong { why: why.clone() } }
+
+/// `.None` when this is not a workspace command.
+fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
+    if a.is_empty() { return .None }
+    let verb = a[0].clone()
+    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "daemon"]
+    if !known.contains(verb) { return .None }
+    let words: Vec<str> = []
+    let flags: Vec<str> = []
+    let command: Vec<str> = []
+    let from = ""
+    let dashes = false
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i].clone()
+        if dashes { command.push(move w) }
+        else if w == "--" && verb == "run" { dashes = true }
+        else if w == "--from" && verb == "new" {
+            i += 1
+            if i == a.len() { return .Some(WorkspaceCommand { action: wrong("--from needs a branch or commit"), json: false }) }
+            from = a[i].clone()
+        } else if w.starts_with("-") { flags.push(move w) }
+        else { words.push(move w) }
+        i += 1
+    }
+    let json = flags.contains("--json")
+    flags.retain { f => f != "--json" }
+    .Some(WorkspaceCommand { action: action_for(verb, words, flags, command, from), json: json })
+}
+
+fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, from: str) -> Action {
+    let allowed: Vec<str> = match verb {
+        "trust" => ["--yes"]
+        "new" => ["--reuse-branch"]
+        "logs" => ["-f"]
+        "reset" => ["--code", "--yes"]
+        "rm" => ["--force", "--yes"]
+        _ => []
+    }
+    for f in flags { if !allowed.contains(f) { return wrong("$verb doesn't take $f") } }
+    let first = if words.is_empty() { "" } else { words[0].clone() }
+    let none = words.is_empty()
+    let one = words.len() == 1
+    match verb {
+        "init" => if none { .Init } else { wrong("pulo init takes no name") }
+        "trust" => if none { .Trust { yes: flags.contains("--yes") } } else { wrong("pulo trust takes no name") }
+        "ls" => if none { .Ls } else { wrong("pulo ls takes no name") }
+        "ports" => if none { .Ports } else { wrong("pulo ports takes no name") }
+        "new" => if one { .New { name: move first, from: from.clone(), reuse: flags.contains("--reuse-branch") } } else { wrong("pulo new NAME [--from REF] [--reuse-branch]") }
+        "show" => if words.len() <= 1 { .Show { name: move first } } else { wrong("pulo show [NAME]") }
+        "env" => if words.len() <= 1 { .Env { name: move first } } else { wrong("pulo env [NAME]") }
+        "path" => if one { .Path { name: move first } } else { wrong("pulo path NAME") }
+        "stop" => if one { .Stop { name: move first } } else { wrong("pulo stop NAME") }
+        "start" => if one { .Start { name: move first } } else { wrong("pulo start NAME") }
+        "reset" => if one { .Reset { name: move first, code: flags.contains("--code"), yes: flags.contains("--yes") } } else { wrong("pulo reset NAME [--code]") }
+        "rm" => if one { .Rm { name: move first, force: flags.contains("--force"), yes: flags.contains("--yes") } } else { wrong("pulo rm NAME [--force] [--yes]") }
+        "logs" => {
+            if words.is_empty() || words.len() > 2 { return wrong("pulo logs NAME [WHAT] [-f]") }
+            let what = if words.len() == 2 { words[1].clone() } else { "" }
+            if !plain_name(what) { return wrong("\"$what\" isn't the name of a log: use setup, seed, an app, a service or run-N") }
+            .Logs { name: move first, what: move what, follow: flags.contains("-f") }
+        }
+        "run" => if one && !command.is_empty() { .Run { name: move first, command: shell_line(command) } }
+            else { wrong("pulo run NAME -- COMMAND... (to run an image in a box, use 'pulo box run')") }
+        _ => {
+            if one && (first == "start" || first == "stop" || first == "status" || first == "serve") {
+                if first == "serve" { .Serve } else { .Daemon { what: move first } }
+            } else if words.len() == 2 && first == "work" {
+                let op = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon work OP") } }
+                .Work { op: op }
+            } else {
+                wrong("pulo daemon start|stop|status")
+            }
+        }
+    }
+}
+
+/// One argument is already a shell command line. Several are quoted where the shell would split them.
+fn shell_line(words: Vec<str>) -> str {
+    if words.len() == 1 { return words[0].clone() }
+    let out: Vec<str> = []
+    for w in words {
+        let safe = !w.is_empty() && (std.bytes.of_str(w).all { b => std.text.is_ascii_alnum(b) || std.bytes.of_str("-_./=:@,+%").contains(b) })
+        out.push(if safe { w.clone() } else { std.os.shell_quote(w) })
+    }
+    std.text.join(out, " ")
+}
+
+fn plain_name(s: str) -> bool {
+    std.bytes.of_str(s).all { b => std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 46 } && !s.starts_with(".")
+}
+
+// Text from programs can hold anything, so nothing reaches the terminal as it arrived. `path` and
+// `env` are the exception: scripts need their exact bytes.
+
+/// Without terminal escapes and control characters. `lines`: keep line breaks and tabs.
+fn clean(s: str, lines: bool) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        let third: u8 = if i + 2 < b.len() { b[i + 2] } else { 0 }
+        if c == 27 {
+            i = after_escape(b.view_of(), i)
+        } else if c == 10 || c == 9 {
+            out.push_byte(if lines { c } else { 32 })
+            i += 1
+        } else if c < 32 || c == 127 {
+            i += 1
+        } else if c == 194 && next >= 128 && next <= 159 {
+            i += 2
+        } else if c == 226 && reorders(next, third) {
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Whether `E2 a b` is a mark that reorders text, which can make one command look like another.
+fn reorders(a: u8, b: u8) -> bool { (a == 128 && b >= 170 && b <= 174) || (a == 129 && b >= 166 && b <= 169) }
+
+/// Where the escape sequence starting at `at` ends.
+fn after_escape(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i >= b.len() { return i }
+    if b[i] == 91 {
+        i += 1
+        while i < b.len() && b[i] >= 32 && b[i] < 64 { i += 1 }
+        return if i < b.len() && b[i] < 127 && b[i] >= 64 { i + 1 } else { i }
+    }
+    if b[i] == 93 {
+        while i < b.len() && b[i] != 7 && b[i] != 10 {
+            if b[i] == 27 && i + 1 < b.len() && b[i + 1] == 92 { return i + 2 }
+            i += 1
+        }
+        return if i < b.len() && b[i] == 7 { i + 1 } else { i }
+    }
+    if b[i] >= 32 && b[i] < 127 { i + 1 } else { i }
+}
+
+/// For approval: a command must be seen as it is, so what `clean` would hide is spelled out.
+fn visible(s: str) -> str {
+    if clean(s, false) == s { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c >= 32 && c < 127 { out.push_byte(c) } else {
+            out.push_str("\\x")
+            out.push_byte(std.bytes.of_str("0123456789abcdef")[(c / 16).to_u64()])
+            out.push_byte(std.bytes.of_str("0123456789abcdef")[(c % 16).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// JSON as the daemon sent it, with the control characters JSON lets through written as escapes.
+fn safe_json(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 127 { out.push_str("\\u007f") }
+        else if c == 194 && i + 1 < b.len() && b[i + 1] >= 128 && b[i + 1] <= 159 {
+            i += 1
+            out.push_str(if b[i] < 144 { "\\u008" } else { "\\u009" })
+            out.push_byte(std.bytes.of_str("0123456789abcdef")[(b[i] % 16).to_u64()])
+        } else if c == 226 && i + 2 < b.len() && reorders(b[i + 1], b[i + 2]) {
+            out.push_str(if b[i + 1] == 128 { "\\u202" } else { "\\u206" })
+            // U+202A..U+202E and U+2066..U+2069.
+            out.push_byte(std.bytes.of_str("0123456789abcdef")[(b[i + 2] % 16).to_u64()])
+            i += 2
+        } else if c >= 32 || c == 10 { out.push_byte(c) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn exact(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+fn tell(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { exact(clean(text, true))? }
+
+fn tell_json(body: str) needs { std.sys.Stdio } fails { std.sys.IoError } { exact("${safe_json(body)}\n")? }
+
+/// Rows with columns as wide as their longest entry.
+fn columns(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], clean(row[i], false).len())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        for i in 0..row.len() {
+            let cell = clean(row[i], false)
+            out.push_str(cell)
+            if i + 1 < row.len() { for _ in cell.len()..widths[i] + 2 { out.push_byte(32) } }
+        }
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+fn seconds(ms: i64) -> str {
+    let tenths = (std.num.max(ms, 0) + 50) / 100
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+/// The app to show first: the one called web, or the one started last.
+fn front_url(w: Workspace) -> str {
+    for a in w.apps { if a.name == "web" { return a.url.clone() } }
+    if w.apps.is_empty() { "-" } else { w.apps[w.apps.len() - 1].url.clone() }
+}
+
+fn changes_text(n: i64) -> str { "$n uncommitted ${if n == 1 { "change" } else { "changes" }}" }
+
+/// Everything `show` prints: where the code is, what runs, and how to reach it.
+fn details(w: Workspace, env: Vec<str>) -> str {
+    let rows: Vec<Vec<str>> = [["  path", w.path.clone()], ["  branch", if w.changes > 0 { "${w.branch} (${changes_text(w.changes)})" } else { w.branch.clone() }]]
+    for a in w.apps { rows.push(["  ${a.name}", "${a.url}  ${a.status}"]) }
+    for s in w.services { rows.push(["  ${s.name}", "${s.address}  ${s.status}"]) }
+    for p in w.programs { rows.push(["  run-${p.id}", "${p.command}  port ${p.port}, ${p.status}"]) }
+    // The settings that point at a service are its connection strings.
+    for line in env {
+        if (w.services.any { s => s.address != "" && line.contains(s.address) }) {
+            match try line.find("=") {
+                .Ok(at) => rows.push(["  ${line[0..at]}", line[at + 1..line.len()].clone()])
+                .Err(_) => {}
+            }
+        }
+    }
+    let out = "${clean(w.name, false)}  ${clean(w.status, false)}\n"
+    if w.error != "" { out.push("  ${clean(w.error, false)}\n") }
+    out.push(columns(rows))
+    out
+}
+
+/// What a command needs once it has found its project.
+struct Session { socket: str, opened: Opened }
+
+fn open_project(home: str) -> Session
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let socket = reach_daemon(home)?
+    let body = call(socket, "POST", "/v1/projects/open", std.json.encode(OpenOrder { dir: std.sys.cwd()? }))?
+    let opened = decode<Opened>(body)?
+    Session { socket: move socket, opened: move opened }
+}
+
+@derive(std.Json) struct OpenOrder { dir: str }
+@derive(std.Json) struct TrustOrder { commands: Vec<str> }
+@derive(std.Json) struct NewOrder { name: str, from: str, reuse_branch: bool }
+@derive(std.Json) struct ResetOrder { code: bool }
+@derive(std.Json) struct DestroyOrder { force: bool }
+@derive(std.Json) struct RunOrder { command: str }
+@derive(std.Json) struct PathShown { path: str }
+@derive(std.Json) struct ChangeList { changes: Vec<str> }
+@derive(std.Json) struct DaemonShown { running: bool, version: str, pid: i64 }
+
+fn workspaces_of(s: Session) -> str needs { std.os.Libc } fails { Trouble } {
+    call(s.socket, "GET", "/v1/projects/${s.opened.project.id}/workspaces", "")?
+}
+
+/// The workspace called `name`, or the one we are inside when `name` is empty.
+fn find_workspace(s: Session, name: str, verb: str) -> Workspace needs { std.os.Libc } fails { Trouble } {
+    let wanted = if name == "" { s.opened.workspace.clone() } else { name.clone() }
+    if wanted == "" { fail Trouble { code: 2, why: "Say which workspace: pulo $verb NAME. Or run it inside the workspace's folder." } }
+    let list = decode<WorkspaceList>(workspaces_of(s)?)?
+    for w in list.workspaces { if w.name == wanted { return w.clone() } }
+    fail trouble("There is no workspace called $wanted. 'pulo ls' lists them.")
+}
+
+/// Asks a yes-or-no question. Without a terminal there is no one to answer, so we refuse.
+fn confirm(question: str) needs { std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { fail Trouble { code: 4, why: "This needs a yes, and there is no terminal to ask on. Add --yes to go ahead." } }
+    tell("$question [y/N] ")?
+    let line = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while std.bytes.find(line.view_of(), 0, line.len(), b"\n") == line.len() {
+        part.clear()
+        if std.sys.Stdio.read_in(mut part)? == 0 { break }
+        line.push_bytes(part.view_of())
+    }
+    let said = std.text.ascii_lower_str((std.text.from_utf8_slice(line.view_of()) ?? "").trim())
+    if said != "y" && said != "yes" { fail Trouble { code: 4, why: "Nothing was changed." } }
+}
+
+/// How far the steps of an operation have been shown.
+struct Progress { live: bool, shown: u64 = 0, busy: bool = false }
+
+fn step_line(step: Step) -> str {
+    let name = clean(step.name, false)
+    for _ in name.len()..24 { name.push(" ") }
+    let took = if step.status == "failed" { "failed after ${seconds(step.ms)}" } else { seconds(step.ms) }
+    let detail = clean(step.detail, false)
+    if detail == "" { "  $name  $took" } else { "  $name  $took  $detail" }
+}
+
+/// Prints the steps that have ended since the last look, and on a terminal the one running now.
+fn progress(mut p: Progress, op: Operation, since_ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let clear = "\r\x1b[K"
+    while p.shown < op.steps.len() {
+        let step = op.steps[p.shown].clone()
+        if step.status != "done" && step.status != "failed" { break }
+        if p.busy { exact(clear)?; p.busy = false }
+        tell("${step_line(step)}\n")?
+        p.shown += 1
+    }
+    if !p.live || p.shown >= op.steps.len() { return }
+    let step = op.steps[p.shown].clone()
+    if step.status != "running" { return }
+    let text = "  ${step.name}  ${(std.perf.now_ns() - since_ns) / 1_000_000_000} s  ${step.detail}"
+    let short = clean(text, false)
+    if short.len() > 78 { short = short[0..short.floor_char_boundary(78)].clone() }
+    exact("$clear$short")?
+    p.busy = true
+}
+
+/// Watches an operation to its end and returns it as the daemon last sent it.
+fn follow(socket: str, first: str, name: str, quiet: bool) -> (Operation, str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let body = first.clone()
+    let op = decode<Operation>(body)?
+    let p = Progress { live: std.sys.Stdio.is_tty(1) }
+    let step_at: u64 = 0
+    let step_since = std.perf.now_ns()
+    let lost_since: u64 = 0
+    while true {
+        if !quiet {
+            progress(mut p, op, step_since)?
+            if p.shown != step_at { step_at = p.shown; step_since = std.perf.now_ns() }
+        }
+        if op.status != "running" { break }
+        std.time.sleep(std.time.millis(POLL_MS.to_i64()))
+        let answer = exchange(socket, "GET", "/v1/operations/${op.id}", "") catch {
+            Unreachable { why } => {
+                if lost_since == 0 { lost_since = std.perf.now_ns() }
+                if std.perf.now_ns() - lost_since > LOST_NS {
+                    if p.busy { exact("\n")? }
+                    fail trouble("Lost the daemon while working on $name: $why.\nThe work may still be going on. Check with 'pulo show $name'.")
+                }
+                continue
+            }
+            _ => ?
+        }
+        lost_since = 0
+        body = accept(move answer)?
+        op = decode<Operation>(body)?
+    }
+    (move op, move body)
+}
+
+/// Sends a request that starts an operation, follows it, and reports a failure. Returns the
+/// operation and its JSON when it worked.
+fn operate(s: Session, target: str, order: str, name: str, doing: str, json: bool) -> (Operation, str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let first = call(s.socket, "POST", target, order)?
+    if !json { tell("$doing $name\n")? }
+    let (op, body) = follow(s.socket, first, name, json)?
+    if op.status == "done" { return (op.clone(), body.clone()) }
+    let problem = match op.error {
+        .Some(e) => e.clone()
+        .None => Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
+    }
+    let why = explain(problem)
+    if op.kind == "create" { why.push("\n$name is kept. Try again with 'pulo start $name', or remove it with 'pulo rm $name'.") }
+    fail Trouble { code: exit_code(problem.code), why: move why, body: "{\"operation\":$body}" }
+}
+
+/// The end of `new`, `start`, `stop` and `reset`.
+fn finish(s: Session, name: str, op_body: str, op: Operation, done: str, began: u64, json: bool)
+    needs { std.os.Libc, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let w = find_workspace(s, name, "show")?
+    let body = call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
+    if json { tell_json("{\"operation\":$op_body,\"workspace\":$body}")?; return }
+    let w = decode<Workspace>(body)?
+    tell("$name $done in ${seconds(((std.perf.now_ns() - began) / 1_000_000).to_i64())}\n")?
+    for note in op.notes { tell("note: ${clean(note, false)}\n")? }
+    if op.kind != "stop" && !w.apps.is_empty() { tell("  ${front_url(w)}\n")? }
+}
+
+/// The offset of the last `want` lines of the first `len` bytes of a log.
+fn tail_start(path: str, len: u64, want: u64) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return 0 } }
+    defer std.os.close_quiet(move fd)
+    let from = if len > LOG_CHUNK { len - LOG_CHUNK } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(len - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    let at = n
+    let seen: u64 = 0
+    // A final line break ends the last line; it doesn't start another.
+    if at > 0 && buf[at - 1] == 10 { at -= 1 }
+    while at > 0 {
+        if buf[at - 1] == 10 { seen += 1; if seen == want { break } }
+        at -= 1
+    }
+    from + at
+}
+
+/// Prints the whole lines from `from` on and returns how far it got.
+fn print_new(path: str, prefix: str, from: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return from } }
+    defer std.os.close_quiet(move fd)
+    let at = from
+    let buf: Vec<u8> = Vec.filled<u8>(LOG_CHUNK, 0)
+    while true {
+        let n = fd.pread(mut buf, at) ?? 0
+        let end = n
+        while end > 0 && buf[end - 1] != 10 { end -= 1 }
+        // A line longer than the whole buffer is printed in pieces.
+        if end == 0 && n == LOG_CHUNK { end = n }
+        if end == 0 { break }
+        for line in std.sys.decode_utf8_lossy(buf[0..end].to_vec()).lines() { tell("$prefix$line\n")? }
+        at += end
+    }
+    at
+}
+
+struct Tail { path: str, prefix: str, at: u64 = 0, inode: u64 = 0 }
+
+/// Prints new lines until the workspace's logs are gone, or until interrupted.
+fn follow_logs(mut tails: Vec<Tail>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..tails.len() {
+        match try std.sys.Fs.lstat(tails[i].path) {
+            .Ok(st) => {
+                tails[i].inode = st.inode
+                tails[i].at = tail_start(tails[i].path, st.len, LOG_LINES)
+            }
+            .Err(_) => {}
+        }
+    }
+    let there = true
+    while there {
+        there = false
+        for i in 0..tails.len() {
+            if std.sys.Fs.exists(std.path.parent(tails[i].path) ?? "/") ?? false { there = true }
+            let st = std.sys.Fs.lstat(tails[i].path) catch { std.sys.IoError { .. } => { continue } }
+            // A new file, or one cut short, is read from its start.
+            if st.inode != tails[i].inode || st.len < tails[i].at {
+                tails[i].inode = st.inode
+                tails[i].at = 0
+            }
+            if st.len > tails[i].at { tails[i].at = print_new(tails[i].path, tails[i].prefix, tails[i].at)? }
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+fn logs(s: Session, name: str, what: str, follow: bool, json: bool)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let w = find_workspace(s, name, "logs")?
+    let names: Vec<str> = []
+    if what != "" { names.push(what.clone()) }
+    else if !w.apps.is_empty() { for a in w.apps { names.push(a.name.clone()) } }
+    else { for service in w.services { names.push(service.name.clone()) } }
+    if names.is_empty() { fail trouble("$name has no apps or services. Name a log: pulo logs $name setup") }
+    let tails: Vec<Tail> = []
+    let bodies: Vec<str> = []
+    for n in names {
+        let body = call(s.socket, "GET", "/v1/workspaces/${w.id}/logs/$n?lines=$LOG_LINES", "")?
+        let got = decode<LogLines>(body)?
+        let prefix = if names.len() > 1 { "$n | " } else { "" }
+        if json { bodies.push(move body) }
+        else if !follow { for line in got.lines { tell("$prefix${clean(line, false)}\n")? } }
+        tails.push(Tail { path: got.path.clone(), prefix: move prefix })
+    }
+    if json { tell_json(if bodies.len() == 1 { bodies[0].clone() } else { "{\"logs\":[${std.text.join(bodies, ",")}]}" })? }
+    else if follow { follow_logs(mut tails)? }
+}
+
+fn repo_root() -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in ["rev-parse", "--path-format=absolute", "--git-common-dir"] { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { fail trouble("This folder isn't in a Git repository. Run 'git init' first, or go to your project.") }
+        std.sys.IoError { .. } => { fail Trouble { code: 3, why: "Git isn't installed. Install it with 'xcode-select --install'." } }
+    }
+    let text = out.stdout.clone()
+    let dir = text[0..if text.ends_with("\n") { text.len() - 1 } else { text.len() }].clone()
+    // A worktree shares the main checkout's `.git`, and pulo.yaml lives in the main checkout.
+    std.path.parent(dir) ?? dir
+}
+
+/// A project name from a folder name: `[a-z][a-z0-9-]{0,30}`.
+fn project_name(folder: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(std.text.ascii_lower_str(folder)) {
+        if out.len() == 31 { break }
+        if std.text.is_ascii_alnum(c) && (!out.is_empty() || !std.text.is_ascii_digit(c)) { out.push_byte(c) }
+        else if !out.is_empty() { out.push_byte(45) }
+    }
+    if out.is_empty() { "app" } else { out.into_str_lossy() }
+}
+
+fn init(json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let root = repo_root()?
+    let path = "$root/pulo.yaml"
+    // Anything already there, even a broken link, is left alone.
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { fail trouble("$path already exists. It was left as it is.") }
+    let parts = root.split("/")
+    std.sys.write_text(path, STARTER.replace("name: NAME\n", "name: ${project_name(parts[parts.len() - 1])}\n"))?
+    if json { tell_json(std.json.encode(PathShown { path: move path }))? }
+    else { tell("Wrote $path\nEdit it, then run 'pulo trust' and 'pulo new NAME'.\n")? }
+}
+
+fn daemon_command(home: str, what: str, json: bool)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let socket = socket_path(home)?
+    let running = daemon_status(socket)
+    if what == "status" {
+        if running is .Some(d) {
+            if json { tell_json(std.json.encode(DaemonShown { running: true, version: d.version.clone(), pid: d.pid }))? }
+            else { tell("The daemon is running (version ${d.version}, pid ${d.pid}).\n")? }
+            return
+        }
+        if json { tell_json(std.json.encode(DaemonShown { running: false, version: "", pid: 0 }))? }
+        else { tell("The daemon isn't running.\n")? }
+        fail Trouble { code: 1, why: "" }
+    }
+    if what == "start" {
+        let d = match running { .Some(d) => d.clone(), .None => start_daemon(home, socket)? }
+        if json { tell_json(std.json.encode(DaemonShown { running: true, version: d.version.clone(), pid: d.pid }))? }
+        else { tell("The daemon is running (pid ${d.pid}).\n")? }
+        return
+    }
+    if running is .Some(d) {
+        let cmd = std.sys.command("/bin/kill")
+        cmd.args.push("${d.pid}")
+        let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => { fail trouble("Could not stop the daemon (pid ${d.pid}).") } }
+        let until = std.perf.now_ns() + DAEMON_START_NS
+        while daemon_status(socket) is .Some(_) {
+            if std.perf.now_ns() > until { fail trouble("The daemon (pid ${d.pid}) didn't stop. See $home/daemon.log.") }
+            std.time.sleep(std.time.millis(50))
+        }
+    }
+    if json { tell_json(std.json.encode(DaemonShown { running: false, version: "", pid: 0 }))? }
+    else if running is .Some(_) { tell("Stopped the daemon. Workspaces keep running.\n")? }
+    else { tell("The daemon isn't running.\n")? }
+}
+
+fn lib_folder() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    lib_dir() catch { boxes.Failed { code, why } => { fail Trouble { code: code, why: why.clone() } } }
+}
+
+fn perform(action: Action, json: bool) -> u8
+    needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { Trouble, std.sys.IoError } {
+    let began = std.perf.now_ns()
+    match action {
+        .Wrong { why } => { fail Trouble { code: 2, why: "$why. Run 'pulo' for help." } }
+        .Init => init(json)?
+        .Serve => { return daemon.serve(pulo_home()?, lib_folder()?) }
+        .Work { op } => { return daemon.work(pulo_home()?, lib_folder()?, op) }
+        .Daemon { what } => daemon_command(pulo_home()?, what, json)?
+        .Ports => {
+            let socket = reach_daemon(pulo_home()?)?
+            let body = call(socket, "GET", "/v1/ports", "")?
+            if json { tell_json(body)?; return 0 }
+            let list = decode<PortList>(body)?
+            if list.ports.is_empty() { tell("Nothing is listening.\n")?; return 0 }
+            let rows: Vec<Vec<str>> = [["PORT", "PID", "PROGRAM", "PROJECT", "WORKSPACE"]]
+            for p in list.ports {
+                rows.push(["${p.port}", "${p.pid}", p.program.clone(), if p.project == "" { "-" } else { p.project.clone() }, if p.workspace == "" { "-" } else { p.workspace.clone() }])
+            }
+            tell(columns(rows))?
+        }
+        .Trust { yes } => {
+            let s = open_project(pulo_home()?)?
+            let project = s.opened.project.clone()
+            if project.trusted {
+                if json { tell_json(std.json.encode(project))? } else { tell("${project.name} is already approved.\n")? }
+                return 0
+            }
+            if !json || !yes {
+                tell("These commands and settings from pulo.yaml will be used on your Mac, as you:\n\n")?
+                for line in project.commands { tell("  ${visible(line)}\n")? }
+                tell("\n")?
+            }
+            if !yes { confirm("Approve them?")? }
+            let body = call(s.socket, "POST", "/v1/projects/${project.id}/trust", std.json.encode(TrustOrder { commands: project.commands.clone() }))?
+            if json {
+                let after = project.clone()
+                after.trusted = true
+                tell_json(std.json.encode(after))?
+            } else { tell("Approved. Pulo asks again if these commands change.\n")? }
+        }
+        .Ls => {
+            let s = open_project(pulo_home()?)?
+            let body = workspaces_of(s)?
+            if json { tell_json(body)?; return 0 }
+            let list = decode<WorkspaceList>(body)?
+            if list.workspaces.is_empty() { tell("No workspaces. Make one with 'pulo new NAME'.\n")?; return 0 }
+            let rows: Vec<Vec<str>> = [["NAME", "STATUS", "BRANCH", "URL"]]
+            for w in list.workspaces { rows.push([w.name.clone(), w.status.clone(), w.branch.clone(), front_url(w)]) }
+            tell(columns(rows))?
+        }
+        .Show { name } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "show")?
+            let body = call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
+            if json { tell_json(body)?; return 0 }
+            let w = decode<Workspace>(body)?
+            let env = decode<EnvList>(call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?)?
+            tell(details(w, env.env))?
+        }
+        .Path { name } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "path")?
+            if json { tell_json(std.json.encode(PathShown { path: w.path.clone() }))? } else { exact("${w.path}\n")? }
+        }
+        .Env { name } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "env")?
+            let body = call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?
+            if json { tell_json(body)?; return 0 }
+            for line in decode<EnvList>(body)?.env { exact("$line\n")? }
+        }
+        .Logs { name, what, follow } => {
+            let s = open_project(pulo_home()?)?
+            logs(s, name, what, follow, json)?
+        }
+        .Run { name, command } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "run")?
+            let body = call(s.socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: command.clone() }))?
+            if json { tell_json(body)?; return 0 }
+            let p = decode<Program>(body)?
+            tell("Started run-${p.id} in $name (pid ${p.pid}, port ${p.port}): ${clean(p.command, false)}\nSee its output: pulo logs $name run-${p.id} -f\n")?
+        }
+        .New { name, from, reuse } => {
+            let s = open_project(pulo_home()?)?
+            let target = "/v1/projects/${s.opened.project.id}/workspaces"
+            let order = std.json.encode(NewOrder { name: name.clone(), from: from.clone(), reuse_branch: reuse })
+            let (op, body) = operate(s, target, order, name, "Creating", json)?
+            finish(s, name, body, op, "is ready", began, json)?
+            if !json { tell("\ncd \"$$(pulo path $name)\"\n")? }
+        }
+        .Start { name } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "start")?
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/start", "{}", name, "Starting", json)?
+            finish(s, name, body, op, "is ready", began, json)?
+        }
+        .Stop { name } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "stop")?
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/stop", "{}", name, "Stopping", json)?
+            finish(s, name, body, op, "is stopped", began, json)?
+        }
+        .Reset { name, code, yes } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "reset")?
+            if code && !yes { confirm("Put the code in $name back to how it started? Changes are first saved under refs/pulo/backup/$name/.")? }
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/reset", std.json.encode(ResetOrder { code: code }), name, "Resetting", json)?
+            finish(s, name, body, op, "is reset", began, json)?
+        }
+        .Rm { name, force, yes } => {
+            let s = open_project(pulo_home()?)?
+            let w = find_workspace(s, name, "rm")?
+            // Whether work may be thrown away is the daemon's to decide; this only says what would be.
+            if !yes { confirm("Remove $name? Its data and folder are deleted; the branch ${w.branch} is kept.${at_risk(s, w.id)}")? }
+            let (_, body) = operate(s, "/v1/workspaces/${w.id}/destroy", std.json.encode(DestroyOrder { force: force }), name, "Removing", json)?
+            if json { tell_json("{\"operation\":$body,\"workspace\":null}")? }
+            else { tell("$name is removed. The branch ${w.branch} is kept.\n")? }
+        }
+    }
+    0
+}
+
+/// What removing would lose, looked at now: the list in `show` can be a moment old.
+fn at_risk(s: Session, id: i64) -> str needs { std.os.Libc } {
+    let unsure = " Pulo couldn't check it for work that would be lost."
+    let body = call(s.socket, "GET", "/v1/workspaces/$id/changes", "") catch { Trouble { .. } => { return unsure.clone() } }
+    let found = decode<ChangeList>(body) catch { Trouble { .. } => { return unsure.clone() } }
+    if found.changes.is_empty() { return "" }
+    let shown: Vec<str> = []
+    for x in found.changes { if shown.len() < 5 { shown.push(visible(x)) } }
+    let more = if found.changes.len() > 5 { " and ${found.changes.len() - 5} more" } else { "" }
+    " Work that will be lost: ${std.text.join(shown, ", ")}$more."
+}
+
+/// Runs a workspace command and returns the exit code.
+fn run_workspace(command: WorkspaceCommand) -> u8
+    needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let json = command.json
+    perform(command.action, json) catch {
+        Trouble { code, why, body } => {
+            if json && body != "" { let _ = try tell_json(body) }
+            if why != "" { std.sys.Stdio.eprintln("error: ${clean(why, true)}") }
+            code
+        }
+        std.sys.IoError { path, kind } => {
+            // Whoever we were writing to has stopped listening.
+            if kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln("error: could not use ${clean(path, false)}: ${kind.message()}")
+            1
+        }
+    }
+}
+
+fn parsed(line: str) -> Action {
+    let .Some(c) = parse_workspace(line.split(" ")) else { return .Wrong { why: "not ours" } }
+    c.action.clone()
+}
+
+test "the workspace commands" {
+    assert parsed("new agent-1 --from main --reuse-branch") is .New { reuse: true, .. }
+    assert parsed("rm a --force --yes") is .Rm { force: true, yes: true, .. }
+    assert parsed("logs a web -f") is .Logs { follow: true, .. }
+    assert parsed("daemon work 7") is .Work { op: 7 }
+    assert parse_workspace(["box", "run"]) is .None && parse_workspace(["engine", "x"]) is .None
+    let c = parse_workspace(["ls", "--json"])
+    assert c is .Some(c) && c.json
+}
+
+test "bad usage is told apart" {
+    for line in ["new", "new a b", "rm", "run a", "run -- x", "run a postgres:18", "ls -x", "logs a ../x", "daemon", "daemon work x", "new a --from"] {
+        assert parsed(line) is .Wrong { .. }
+    }
+}
+
+test "a command for run keeps its words" {
+    assert shell_line(["npm test && echo ok"]) == "npm test && echo ok"
+    assert shell_line(["node", "-e", "a b"]) == "node -e 'a b'"
+}
+
+test "terminal codes are taken out" {
+    assert clean("\x1b[1;32mok\x1b[0m\r\n\x1b]0;title\x07done\x07", true) == "ok\ndone"
+    assert clean("a\nb\tc\u{9b}31m\u{202e}d", false) == "a b c31md"
+    assert visible("rm x\u{202e}") == "rm x\\xe2\\x80\\xae" && visible("é ok") == "é ok"
+}
+
+test "json keeps its values and loses raw controls" {
+    assert safe_json("{\"a\":\"\x7f\u{9b}é\u{202e}\u{2067}\"}") == "{\"a\":\"\\u007f\\u009bé\\u202e\\u2067\"}"
+}
+
+test "a project is named after its folder" {
+    assert project_name("My App_2") == "my-app-2" && project_name("42") == "app" && project_name("1x") == "x"
+}
+
+test "times are shown in tenths" {
+    assert seconds(0) == "0.0 s" && seconds(1250) == "1.3 s"
+}

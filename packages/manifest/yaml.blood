@@ -1,0 +1,137 @@
+/// The only file that touches `yaml`: refuses what isn't plain data and keeps line numbers.
+namespace manifest
+
+priv const MAX_BYTES: u64 = 262144u64
+
+priv struct Source {
+    doc: yaml.Doc,
+    text: str,
+    // `yaml` has no positions, but it can read a scalar out of any buffer as long as the source.
+    // These hold each byte's line number (three base-256 digits) and a marker no UTF-8 text has.
+    low: Vec<u8>,
+    mid: Vec<u8>,
+    high: Vec<u8>,
+    marks: Vec<u8>,
+}
+
+priv struct Entry { key: str, line: u64, value: yaml.NodeId }
+@derive(Copy)
+priv struct Item { line: u64, value: yaml.NodeId }
+
+priv fn bad(line: u64, why: str, hint: str) -> Invalid {
+    Invalid { line: line, why: why.clone(), hint: hint.clone() }
+}
+
+priv fn load(text: str) -> Source fails { Invalid } {
+    if text.len() > MAX_BYTES { fail bad(0, "pulo.yaml is larger than 256 KB", "Keep only settings in it; move long scripts into files.") }
+    // Duplicate keys are allowed by default, which would let a later line silently win.
+    let options = yaml.Options { max_depth: 16u64, max_nodes: 20000u64, max_input_bytes: MAX_BYTES, allow_duplicate_keys: false }
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    try {
+        yaml.Doc.parse_view_into_with(text, options, mut scratch, mut doc)?
+    } catch {
+        yaml.Error { kind, line, msg, .. } => { fail bad(line, "pulo.yaml isn't valid: $msg", yaml_hint(kind)) },
+    }
+    let low = Vec.with_capacity<u8>(text.len())
+    let mid = Vec.with_capacity<u8>(text.len())
+    let high = Vec.with_capacity<u8>(text.len())
+    let line: u64 = 1
+    for i in 0..text.len() {
+        low.push((line % 256).to_u8())
+        mid.push((line / 256 % 256).to_u8())
+        high.push((line / 65536).to_u8())
+        if text.byte(i) == 10 { line += 1 }
+    }
+    let s = Source { doc: move doc, text: text.clone(), low: move low, mid: move mid, high: move high, marks: Vec.filled<u8>(text.len(), 255u8) }
+    if s.doc.root_id() is .Some(root) { plain(s, root, 1)? }
+    s
+}
+
+priv fn yaml_hint(kind: yaml.ErrorKind) -> str {
+    match kind {
+        .DuplicateKey => "Each key can appear once; remove or rename the second one.",
+        .InvalidTab => "Indent with spaces, not tabs.",
+        .MultipleDocuments => "Remove the --- line and keep one document.",
+        .DepthLimit | .NodeLimit | .InputTooLarge => "Make the file smaller and flatter.",
+        _ => "Check the indentation, quotes and colons on that line.",
+    }
+}
+
+/// The line of a scalar or alias that is written as is in the file.
+priv fn line_at(s: Source, id: yaml.NodeId) -> Option<u64> {
+    let mark = s.doc.as_bytes_with(s.marks, id)
+    if mark.len() == 0 || mark[0] != 255 { return .None }
+    let low = s.doc.as_bytes_with(s.low, id)[0].to_u64()
+    let mid = s.doc.as_bytes_with(s.mid, id)[0].to_u64()
+    let high = s.doc.as_bytes_with(s.high, id)[0].to_u64()
+    .Some(low + mid * 256 + high * 65536)
+}
+
+/// Anchors, aliases and tags make a file mean something other than what it shows.
+priv fn plain(s: Source, id: yaml.NodeId, near: u64) fails { Invalid } {
+    let line = line_at(s, id) ?? near
+    if s.doc.kind(id) == .Alias { fail bad(line, "aliases like *name aren't allowed", "Write the value out in full.") }
+    if s.doc.anchor_with(s.low, id) is .Some(low) {
+        // Anchor names are read through the same buffers, which also places one on a map or list.
+        let mid = s.doc.anchor_with(s.mid, id) ?? low
+        let high = s.doc.anchor_with(s.high, id) ?? low
+        fail bad(low[0].to_u64() + mid[0].to_u64() * 256 + high[0].to_u64() * 65536, "anchors like &name aren't allowed", "Remove it and write each value out in full.")
+    }
+    if s.doc.tag_with(s.text, id) is .Some(_) { fail bad(line, "tags like !name aren't allowed", "Remove the tag; write the value on its own.") }
+    let next = s.doc.first_child(id)
+    let at = line
+    while next is .Some(child) {
+        at = line_at(s, child) ?? at
+        plain(s, child, at)?
+        next = s.doc.next_child(id, child)
+    }
+}
+
+/// A plain `~`, `null` or nothing at all.
+priv fn is_null(s: Source, id: yaml.NodeId) -> bool {
+    if s.doc.kind(id) != .Scalar || s.doc.scalar_style(id) != .Plain { return false }
+    let text = s.doc.as_str_with(s.text, id) ?? ""
+    text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL"
+}
+
+/// The pairs of a map, in file order. Nothing written counts as empty.
+priv fn entries(s: Source, id: yaml.NodeId, line: u64, what: str) -> Vec<Entry> fails { Invalid } {
+    let out: Vec<Entry> = []
+    if is_null(s, id) { return out }
+    if s.doc.kind(id) != .Map { fail bad(line, "$what must be a map", "Write `key: value` lines indented under it.") }
+    let next = s.doc.first_child(id)
+    let at = line
+    while next is .Some(key) {
+        at = line_at(s, key) ?? at
+        if s.doc.kind(key) != .Scalar || is_null(s, key) { fail bad(at, "a key in $what isn't plain text", "Write `name: value`.") }
+        let name = s.doc.as_str_with(s.text, key) ?? ""
+        let .Some(value) = s.doc.next_child(id, key) else { fail bad(at, "\"$name\" has no value", "Write a value after the colon.") }
+        out.push(Entry { key: move name, line: at, value: value })
+        next = s.doc.next_child(id, value)
+    }
+    out
+}
+
+priv fn items(s: Source, id: yaml.NodeId, line: u64, what: str) -> Vec<Item> fails { Invalid } {
+    let out: Vec<Item> = []
+    if is_null(s, id) { return out }
+    if s.doc.kind(id) != .Seq { fail bad(line, "$what must be a list", "Write it as [a, b] or as `- a` lines.") }
+    let next = s.doc.first_child(id)
+    let at = line
+    while next is .Some(item) {
+        at = line_at(s, item) ?? at
+        out.push(Item { line: at, value: item })
+        next = s.doc.next_child(id, item)
+    }
+    out
+}
+
+/// A single value as written: `3000`, `true` and `1.10` stay exactly that text.
+priv fn scalar(s: Source, id: yaml.NodeId, line: u64, what: str) -> str fails { Invalid } {
+    if s.doc.kind(id) != .Scalar { fail bad(line, "$what must be a single value", "Write one value after the colon, not a map or list.") }
+    if is_null(s, id) { fail bad(line, "$what has no value", "Write a value, or \"\" for an empty one.") }
+    let text = s.doc.as_str_with(s.text, id) ?? ""
+    if text.contains("\0") { fail bad(line, "$what contains a zero byte", "Remove it.") }
+    text
+}

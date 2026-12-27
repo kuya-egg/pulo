@@ -1,0 +1,80 @@
+/// The error everything here fails with, and small helpers.
+namespace daemon
+
+const VERSION: str = "0.1.0"
+
+/// What went wrong, as the API reports it. `status` is the HTTP status.
+struct Oops { status: u16, code: str, message: str, hint: str }
+
+fn oops(status: u16, code: str, message: str, hint: str) -> Oops {
+    Oops { status: status, code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+fn internal(message: str) -> Oops { oops(500, "internal", message, "Try again. If it keeps happening, see daemon.log in Pulo's folder.") }
+fn step_failed(message: str, hint: str) -> Oops { oops(500, "step_failed", message, hint) }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// `[a-z][a-z0-9-]{0,30}`
+fn is_name(s: str) -> bool { engine.is_name(s) }
+
+fn is_inside(folder: str, dir: str) -> bool { folder == dir || folder.starts_with("$dir/") }
+
+fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte("0123456789abcdef".byte((b / 16).to_u64()))
+        out.push_byte("0123456789abcdef".byte((b % 16).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// Adds one value to a hash, with its length, so neighbours can't run together.
+fn feed(mut h: std.crypto.Sha256, value: [u8]) {
+    let size = std.bytes.Bytes.new()
+    size.push_u64_le(value.len())
+    h.update(size.view_of())
+    h.update(value)
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => { fail internal("Could not read $path: ${kind.message()}.") }
+        std.Malformed { .. } => { fail internal("$path isn't text.") }
+    }
+}
+
+fn make_dirs(path: str) needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => { fail internal("Could not make the folder $path: ${kind.message()}.") } }
+}
+
+fn remove_tree(path: str) needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => { fail internal("Could not remove $path: ${kind.message()}.") } }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The real path, links followed, or `.None` when there is nothing there.
+fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return .None } }
+    if !exists(r) { return .None }
+    .Some(move r)
+}
+
+/// The last lines of a log, reading no more than its last megabyte.
+fn last_lines(path: str, want: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return [] } }
+    defer std.os.close_quiet(move fd)
+    let size = fd.lseek(0, 2) ?? 0
+    let from = if size > 1048576 { size - 1048576 } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(size - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    // Programs can print anything; show what isn't plain text as "?".
+    let clean = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { let b = buf[i]; clean.push_byte(if b == 9 || b == 10 || (b >= 32 && b < 127) { b } else { 63 }) }
+    let all = (clean.to_str() ?? "").lines()
+    let skip = if all.len() > want { all.len() - want } else { 0 }
+    all.slice(skip, all.len())
+}
+
+/// A few lines of a log, to put in an error.
+fn tail(path: str) -> str needs { std.os.Libc, std.sys.Fs } { std.text.join(last_lines(path, 5), "\n") }

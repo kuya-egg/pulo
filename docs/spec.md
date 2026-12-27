@@ -124,7 +124,7 @@ macOS can copy a file on its own disk format, APFS, without duplicating the cont
 3. Every new workspace starts from a copy of the seed disk, with images and data already in place.
 4. A reset shuts down that workspace's VM, replaces its disk with a new copy and starts it again.
 
-The seed key is a hash of the image digests, service settings, seed commands and seed input files. A new key builds a new seed disk. The old one is deleted after the new one works.
+The seed key is a hash of the image digests, service settings, seed commands and seed input files. A new key builds a new seed disk. Each workspace remembers which one it started from, so a reset always brings back the same data. A seed disk that no workspace uses is deleted, except the project's newest.
 
 ### What isn't Blood
 
@@ -148,7 +148,7 @@ If Blood can't do something the engine needs, that piece is written in Rust, beh
 - **Your network.** Everything listens on `127.0.0.1` only.
 - **The control API.** Its socket is readable only by your user and is never available inside a container.
 - **The private channel into the VM.** The system-call filter stops containers from opening vsock connections, so they can't give the engine orders.
-- **You from an untrusted repo.** Commands in `pulo.yaml` don't run until you approve them with `pulo trust`. Changed commands need approval again.
+- **You from an untrusted repo.** Commands in `pulo.yaml` don't run until you approve them with `pulo trust`, together with the folders and variables they use. Any change to those needs approval again.
 - **Your work.** Destroy refuses when there are uncommitted changes.
 
 ### What it doesn't protect
@@ -205,6 +205,7 @@ Every command accepts `--json`.
 | `pulo doctor` | Checks the setup and prints a fix for each problem |
 | `pulo mcp` | Runs the MCP server for the current folder |
 | `pulo daemon start\|stop\|status` | Controls the daemon, which starts by itself when needed |
+| `pulo box <command>` | Runs containers without a project; see [the engine](engine.md) |
 
 Exit codes: `0` success, `1` failed, `2` bad usage, `3` missing dependency, `4` refused because work would be lost.
 
@@ -354,7 +355,7 @@ Each operation is a list of recorded steps that are safe to run twice, so a cras
 | `failed` | A step failed; its output is kept | Retry, destroy |
 | `destroying` | Cleanup is running | Wait, or retry if it fails |
 
-**Create:** check the name, file and approval; reserve ports; add the worktree at `~/.pulo/worktrees/<project>/<name>`; copy files; build the seed disk if needed; copy it; start the VM and services; run setup; start apps in order.
+**Create:** check the name, file and approval; reserve ports; add the worktree at `~/.pulo/worktrees/<project>/<name>`; copy files; run setup; build the seed disk if needed; copy it; start the VM and services; start apps in order. Setup comes before seeding because migrations usually need the project's packages.
 
 **Retry** after a failed create continues from the step that failed. Reset is only allowed once the worktree and data exist.
 
@@ -407,8 +408,10 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 ├── secrets.json            # generated passwords, mode 0600
 ├── images/                 # downloaded layers, by digest
 ├── vm/                     # kernel and guest
-├── disks/<project>/        # the seed disk and one disk per workspace
-├── logs/<project>/<workspace>/
+├── boxes/                  # one folder per VM: settings, disk and service logs
+├── seeds/<project>/        # seed disks
+├── logs/<workspace>/       # setup, seed and app logs
+├── backups/<project>/      # copied files you had changed before a reset with --code
 └── worktrees/<project>/<workspace>/
 ```
 
@@ -456,7 +459,7 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 
 **Done when** `pulo` can pull, run, stop and remove Postgres, Valkey and Mailpit on a Mac with no Docker, and one VM can't reach another.
 
-### M2: Workspaces
+### M2: Workspaces (done)
 
 **Done when** the demo works in the terminal: destroy one agent's data, restore it, and the other two serve every request without a failure.
 

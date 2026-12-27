@@ -1,0 +1,140 @@
+/// Seed disks: a project's services with their data in place, built once and copied for each workspace.
+namespace daemon
+
+fn engine_failed(why: str) -> Oops { oops(500, "engine_failed", why, "See 'pulo logs' for the service, fix it, then try again.") }
+
+/// What a box needs for this manifest's services. Their settings may only use secrets.
+fn wants_of(m: manifest.Manifest, secrets: Map<str, str>) -> Vec<boxes.Want> fails { Oops } {
+    let known = values(secrets, [], [])
+    let out: Vec<boxes.Want> = []
+    for s in m.services {
+        out.push(boxes.Want { name: s.name.clone(), image: s.image.clone(), env: resolve(s.env, known)?, memory_mb: s.memory_mb, ready: s.ready.clone(), port: s.port })
+    }
+    out
+}
+
+/// A hash of every service's settings: what a box is made of.
+fn feed_services(mut h: std.crypto.Sha256, m: manifest.Manifest) {
+    for s in m.services {
+        feed(mut h, std.bytes.of_str(s.name))
+        feed(mut h, std.bytes.of_str(s.image))
+        feed(mut h, std.bytes.of_str(s.data))
+        feed(mut h, std.bytes.of_str(s.ready))
+        feed(mut h, std.bytes.of_str("${s.port} ${s.memory_mb} ${s.env.len()}"))
+        for e in s.env { feed(mut h, std.bytes.of_str(e)) }
+    }
+}
+
+/// A hash of the path and content of every file in the worktree that matches a seed input.
+fn inputs_hash(wt: str, patterns: Vec<str>) -> str needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let h = std.crypto.Sha256.new()
+    if !patterns.is_empty() {
+        let listed = git_must(wt, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], [])?.split("\0")
+        listed.sort()
+        let last = ""
+        for path in listed {
+            if path.is_empty() || path == last || !(patterns.any { p => manifest.matches(p, path) }) { continue }
+            last = path.clone()
+            // A link that leads out of the worktree counts by where it leads, not what is there.
+            let .Some(real) = resolved("$wt/$path") else { continue }
+            feed(mut h, std.bytes.of_str(path))
+            if is_inside(real, wt) {
+                let data = std.sys.Fs.read(real) catch { std.sys.IoError { .. } => { continue } }
+                feed(mut h, data)
+            } else {
+                feed(mut h, std.bytes.of_str(real))
+            }
+        }
+    }
+    hex(h.finish())
+}
+
+fn seed_key(m: manifest.Manifest, spec: engine.Spec, inputs: str) -> str {
+    let h = std.crypto.Sha256.new()
+    for s in spec.services { feed(mut h, std.bytes.of_str(s.digest)) }
+    feed_services(mut h, m)
+    for name in manifest.secrets(m) { feed(mut h, std.bytes.of_str(name)) }
+    for c in m.seed_run { feed(mut h, std.bytes.of_str(c)) }
+    feed(mut h, std.bytes.of_str(inputs))
+    hex(h.finish())
+}
+
+fn seed_dir(home: str, project: i64) -> str { "$home/seeds/$project" }
+fn seed_path(home: str, project: i64, key: str) -> str { "${seed_dir(home, project)}/$key.disk" }
+fn seed_box(project: i64) -> str { "seed.$project" }
+
+/// One at a time per project. The lock goes when the process holding it does.
+fn lock_seeds(home: str, project: i64) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Oops } {
+    make_dirs(seed_dir(home, project))?
+    std.sys.Fs.lock_path("${seed_dir(home, project)}/lock") catch { std.sys.IoError { .. } => { fail internal("The seed lock could not be taken.") } }
+}
+
+fn remove_box(home: str, id: str) needs { std.sys.Clock, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs } fails { Oops } {
+    // Its data is about to be thrown away, so no clean shutdown first.
+    if boxes.exists(home, id) { let _ = try boxes.cut(home, id) }
+    boxes.remove(home, id) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
+}
+
+/// Removes a seed box whose builder died, and seeds nothing uses, unless someone is building right now.
+fn tidy_seeds(home: str, project: i64) needs { std.sys.Clock, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs } fails { Oops } {
+    if !exists(seed_dir(home, project)) { return }
+    let taken = std.sys.Fs.try_lock_path("${seed_dir(home, project)}/lock") catch { std.sys.IoError { .. } => { return } }
+    let .Some(lock) = move taken else { return }
+    defer lock.release()
+    if boxes.exists(home, seed_box(project)) { remove_box(home, seed_box(project))? }
+    drop_unused(home, project)?
+}
+
+/// Deletes seeds no workspace uses, except the newest. Only while holding the seed lock.
+fn drop_unused(home: str, project: i64) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let used: Vec<str> = []
+    for w in workspaces(home)? { if w.project == project && !w.seed_key.is_empty() { used.push("${w.seed_key}.disk") } }
+    let dir = seed_dir(home, project)
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    let newest = ""
+    let at: i64 = 0
+    for e in entries {
+        if !e.name.ends_with(".disk") { continue }
+        let st = std.sys.Fs.stat("$dir/${e.name}") catch { std.sys.IoError { .. } => { continue } }
+        if st.modified.ns >= at { at = st.modified.ns; newest = e.name.clone() }
+    }
+    for e in entries {
+        let unused = e.name.ends_with(".disk") && e.name != newest && !used.contains(e.name)
+        if unused || e.name.ends_with(".part") { remove_tree("$dir/${e.name}")? }
+    }
+}
+
+/// Starts a throwaway box, runs the seed commands against it, shuts it down cleanly and keeps its disk.
+fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key: str)
+    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
+    let id = seed_box(p.id)
+    remove_box(home, id)?
+    let secrets = secrets_of(home, p.name, manifest.secrets(m))?
+    // The same images the workspace got, even if a tag has moved since.
+    let digests: Vec<str> = []
+    for s in box_spec(home, box_id(w.id))?.services { digests.push(s.digest.clone()) }
+    let wants = wants_of(m, secrets)?
+    let made = boxes.create(home, lib, id, wants, digests, m.cpus, m.memory_mb, 0, "") catch {
+        boxes.Failed { why, .. } => { fail engine_failed(why) }
+    }
+    let built = try fill_seed(home, p, w, m, secrets, made.services, key)
+    remove_box(home, id)?
+    if built is .Err(e) { fail e }
+}
+
+fn fill_seed(home: str, p: Project, w: Ws, m: manifest.Manifest, secrets: Map<str, str>, services: Vec<engine.Service>, key: str)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let id = seed_box(p.id)
+    boxes.start(home, id) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
+    if !m.seed_run.is_empty() {
+        let env = resolve(m.env, values(secrets, services, apps(home, w.id)?))?
+        env.push("PULO_WORKSPACE=${w.name}")
+        env.push("PULO_HOME=$home")
+        let log = "${log_dir(home, w.id)}/seed.log"
+        remove_tree(log)?
+        for command in m.seed_run { run_command(w, "seed", command, layered([base_env(), env.clone()]), log)? }
+    }
+    let trouble = boxes.stop(home, id) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
+    if !trouble.is_empty() { fail engine_failed("The seed services did not shut down cleanly: $trouble") }
+    boxes.save_disk(home, id, seed_path(home, p.id, key)) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
+}

@@ -1,0 +1,288 @@
+namespace manifest
+
+priv const EXAMPLE: str = r#"version: 1
+name: myapp
+
+repo:
+  base: main
+  copy: [.env.local]            # untracked files copied into each worktree
+  setup: bun install            # runs once in each new worktree
+
+services:
+  db:
+    image: postgres:18
+    port: 5432
+    data: /var/lib/postgresql
+    env:
+      POSTGRES_PASSWORD: ${secret.db}
+    ready: pg_isready -U postgres
+  cache:
+    image: valkey/valkey:8
+    port: 6379
+
+env:                            # given to setup, seed and every app
+  DATABASE_URL: postgres://postgres:${secret.db}@${services.db.address}/postgres
+  REDIS_URL: redis://${services.cache.address}
+
+seed:
+  run: [bun run db:migrate, bun run db:seed]
+  inputs: [db/migrations/**, db/seed.ts]
+
+apps:
+  api:
+    dir: api
+    run: bun run dev
+    health: /health
+  web:
+    dir: web
+    run: bun run dev
+    needs: [api]
+    env:
+      API_URL: ${apps.api.url}
+"#
+
+priv const HEAD: str = "version: 1\nname: x\n"
+
+/// The error for a file that must be refused; line 999 means it was accepted.
+priv fn refusal(text: str) -> Invalid {
+    try {
+        let _ = parse(text)?
+        Invalid { line: 999, why: "accepted", hint: "" }
+    } catch {
+        Invalid { line, why, hint } => Invalid { line: line, why: why.clone(), hint: hint.clone() },
+    }
+}
+
+/// `body` follows `version` and `name`, so it starts on line 3.
+priv fn refused(body: str, line: u64, part: str) {
+    let e = refusal("$HEAD$body")
+    assert e.line == line
+    assert e.why.contains(part) || e.hint.contains(part)
+    assert e.hint != ""
+}
+
+priv fn accepted(body: str) -> Manifest fails { Invalid } {
+    parse("$HEAD$body")?
+}
+
+test "the example in docs/spec.md" {
+    let m = parse(EXAMPLE)?
+    assert m.name == "myapp" && m.base == "main" && m.setup == "bun install"
+    assert m.copy == [".env.local"]
+    assert m.cpus == 2 && m.memory_mb == 0
+    assert m.services.len() == 2
+    assert m.services[0].name == "db" && m.services[0].image == "postgres:18" && m.services[0].port == 5432
+    assert m.services[0].data == "/var/lib/postgresql" && m.services[0].ready == "pg_isready -U postgres"
+    assert m.services[0].env == ["POSTGRES_PASSWORD=$${secret.db}"]
+    assert m.services[0].memory_mb == 512 && m.services[1].ready == ""
+    assert m.env == ["DATABASE_URL=postgres://postgres:$${secret.db}@$${services.db.address}/postgres", "REDIS_URL=redis://$${services.cache.address}"]
+    assert m.seed_run == ["bun run db:migrate", "bun run db:seed"]
+    assert m.seed_inputs == ["db/migrations/**", "db/seed.ts"]
+    assert m.apps.len() == 2
+    assert m.apps[0].name == "api" && m.apps[0].dir == "api" && m.apps[0].health == "/health"
+    assert m.apps[1].needs == ["api"] && m.apps[1].env == ["API_URL=$${apps.api.url}"]
+    assert secrets(m) == ["db"]
+    assert commands(m) == ["setup: bun install", "seed: bun run db:migrate", "seed: bun run db:seed", "ready db: pg_isready -U postgres", "app api in api: bun run dev", "app web in web: bun run dev", "env: DATABASE_URL=postgres://postgres:$${secret.db}@$${services.db.address}/postgres", "env: REDIS_URL=redis://$${services.cache.address}", "env of web: API_URL=$${apps.api.url}"]
+}
+
+test "defaults and empty sections" {
+    let m = accepted("")?
+    assert m.base == "" && m.cpus == 2 && m.memory_mb == 0 && m.services.is_empty() && m.apps.is_empty()
+    let empty = accepted("repo:\nservices:\n  # db:\nenv:\nseed: ~\napps: {}\nvm:\n")?
+    assert empty.services.is_empty() && empty.env.is_empty()
+}
+
+test "version and name" {
+    let e = refusal("name: x\n")
+    assert e.line == 1 && e.why.contains("version")
+    let n = refusal("version: 1\n")
+    assert n.why.contains("name is missing")
+    assert refusal("version: 2\nname: x\n").line == 1
+    assert refusal("version: 1\nname: My_App\n").line == 2
+    assert refusal("version: 1\nname: 1abc\n").line == 2
+    assert refusal("version: 1\nname: a2345678901234567890123456789012\n").line == 2
+    assert parse("version: 1\nname: a23456789012345678901234567890-\n")?.name.len() == 31
+    assert refusal("").why.contains("version")
+    assert refusal("- a\n").why.contains("must be a map")
+}
+
+test "unknown keys suggest the closest one" {
+    refused("servcies:\n", 3, "Did you mean \"services\"?")
+    refused("repo:\n  bsae: main\n", 4, "Did you mean \"base\"?")
+    refused("vm:\n  memroy: 1g\n", 4, "Did you mean \"memory\"?")
+    refused("services:\n  db:\n    image: a\n    prot: 1\n", 6, "Did you mean \"port\"?")
+    refused("seed:\n  input: []\n", 4, "Did you mean \"inputs\"?")
+    refused("apps:\n  a:\n    run: x\n    need: []\n", 6, "Did you mean \"needs\"?")
+    refused("\n# comment\n\nextra: 1\n", 6, "unknown key \"extra\"")
+}
+
+test "repo rules" {
+    let m = accepted("repo:\n  copy:\n    - ./a//b/\n    - .env\n")?
+    assert m.copy == ["a/b", ".env"]
+    refused("repo:\n  copy: [a, /etc/passwd]\n", 4, "inside the repo")
+    refused("repo:\n  copy:\n    - ok\n    - a/../../b\n", 6, "`..`")
+    refused("repo:\n  copy: [.]\n", 4, "whole repo")
+    refused("repo:\n  copy: [a/.git]\n", 4, ".git")
+    refused("repo:\n  copy: a\n", 4, "list")
+    refused("repo:\n  base: --upload-pack=x\n", 4, "isn't valid")
+    refused("repo:\n  base: a b\n", 4, "isn't valid")
+    refused("repo:\n  setup: [a]\n", 4, "single value")
+}
+
+test "vm rules" {
+    let m = accepted("vm:\n  memory: 2g\n  cpus: 4\n")?
+    assert m.memory_mb == 2048 && m.cpus == 4
+    refused("vm:\n  memory: 2\n", 4, "isn't a size")
+    refused("vm:\n  memory: 16m\n", 4, "isn't a size")
+    refused("vm:\n  memory: 65g\n", 4, "isn't a size")
+    refused("vm:\n  cpus: 0\n", 4, "vm.cpus")
+    refused("vm:\n  cpus: two\n", 4, "vm.cpus")
+}
+
+test "service rules" {
+    let m = accepted("services:\n  db:\n    image: postgres:18\n    memory: 1g\n    env: {discovery.type: single, N: 5}\n")?
+    assert m.services[0].memory_mb == 1024 && m.services[0].port == 0
+    assert m.services[0].env == ["discovery.type=single", "N=5"]
+    refused("services:\n  db:\n    port: 1\n", 4, "no image")
+    refused("services:\n  console:\n    image: a\n", 4, "can't be called")
+    refused("services:\n  engine:\n    image: a\n", 4, "can't be called")
+    refused("services:\n  Db:\n    image: a\n", 4, "service name")
+    refused("services:\n  db:\n    image: -a\n", 5, "isn't valid")
+    refused("services:\n  db:\n    image: a\n    port: 0\n", 6, "port")
+    refused("services:\n  db:\n    image: a\n    port: 70000\n", 6, "port")
+    refused("services:\n  db:\n    image: a\n    data: var/lib\n", 6, "full path")
+    refused("services:\n  db:\n    image: a\n    data: /var/../etc\n", 6, "full path")
+    refused("services:\n  db:\n    image: a\n    memory: lots\n", 6, "isn't a size")
+    refused("services:\n  db:\n    image: a\n    env:\n      A=B: 1\n", 7, "variable name")
+}
+
+test "a service's memory fits in vm.memory" {
+    assert accepted("vm: {memory: 1g}\nservices: {db: {image: a, memory: 1g}}\n")?.memory_mb == 1024
+    refused("vm: {memory: 1g}\nservices:\n  db:\n    image: a\n    memory: 2g\n", 7, "vm.memory")
+    refused("vm: {memory: 256m}\nservices:\n  db:\n    image: a\n", 5, "vm.memory")
+}
+
+test "app rules and values as written" {
+    let m = accepted("apps:\n  a:\n    run: x\n    dir: .\n    env: {PORT: 3000, ON: true, OFF: no, V: 1.10, H: 0x1F, E: \"\", Q: \"a: b\", _x: null0}\n")?
+    assert m.apps[0].dir == ""
+    assert m.apps[0].env == ["PORT=3000", "ON=true", "OFF=no", "V=1.10", "H=0x1F", "E=", "Q=a: b", "_x=null0"]
+    refused("apps:\n  a:\n    dir: a\n", 4, "no run command")
+    refused("apps:\n  a:\n    run: x\n    dir: ../a\n", 6, "`..`")
+    refused("apps:\n  a:\n    run: x\n    dir: /a\n", 6, "inside the repo")
+    refused("apps:\n  a:\n    run: x\n    health: health\n", 6, "Start it with `/`")
+    refused("apps:\n  A b:\n    run: x\n", 4, "app name")
+    refused("apps:\n  a:\n    run: x\n    env:\n      1X: y\n", 7, "variable name")
+    refused("apps:\n  a:\n    run: x\n    env:\n      a.b: y\n", 7, "variable name")
+    refused("env:\n  A:\n", 4, "has no value")
+    refused("env:\n  A: ~\n", 4, "has no value")
+    refused("env:\n  A: [1]\n", 4, "single value")
+}
+
+test "names that would share a log" {
+    for name in ["setup", "seed", "run-1", "run-23"] {
+        refused("apps:\n  $name:\n    run: x\n", 4, "for a log")
+        refused("services:\n  $name:\n    image: a\n", 4, "for a log")
+    }
+    assert accepted("apps: {run-a: {run: x}, run: {run: x}, seeds: {run: x}}\n")?.apps.len() == 3
+    refused("services:\n  db:\n    image: a\napps:\n  db:\n    run: x\n", 7, "services.db or apps.db")
+}
+
+test "needs and start order" {
+    let m = accepted("services: {db: {image: a}}\napps:\n  web: {run: w, needs: [api, db]}\n  jobs: {run: j}\n  api: {run: a, needs: [db]}\n")?
+    let order = m.apps.map({ a => a.name.clone() })
+    assert order == ["api", "web", "jobs"]
+    refused("apps:\n  a:\n    run: x\n    needs: [nothing]\n", 6, "isn't a service or an app")
+    refused("apps:\n  a:\n    run: x\n    needs: [a]\n", 4, "needs itself")
+    refused("apps:\n  a:\n    run: x\n    needs: [b]\n  b:\n    run: x\n    needs: [a]\n", 4, "needs itself")
+}
+
+test "reference rules" {
+    let m = accepted("services: {db: {image: a, env: {P: \"$${secret.z}\"}}}\nenv:\n  A: $${secret.a}$${secret.z}\n  B: $${services.db.port} $${services.db.host}\n  C: $${apps.w.port} $$HOME $$\napps:\n  w:\n    run: echo $${PORT}\n    env: {U: \"$${apps.w.url}\", S: \"$${secret.b}\"}\n")?
+    assert secrets(m) == ["a", "b", "z"]
+    assert commands(m).contains("app w: echo $${PORT}")
+    refused("env:\n  A: $${secret}\n", 4, "unknown reference")
+    refused("env:\n  A: $${services.no.port}\n", 4, "unknown reference")
+    refused("services: {db: {image: a}}\nenv:\n  A: $${services.db.url}\n", 5, "unknown reference")
+    refused("env:\n  A: $${apps.no.url}\n", 4, "unknown reference")
+    refused("env:\n  A: $${HOME}\n", 4, "unknown reference")
+    refused("env:\n  A: $${secret.a\n", 4, "never closed")
+    refused("services:\n  db:\n    image: a\n    env:\n      A: $${services.db.port}\n", 7, "only use secrets")
+}
+
+test "resolve references" {
+    let out = resolve(["A=x$${secret.db}@$${services.db.address}/$${secret.db}", "B=$$1", "C="]) { name =>
+        if name == "secret.db" { .Some("p$${q}") } else if name == "services.db.address" { .Some("127.0.0.1:41000") } else { .None }
+    }?
+    // What is put in is never read again as a reference.
+    assert out == ["A=xp$${q}@127.0.0.1:41000/p$${q}", "B=$$1", "C="]
+    let why = ""
+    try {
+        let _ = resolve(["A=$${apps.a.url}"]) { _ => .None }?
+    } catch {
+        Invalid { why: found, .. } => { why = found.clone() },
+    }
+    assert why.contains("$${apps.a.url}")
+}
+
+test "commands are one visible line" {
+    assert commands(accepted("repo:\n  setup: |\n    make\n")?) == ["setup: make"]
+    assert commands(accepted("repo:\n  setup: >\n    make\n    all\n")?) == ["setup: make all"]
+    refused("repo:\n  setup: |\n    a\n    b\n", 4, "more than one line")
+    refused("seed:\n  run: [\"a\\nb\"]\n", 4, "seed.run")
+    refused("apps:\n  a:\n    run: \"x\\e[2K\"\n", 5, "hidden control")
+    refused("apps:\n  a:\n    run: \"x \\u202E y\"\n", 5, "hidden control")
+    refused("services:\n  db:\n    image: a\n    ready: \"\"\n", 6, "empty")
+}
+
+test "seed patterns" {
+    refused("seed:\n  inputs: [/db/**]\n", 4, "inside the repo")
+    refused("seed:\n  inputs: [a/../b]\n", 4, "`..`")
+    refused("seed:\n  inputs: [\"db/{a,b}\"]\n", 4, "can't read")
+    assert matches("db/migrations/**", "db/migrations/1.sql")
+    assert matches("db/migrations/**", "db/migrations/a/b/1.sql")
+    assert !matches("db/migrations/**", "db/migrations")
+    assert !matches("db/migrations/**", "db/migration/1.sql")
+    assert matches("db/seed.ts", "db/seed.ts") && !matches("db/seed.ts", "db/seed.tsx") && !matches("seed.ts", "db/seed.ts")
+    assert matches("*.sql", "a.sql") && !matches("*.sql", "d/a.sql") && matches("a/*", "a/.env")
+    assert matches("**/*.sql", "a.sql") && matches("**/*.sql", "x/y/a.sql")
+    assert matches("a/**/z", "a/z") && matches("a/**/z", "a/b/c/z") && !matches("a/**/z", "a/b/c")
+    assert matches("a/**/b/**/c", "a/x/b/y/b/c")
+    assert matches("v?.sql", "v1.sql") && matches("v?.sql", "vñ.sql") && !matches("v?.sql", "v.sql") && !matches("a?b", "a/b")
+    assert matches("*a*b", "xaybab") && !matches("*a*b", "xayba")
+}
+
+test "only plain YAML" {
+    refused("name: y\n", 3, "Each key can appear once")
+    refused("env:\n  A: 1\n  A: 2\n", 5, "Each key can appear once")
+    refused("env: {A: 1, \"A\": 2}\n", 3, "Each key can appear once")
+    refused("env:\n  A: &a 1\n", 4, "anchors")
+    refused("env: &e\n  A: 1\n", 3, "anchors")
+    refused("repo:\n  copy:\n    - a\n    - *a\n", 6, "aliases")
+    refused("env:\n  <<: *nothing\n", 4, "aliases")
+    refused("env:\n  A: !!str 1\n", 4, "tags")
+    refused("env:\n\tA: 1\n", 4, "spaces, not tabs")
+    refused("---\nname: y\n", 3, "one document")
+    refused("env:\n  ? [a]\n  : 1\n", 3, "isn't plain text")
+    refused("env:\n  A: \"a\\0\"\n", 4, "zero byte")
+    refused("env:\n  A: b: c\n", 4, "isn't valid")
+}
+
+test "hostile size and depth" {
+    let deep = "env: "
+    for _ in 0..100000u64 { deep.push("[") }
+    refused(deep, 3, "nesting depth")
+    let many = "repo:\n  copy:\n"
+    for _ in 0..25000u64 { many.push("  - a\n") }
+    assert refusal("$HEAD$many").why.contains("node limit")
+    let big = "#"
+    for _ in 0..262144u64 { big.push("x") }
+    let e = refusal(big)
+    assert e.line == 0 && e.why.contains("256 KB")
+}
+
+test "lines are right past 256" {
+    let body = ""
+    for _ in 0..70000u64 { body.push("\n") }
+    refused("${body}env:\n  A: \"x\\ty\"\n  B:\n", 70005, "has no value")
+    refused("${body}env: &e\n  A: 1\n", 70003, "anchors")
+}

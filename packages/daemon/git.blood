@@ -1,0 +1,157 @@
+/// Git, run as argument lists. Only its machine formats are read, so the language doesn't matter.
+namespace daemon
+
+struct Git { ok: bool, out: str, err: str }
+
+fn git_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "LANGUAGE=C", "GIT_TERMINAL_PROMPT=0"]
+    for name in ["PATH", "HOME", "USER", "TMPDIR", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
+    }
+    for e in extra { env.push(e.clone()) }
+    env
+}
+
+fn git_with(dir: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64) -> Git needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    let cmd = std.sys.command("git")
+    // Nothing a repository's settings name is run: agents can write there. And a reset must never reach
+    // into submodules, whose changes a backup can't hold.
+    cmd.args = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "-c", "worktree.useRelativePaths=false", "-C", dir.clone()]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(git_env(extra))
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail oops(500, "dependency_missing", "Git wasn't found.", "Install it with 'xcode-select --install', then try again.") }
+            fail step_failed("Git could not be run in $dir.", "Check that the folder exists.")
+        }
+    }
+    Git { ok: out.status == .Code { code: 0 }, out: out.stdout.clone(), err: out.stderr.clone() }
+}
+
+fn git(dir: str, args: Vec<str>) -> Git needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } { git_with(dir, args, [], 0)? }
+
+/// Runs git and fails with what it said.
+fn git_must(dir: str, args: Vec<str>, extra: Vec<str>) -> str needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    let what = args[0].clone()
+    let r = git_with(dir, args, extra, 0)?
+    if !r.ok { fail step_failed("git $what failed: ${r.err.trim()}", "Fix that in the repo, then try again.") }
+    r.out.clone()
+}
+
+/// The main checkout's top folder, for a folder in it or in one of its worktrees.
+fn repo_root(dir: str) -> str needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let none = oops(422, "not_found", "$dir isn't inside a Git repository.", "Run this in your project's folder.")
+    let list = git(dir, ["worktree", "list", "--porcelain", "-z"])?
+    if !list.ok { fail none }
+    let fields = list.out.split("\0")
+    if fields.is_empty() || !fields[0].starts_with("worktree ") || (fields.len() > 1 && fields[1] == "bare") { fail none }
+    let .Some(root) = resolved(fields[0][9..fields[0].len()].clone()) else { fail none }
+    move root
+}
+
+fn commit_of(root: str, reference: str) -> Option<str> needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    let r = git(root, ["rev-parse", "--verify", "-q", "--end-of-options", "$reference^{commit}"])?
+    if r.ok { .Some(r.out.trim().clone()) } else { .None }
+}
+
+fn current_branch(root: str) -> str needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    let r = git(root, ["symbolic-ref", "-q", "--short", "HEAD"])?
+    if r.ok { r.out.trim().clone() } else { "HEAD" }
+}
+
+fn has_branch(root: str, branch: str) -> bool needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    git(root, ["show-ref", "--verify", "-q", "refs/heads/$branch"])?.ok
+}
+
+/// Paths with uncommitted changes, or `.None` when git didn't answer in time. `ignore` is what to
+/// overlook in submodules: "dirty" or "none".
+fn changed_paths(dir: str, ignore: str, timeout_ns: u64) -> Option<Vec<str>> needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } {
+    let r = try git_with(dir, ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=$ignore"], [], timeout_ns)
+    match r {
+        .Ok(g) => {
+            if !g.ok { return .None }
+            let out: Vec<str> = []
+            let fields = g.out.split("\0")
+            let i: u64 = 0
+            while i < fields.len() {
+                if fields[i].len() > 3 {
+                    out.push(fields[i][3..fields[i].len()].clone())
+                    // A rename is followed by its old name.
+                    if fields[i].byte(0) == 82 || fields[i].byte(0) == 67 { i += 1 }
+                }
+                i += 1
+            }
+            .Some(move out)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Where git keeps a file for this checkout, such as `index.lock`.
+fn git_path(dir: str, name: str) -> str needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Process } fails { Oops } {
+    let p = git_must(dir, ["rev-parse", "--git-path", name.clone()], [])?.trim().clone()
+    if p.starts_with("/") { move p } else { "$dir/$p" }
+}
+
+/// `add -A` leaves out ignored files. Those the index or `base` tracks, or that stand where `base`
+/// has something, would still be lost, so they are added by name.
+fn add_ignored(wt: str, base: str, scratch: str, env: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let have: Set<str> = Set.new<str>()
+    for path in git_must(wt, ["ls-files", "-z"], env)?.split("\0") { let _ = have.insert(path.clone()) }
+    let wanted = git_must(wt, ["ls-tree", "-r", "-z", "--name-only", base.clone()], [])?.split("\0")
+    for path in git_must(wt, ["ls-files", "-z"], [])?.split("\0") { wanted.push(path.clone()) }
+    let force: Set<str> = Set.new<str>()
+    for path in wanted {
+        if path.is_empty() || have.contains(path) { continue }
+        let parts = path.split("/")
+        let at = ""
+        for i in 0..parts.len() {
+            at = if i == 0 { parts[i].clone() } else { "$at/${parts[i]}" }
+            let .Some(st) = lstat("$wt/$at")? else { break }
+            // Only a repository in its own right is a folder and in the index as well.
+            if st.kind is .Dir && have.contains(at) {
+                fail step_failed("$at is a repository of its own on this branch, and the reset would write over files in it.", "Nothing was reset. Commit and push what is in it, remove it, then try again.")
+            }
+            // A file where `base` has a folder, or anything where `base` has this file.
+            if !(st.kind is .Dir) || i + 1 == parts.len() {
+                if !have.contains(at) { let _ = force.insert(at.clone()) }
+                break
+            }
+        }
+    }
+    if force.len() == 0 { return }
+    let list = std.bytes.Bytes.new()
+    for path in force.items_view() { list.push_str(path); list.push_byte(0) }
+    std.sys.Fs.write("$scratch.paths", list.view_of().to_vec()) catch { std.sys.IoError { .. } => { fail internal("The backup's list of files could not be written.") } }
+    let _ = git_must(wt, ["add", "-f", "--pathspec-from-file=$scratch.paths", "--pathspec-file-nul"], env)?
+    remove_tree("$scratch.paths")?
+}
+
+/// Saves everything a reset to `base` could overwrite or delete, as a commit under
+/// refs/pulo/backup, leaving the branch, the index and the files as they are.
+fn back_up(wt: str, name: str, branch: str, base: str, scratch: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    remove_tree(scratch)?
+    remove_tree("$scratch.lock")?
+    let env: Vec<str> = [
+        "GIT_INDEX_FILE=$scratch", "GIT_LITERAL_PATHSPECS=1", "GIT_AUTHOR_NAME=Pulo", "GIT_AUTHOR_EMAIL=pulo@localhost", "GIT_COMMITTER_NAME=Pulo", "GIT_COMMITTER_EMAIL=pulo@localhost",
+    ]
+    let _ = git_must(wt, ["read-tree", "HEAD"], env)?
+    let _ = git_must(wt, ["add", "-A"], env)?
+    add_ignored(wt, base, scratch, env)?
+    let tree = git_must(wt, ["write-tree"], env)?.trim().clone()
+    let commit: Vec<str> = ["commit-tree", move tree, "-p", "HEAD", "-m", "Pulo backup of $name before reset"]
+    // The agent may have switched branches; keep the workspace's own branch reachable too.
+    if commit_of(wt, "refs/heads/$branch")? is .Some(tip) && commit_of(wt, "HEAD")? != .Some(tip.clone()) {
+        commit.push("-p")
+        commit.push(tip.clone())
+    }
+    let made = git_must(wt, commit, env)?.trim().clone()
+    remove_tree(scratch)?
+    let at = now_ms() / 1000
+    // Never over an earlier backup: the empty old value means "only if it isn't there".
+    for n in 0..100 {
+        if git(wt, ["update-ref", "refs/pulo/backup/$name/${at + n.to_i64()}", made.clone(), ""])?.ok { return }
+    }
+    fail step_failed("The backup of $name could not be saved.", "Nothing was reset. Check the repo, then try again.")
+}

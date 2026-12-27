@@ -33,6 +33,8 @@ struct Plan {
     memory_mb: u64
     /// `name address` lines for every service in the box.
     hosts: str
+    /// Shell command that exits 0 once the service answers, or "".
+    ready: str
 }
 
 struct Running {
@@ -42,6 +44,11 @@ struct Running {
     init: i32
     /// Where its output arrives.
     output: i32
+    /// Names `init` for as long as we hold it, even after it has ended. -1 without a ready check.
+    pidfd: i32
+    /// Where the first process says who it runs as, just before it runs the image's program. -1
+    /// without a ready check.
+    report: i32
 }
 
 fn cgroup(p: Plan) -> str { "/sys/fs/cgroup/${p.name}" }
@@ -267,10 +274,8 @@ fn lock_down(mut at: str) needs { Lx } fails { std.os.Errno } {
     assert code.len() == len.to_u64()
 }
 
-/// Replaces this process with the image's program. Returns only on failure.
-fn exec(p: Plan, person: Person) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
-    let args: Vec<str> = p.bundle.entrypoint.clone()
-    for a in p.bundle.cmd { args.push(a.clone()) }
+/// Replaces this process with `args`, in the service's environment. Returns only on failure.
+fn exec(p: Plan, person: Person, args: [str]) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
     if args.is_empty() { fail std.Malformed { at: 0 } }
     let env = p.env.clone()
     for e in ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=${person.home}", "HOSTNAME=${p.name}"] {
@@ -298,7 +303,7 @@ fn exec(p: Plan, person: Person) needs { Lx, std.mem.Arena } fails { std.os.Errn
 }
 
 /// The container's first process: everything here happens inside its own namespaces.
-fn inside(p: Plan, mut at: str) needs { Lx, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+fn inside(p: Plan, tell: i32, mut at: str) needs { Lx, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
     provide { std.mem.Arena } {
         at = "start a session"
         let _ = Lx.setsid()?
@@ -324,12 +329,16 @@ fn inside(p: Plan, mut at: str) needs { Lx, std.sys.Fs } fails { std.os.Errno, s
         at = "open /dev/null"
         let null = Lx.open(c"/dev/null", 0, 0)?
         let _ = Lx.dup2(null, 0)?
+        // Only now is the container complete, so only now may a check join it.
+        if tell >= 0 { write_all(tell, std.bytes.of_str("${std.json.encode(person)}\n"))? }
         for fd in 3..256i32 { let _ = Lx.close(fd) }
         let _ = Lx.umask(18)
         let _ = Lx.signal(13, 0)
         let _ = Lx.signal(17, 0)
         at = "run ${if p.bundle.entrypoint.is_empty() { (p.bundle.cmd.get(0) ?? "anything: the image names no program").clone() } else { p.bundle.entrypoint[0].clone() }}"
-        exec(p, person)?
+        let args = p.bundle.entrypoint.clone()
+        for a in p.bundle.cmd { args.push(a.clone()) }
+        exec(p, person, args)?
     }
 }
 
@@ -347,6 +356,8 @@ fn set_limits(p: Plan) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Mal
     write_file("${cgroup(p)}/memory.max", "${p.memory_mb * 1048576}")?
     write_file("${cgroup(p)}/memory.oom.group", "1")?
     write_file("${cgroup(p)}/pids.max", PIDS_MAX)?
+    // Inside the service's limits, and apart so that all a check started can be killed.
+    if p.ready != "" { make_dirs("${cgroup(p)}/check")? }
 }
 
 /// Starts the service and returns once its first process exists.
@@ -355,6 +366,7 @@ fn start_service(p: Plan) -> Running needs { Lx, std.sys.Fs, std.sys.Stdio } fai
     let up = new_pipe()?
     let down = new_pipe()?
     let output = new_pipe()?
+    let report: Vec<i32> = if p.ready == "" { [-1, -1] } else { new_pipe()? }
     // Opened again so that only our end never waits: the service could read its own output before us.
     let ours = provide { std.mem.Arena } { Lx.open(cstr("/proc/self/fd/${output[0]}")?, 2048 + 524288, 0)? }
     let _ = Lx.close(output[0])
@@ -364,14 +376,14 @@ fn start_service(p: Plan) -> Running needs { Lx, std.sys.Fs, std.sys.Stdio } fai
         let _ = try Lx.dup2(output[1], 1)
         let _ = try Lx.dup2(output[1], 2)
         let at: str = "create namespaces"
-        keep(p, up[1], down[0], mut at) catch {
+        keep(p, up[1], down[0], report[1], mut at) catch {
             std.os.Errno { code } => std.sys.Stdio.eprintln("Pulo could not $at (errno $code)")
             _ => std.sys.Stdio.eprintln("Pulo could not $at")
         }
         Lx.exit_now(125)
     }
     // Ours are closed at once, so that a keeper that dies ends the reading below.
-    for fd in [up[1], down[0], output[1]] { let _ = Lx.close(fd) }
+    for fd in [up[1], down[0], output[1], report[1]] { let _ = Lx.close(fd) }
     defer { let _ = Lx.close(up[0]); let _ = Lx.close(down[1]) }
     provide { std.mem.Arena } {
         // Under its limits before it can do anything.
@@ -386,30 +398,93 @@ fn start_service(p: Plan) -> Running needs { Lx, std.sys.Fs, std.sys.Stdio } fai
         let pid: Vec<u8> = Vec.filled<u8>(4, 0)
         if read_full(up[0], mut pid)? != 4 { fail std.Malformed { at: 0 } }
         let init = pid[0].to_i32() + pid[1].to_i32() * 256 + pid[2].to_i32() * 65536
-        Running { keeper: keeper, init: init, output: ours }
+        // pidfd_open(2). It fails when the service has already ended, and then there is nothing to check.
+        let pidfd = if p.ready == "" { -1i64 } else { Lx.pidfd_open(434, init, 0) catch { std.os.Errno { .. } => -1i64 } }
+        Running { keeper: keeper, init: init, output: ours, pidfd: pidfd.to_i32(), report: report[0] }
     }
 }
 
 /// Runs in the keeper: enters the namespaces, starts the first process and waits for it.
-fn keep(p: Plan, up: i32, down: i32, mut at: str) needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+fn keep(p: Plan, up: i32, down: i32, tell: i32, mut at: str) needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
     let word: Vec<u8> = [0]
     let _ = read_full(down, mut word)?
     let _ = Lx.unshare(NEW_NAMESPACES)?
     write_all(up, b"1")?
     let _ = read_full(down, mut word)?
     at = "become the container's root"
-    let none: Vec<u32> = []
-    let _ = Lx.setresgid(0, 0, 0)?
-    let _ = Lx.setresuid(0, 0, 0)?
-    let _ = Lx.setgroups(0, none)?
+    become_root()?
     let init = Lx.fork()?
-    if init == 0 { inside(p, mut at)?; return }
+    if init == 0 { inside(p, tell, mut at)?; return }
     write_all(up, [(init % 256).to_u8(), (init / 256 % 256).to_u8(), (init / 65536 % 256).to_u8(), 0u8])?
     // Its output must end when it does, not when we do.
     for fd in 0..256i32 { let _ = Lx.close(fd) }
     let status: Vec<i32> = [0]
     let _ = Lx.waitpid(init, mut status, 0)?
     Lx.exit_now(exit_code(status[0]))
+}
+
+/// The container's user 0, once in its user namespace.
+fn become_root() needs { Lx } fails { std.os.Errno } {
+    let none: Vec<u32> = []
+    let _ = Lx.setresgid(0, 0, 0)?
+    let _ = Lx.setresuid(0, 0, 0)?
+    let _ = Lx.setgroups(0, none)?
+}
+
+/// Starts one run of the service's ready check, and returns the process to wait for. It exits 0
+/// when the check did. Nothing here waits.
+fn start_check(p: Plan, person: Person, pidfd: i32) -> i32 needs { Lx } fails { std.os.Errno } {
+    let pid = Lx.fork()?
+    if pid == 0 {
+        // Whatever goes wrong, such as the service having just ended, is a check that didn't pass.
+        run_check(p, person, pidfd) catch { _ => {} }
+        Lx.exit_now(125)
+    }
+    pid
+}
+
+/// Joins the container from outside, then runs the check in it, locked down as the service is.
+fn run_check(p: Plan, person: Person, pidfd: i32) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        // We are a copy of the guest, holding other services' settings: no one in the container
+        // may look into us.
+        let _ = Lx.prctl(4, 0, 0, 0, 0)?
+        write_file("${cgroup(p)}/check/cgroup.procs", "0")?
+        let _ = Lx.setsid()?
+        // Nothing of the VM's may come along, and nothing the check says goes anywhere.
+        let null = Lx.open(c"/dev/null", 2, 0)?
+        for fd in 0..3i32 { let _ = Lx.dup2(null, fd)? }
+        let _ = Lx.dup2(pidfd, 3)?
+        for fd in 4..256i32 { let _ = Lx.close(fd) }
+        // All of the container's namespaces at once; the pid one holds for children only.
+        let _ = Lx.setns(3, NEW_NAMESPACES)?
+        let _ = Lx.close(3)
+        become_root()?
+        let child = Lx.fork()?
+        if child != 0 {
+            let status: Vec<i32> = [0]
+            let _ = Lx.waitpid(child, mut status, 0)?
+            Lx.exit_now(exit_code(status[0]))
+        }
+        // So that `kill 0` in a check reaches only itself.
+        let _ = Lx.setsid()?
+        let at: str = ""
+        lock_down(mut at)?
+        let _ = Lx.setgroups(person.groups.len(), person.groups)?
+        let _ = Lx.setresgid(person.gid, person.gid, person.gid)?
+        let _ = Lx.setresuid(person.uid, person.uid, person.uid)?
+        let _ = Lx.chdir(cstr(p.bundle.workdir)?) catch { std.os.Errno { .. } => Lx.chdir(c"/")?, _ => ? }
+        let _ = Lx.umask(18)
+        let _ = Lx.signal(13, 0)
+        let _ = Lx.signal(17, 0)
+        exec(p, person, ["/bin/sh", "-c", p.ready.clone()])?
+    }
+}
+
+/// Ends a check, and whatever it left behind.
+fn kill_check(p: Plan) needs { Lx } {
+    if p.ready == "" { return }
+    provide { std.mem.Arena } { write_file("${cgroup(p)}/check/cgroup.kill", "1") catch { _ => {} } }
 }
 
 test "volume folder names" {

@@ -1,6 +1,7 @@
 /// Who a service runs as, worked out from the image's own user list.
 namespace pulo_guest
 
+@derive(std.Json)
 struct Person { uid: u32, gid: u32, groups: Vec<u32>, home: str }
 
 fn id_number(s: str) -> Option<u32> {

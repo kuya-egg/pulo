@@ -1,0 +1,32 @@
+# A notes app: one Node server, Postgres for the notes, Valkey for the page views.
+version: 1
+name: notes
+
+repo:
+  setup: npm ci --no-audit --no-fund
+
+services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+    data: /var/lib/postgresql
+    env:
+      POSTGRES_PASSWORD: ${secret.db}
+    ready: pg_isready -U postgres
+  cache:
+    image: valkey/valkey:8-alpine
+    port: 6379
+
+env:
+  DATABASE_URL: postgres://postgres:${secret.db}@${services.db.address}/postgres
+  REDIS_URL: redis://${services.cache.address}
+
+seed:
+  run: [node db/migrate.js, node db/seed.js]
+  inputs: [db/**]
+
+apps:
+  web:
+    run: node server.js
+    health: /health
+    needs: [db, cache]

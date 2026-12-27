@@ -17,10 +17,13 @@ pub struct Service {
     pub memory_mb: u64
     pub command: Vec<str>
     pub ports: Vec<Port>
+    /// Shell command that exits 0 once the service answers; "" for an open port.
+    pub ready: str = ""
 }
 
+/// `reserved` are ports on the Mac kept for programs that run beside the box.
 @derive(std.Json)
-pub struct Spec { pub name: str, pub cpus: u64, pub memory_mb: u64, pub services: Vec<Service> }
+pub struct Spec { pub name: str, pub cpus: u64, pub memory_mb: u64, pub services: Vec<Service>, pub reserved: Vec<u16> = [] }
 
 @derive(Copy, std.Json)
 pub struct PortState { pub container: u16, pub host: u16, pub open: bool }
