@@ -1,0 +1,25 @@
+# Pulo
+
+An island for every coding agent.
+
+Pulo will give each AI agent on your Mac its own copy of a project, with its own code, databases, ports and URLs, and show you all of them in one window. You won't need Docker.
+
+> **Status:** design stage. Nothing here is ready to use yet. Read the [v0.1 spec](docs/spec.md).
+
+## Planned for v0.1
+
+- Run databases and other services straight from container images, on Pulo's own engine
+- Restore a broken database with one command, without affecting other agents
+- Show agents and people which ports are in use, and by what
+- Stop everything an agent started once it's finished
+
+Pulo is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. Pulo's container engine will be new and unaudited, so it won't be suitable for untrusted images, real customer data or production.
+
+## Development
+
+Needs an Apple Silicon Mac with macOS 15 or later, and Blood 0.0.25.
+
+```sh
+blood check
+blood test
+```

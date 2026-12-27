@@ -1,0 +1,90 @@
+# Production Compose template: one web app, Postgres and Valkey.
+#
+# Before the first deploy:
+#   1. cp .env.example .env && chmod 600 .env, then fill in every value.
+#   2. Put a reverse proxy with HTTPS in front of 127.0.0.1:${WEB_PORT}.
+#   3. Set up database backups. This file doesn't create any.
+#
+# Start:  docker compose up -d --wait
+
+name: ${PROJECT_NAME:-myapp}
+
+x-defaults: &defaults
+  restart: unless-stopped
+  init: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  web:
+    <<: *defaults
+    # Use a digest (name@sha256:...) so every deploy runs exactly what you tested.
+    image: ${WEB_IMAGE:?set WEB_IMAGE in .env}
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://app:${DB_PASSWORD:?set DB_PASSWORD in .env}@db:5432/app
+      REDIS_URL: redis://cache:6379
+    # Loopback only: the reverse proxy is the public entry point.
+    ports: ["127.0.0.1:${WEB_PORT:-8080}:8080"]
+    networks: [public, private]
+    depends_on:
+      db: { condition: service_healthy }
+      cache: { condition: service_healthy }
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 512m
+    pids_limit: 200
+    # Add a healthcheck here that calls your app's health path.
+
+  db:
+    <<: *defaults
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    # The image starts as root to prepare its folder, then switches user.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    volumes: ["db-data:/var/lib/postgresql"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "app"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 1s
+    stop_grace_period: 1m
+    shm_size: 128m
+    mem_limit: 1g
+    pids_limit: 200
+
+  cache:
+    <<: *defaults
+    image: valkey/valkey:8-alpine
+    # A cache only: nothing is saved, and old keys are dropped when it's full.
+    command: [valkey-server, --save, "", --appendonly, "no", --maxmemory, 192mb, --maxmemory-policy, allkeys-lru]
+    user: "999:1000"
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+    read_only: true
+    tmpfs: [/data]
+    mem_limit: 256m
+    pids_limit: 100
+
+networks:
+  public: {}
+  private:
+    internal: true # no route to the internet
+
+volumes:
+  db-data: {}

@@ -1,0 +1,503 @@
+# Pulo v0.1 spec
+
+Status: draft for review. Nothing described here is built yet.
+
+## Summary
+
+Pulo is a Mac app and command-line tool for developers who work with AI coding agents. You install one thing. Every agent gets its own copy of the project with its own code, databases, ports and URLs, and you see all of it in one window.
+
+Pulo is Filipino for "island": one for every agent.
+
+It fixes three problems:
+
+1. **Setup.** Each agent needs databases and other services started and configured for it.
+2. **Port clashes.** Agents don't know which ports other agents and projects are using.
+3. **Leftovers.** Agents finish and leave servers, containers and ports behind.
+
+**The demo that defines done:** on a Mac without Docker, three agents work on one repo at the same time. One destroys its database. One command restores it while the other two keep running. When the agents finish, nothing is left running.
+
+## Decisions
+
+- **Our own engine.** Pulo runs container images itself. It doesn't need or include Docker, OrbStack, Podman or Kiri.
+- **All Blood.** The app, daemon, engine, Linux guest, proxy and MCP server are written in Blood. The exceptions are listed under [What isn't Blood](#what-isnt-blood).
+- **One small VM per workspace.** Each agent gets its own Linux, so agents share no kernel, network or database.
+- **Compose is for deploying, not for local work.** `pulo.yaml` lists the images to run. `pulo import` converts an existing Compose file once, and `pulo export compose` writes one for a server.
+- **Data runs in containers; apps run on the Mac.** Dev servers are normal processes inside each worktree. This avoids sharing Mac folders with Linux, which is slow and hard to get right.
+- **Reset is a disk swap.** Pulo replaces the workspace's VM disk with a copy of a seeded one, so a reset works for any database, not only Postgres.
+
+## Scope
+
+### In v0.1
+
+- macOS 15 or later on Apple Silicon
+- arm64 Linux images from public registries
+- Workspaces: create, stop, start, reset and destroy
+- Port tracking for the whole Mac, including programs Pulo didn't start
+- Automatic cleanup when an agent finishes
+- CLI, MCP server and a one-window Mac app
+- One-time import from a Compose file
+- Export to a tested Compose file for deployment
+
+### Not in v0.1
+
+- Building images from a Dockerfile
+- A Docker-compatible API or `docker` command
+- Mounting Mac folders into containers
+- amd64 images, private registries, GPUs and Kubernetes
+- Local CI, and managing Node, Python or other runtimes
+- Deleting things Pulo didn't create
+- Launching the agents themselves
+- HTTPS for local URLs, teams, accounts and telemetry
+
+### Targets
+
+These are goals to measure, not results.
+
+| Measure | Target |
+| --- | --- |
+| Start a VM | Under 1 s |
+| Postgres ready, image already downloaded | Under 3 s |
+| Create a workspace, excluding the project's own setup command | Under 10 s |
+| Reset a workspace with a 100 MB database | Under 5 s |
+| Workspaces running at once | 3 |
+| Memory for one workspace's VM with Postgres and Valkey, idle | Under 400 MB |
+| Effect of a reset on other workspaces | No dropped connections or restarts |
+| Left behind after destroy | No processes, containers, ports or data |
+
+## The engine
+
+The engine takes one idea from each of the tools people like:
+
+| From | What Pulo takes | How |
+| --- | --- | --- |
+| Podman | Security | No root on the Mac. Root inside a container is an ordinary user outside it. |
+| Kiri | Speed | A small kernel and one small Linux program that starts containers directly. |
+| Docker | Compatibility | The same images from the same registries, with familiar settings. |
+
+### How it works
+
+```mermaid
+flowchart TD
+  App[Mac app] --> D
+  CLI --> D
+  MCP[MCP server] --> D
+  D[Daemon on the Mac] --> Apps[App processes in worktrees]
+  D --> Proxy[Local URLs on port 7700]
+  D --> E1[Engine process: agent-1]
+  D --> E2[Engine process: agent-2]
+  E1 -->|vsock| G1
+  E2 -->|vsock| G2
+  subgraph VM1[VM for agent-1]
+    G1[pulo-guest, PID 1] --> C1[db, cache]
+  end
+  subgraph VM2[VM for agent-2]
+    G2[pulo-guest, PID 1] --> C2[db, cache]
+  end
+```
+
+1. The daemon starts one engine process per workspace, and each one runs a single VM through Apple's Virtualization framework. If one crashes, the others keep running.
+2. `pulo-guest` is the first program in the VM. It takes instructions over vsock, a private channel between the Mac and the VM.
+3. The daemon downloads images and checks them. Their layers are unpacked once, into the project's seed disk.
+4. The guest starts each container directly, using Linux namespaces, cgroups and overlayfs.
+5. The engine process listens on `127.0.0.1:<port>` and forwards connections to the container over vsock.
+6. Stopping a workspace shuts down its VM and returns all of its memory to the Mac.
+
+Each VM gets 2 CPUs and up to 1 GB of memory by default. `vm.cpus` and `vm.memory` in `pulo.yaml` change that.
+
+### Images
+
+- Pull by tag or digest. A tag is resolved to a digest once and saved in `pulo.lock`, so every agent gets the same image.
+- Check the SHA-256 of every manifest and layer before using it.
+- Reject layer entries that would write outside the image folder, including through symlinks.
+- Support the image's entrypoint, command, environment, user, working folder and exposed ports.
+
+### Seed disks
+
+macOS can copy a file on its own disk format, APFS, without duplicating the contents. Only later changes take up space. Pulo uses this for whole VM disks.
+
+1. Start a VM with an empty disk, unpack the images, start the services and run the project's seed commands.
+2. Stop the services cleanly and shut down the VM. Its disk is now the **seed disk** and is never written to again.
+3. Every new workspace starts from a copy of the seed disk, with images and data already in place.
+4. A reset shuts down that workspace's VM, replaces its disk with a new copy and starts it again.
+
+The seed key is a hash of the image digests, service settings, seed commands and seed input files. A new key builds a new seed disk. The old one is deleted after the new one works.
+
+### What isn't Blood
+
+| Part | Why |
+| --- | --- |
+| Linux kernel | Containers need Linux. Pulo builds a small, unmodified kernel from source and publishes that source, as its GPL-2.0 licence requires. |
+| Apple's Virtualization framework | macOS provides it for running VMs. |
+| Apple's networking, for HTTPS downloads | Blood's TLS is unaudited, so image downloads use the system's. |
+| A C library inside the guest | Blood's Linux programs link against musl. |
+| Git | Pulo runs the installed `git` for worktrees. |
+
+If Blood can't do something the engine needs, a small C file behind a Blood interface is the first fallback. Each one is listed in the README.
+
+## Security
+
+### What Pulo protects
+
+- **Your Mac from containers.** Containers run in a VM as your normal user, with no root helper on the Mac. No Mac folder is visible inside the VM.
+- **Agents' containers from each other.** Each workspace has its own VM, with its own kernel, network and disk. There is no route between them.
+- **The VM from containers.** Containers lose all Linux capabilities except a short list, can't gain new privileges, and run behind a system-call filter with memory and process limits. There is no privileged mode.
+- **Your network.** Everything listens on `127.0.0.1` only.
+- **The control API.** Its socket is readable only by your user and is never available inside a container.
+- **You from an untrusted repo.** Commands in `pulo.yaml` don't run until you approve them with `pulo trust`. Changed commands need approval again.
+- **Your work.** Destroy refuses when there are uncommitted changes.
+
+### What it doesn't protect
+
+- Agents and apps run on the Mac as you. They can read your files, keys and other workspaces.
+- Containers in the same workspace share a Linux kernel and network. They are not protected from each other as strongly.
+- Blood is pre-alpha, and this engine is new and unaudited. Don't use Pulo for untrusted images, real customer data or production.
+
+The README must say this near the top.
+
+## Using it
+
+```bash
+cd ~/code/myapp
+pulo init                  # writes pulo.yaml; offers to import a Compose file
+pulo trust                 # shows the commands and asks for approval
+pulo new agent-1
+pulo new agent-2
+pulo ls
+
+cd "$(pulo path agent-1)" && claude
+
+pulo reset agent-1         # restores data; code is untouched
+```
+
+```text
+NAME     STATUS  BRANCH        WEB
+agent-1  ready   pulo/agent-1  http://web.agent-1.myapp.localhost:7700
+agent-2  ready   pulo/agent-2  http://web.agent-2.myapp.localhost:7700
+```
+
+### Commands
+
+Every command accepts `--json`.
+
+| Command | What it does |
+| --- | --- |
+| `pulo init` | Writes `pulo.yaml` and connects your agents to Pulo |
+| `pulo import <compose-file>` | Converts a Compose file and lists anything it couldn't convert |
+| `pulo trust` | Shows the project's commands and approves them |
+| `pulo new <name> [--from <ref>] [--reuse-branch]` | Creates a workspace |
+| `pulo ls` | Lists workspaces |
+| `pulo show <name>` | Prints paths, URLs, ports and connection strings |
+| `pulo path <name>` | Prints the worktree path |
+| `pulo env <name>` | Prints the environment as `KEY=value` lines |
+| `pulo logs <name> [app-or-service] [-f]` | Shows logs |
+| `pulo run <name> -- <command>` | Runs a command that Pulo tracks and can stop |
+| `pulo stop <name>` and `pulo start <name>` | Stops or starts everything; keeps data |
+| `pulo reset <name> [--code]` | Restores data; `--code` also restores files |
+| `pulo rm <name> [--force]` | Removes everything except the Git branch |
+| `pulo ports` | Shows every listening port on the Mac and who owns it |
+| `pulo seed` | Rebuilds the seed disk |
+| `pulo export compose` | Writes a Compose file for deployment, with a test |
+| `pulo doctor` | Checks the setup and prints a fix for each problem |
+| `pulo mcp` | Runs the MCP server for the current folder |
+| `pulo daemon start\|stop\|status` | Controls the daemon, which starts by itself when needed |
+
+Exit codes: `0` success, `1` failed, `2` bad usage, `3` missing dependency, `4` refused because work would be lost.
+
+If the branch `pulo/<name>` already exists, `pulo new` refuses and suggests another name or `--reuse-branch`. Old work never comes back unnoticed.
+
+## pulo.yaml
+
+The file sits at the repo root. Unknown keys are errors that name the line. Pulo reads it only from the main checkout, so an agent editing its own copy changes nothing until you merge and approve it.
+
+```yaml
+version: 1
+name: myapp
+
+repo:
+  base: main
+  copy: [.env.local]            # untracked files copied into each worktree
+  setup: bun install            # runs once in each new worktree
+
+services:
+  db:
+    image: postgres:18
+    port: 5432
+    data: /var/lib/postgresql
+    env:
+      POSTGRES_PASSWORD: ${secret.db}
+    ready: pg_isready -U postgres
+  cache:
+    image: valkey/valkey:8
+    port: 6379
+
+env:                            # given to setup, seed and every app
+  DATABASE_URL: postgres://postgres:${secret.db}@${services.db.address}/postgres
+  REDIS_URL: redis://${services.cache.address}
+
+seed:
+  run: [bun run db:migrate, bun run db:seed]
+  inputs: [db/migrations/**, db/seed.ts]
+
+apps:
+  api:
+    dir: api
+    run: bun run dev
+    health: /health
+  web:
+    dir: web
+    run: bun run dev
+    needs: [api]
+    env:
+      API_URL: ${apps.api.url}
+```
+
+| Field | Rule |
+| --- | --- |
+| `name` | `[a-z][a-z0-9-]{0,30}`, the same as workspace names |
+| `repo.copy` | Must stay inside the repo, including through symlinks |
+| `services.<name>.data` | Folder kept when the service restarts; everything else is temporary |
+| `services.<name>.ready` | Command run inside the container; without it, an open port counts |
+| `services.<name>.memory` | Defaults to `512m`, within the VM's limit |
+| `vm.memory`, `vm.cpus` | Limits for each workspace's VM; default to `1g` and `2` |
+| `apps.<name>.run` | Must stay in the foreground and listen on `$PORT` |
+| `apps.<name>.health` | Path that must return 2xx or 3xx; without it, an open port counts |
+| `needs` | Waits for those services or apps to be ready; cycles are errors |
+
+- `${secret.<name>}` is a random password that Pulo creates for each project.
+- `${services.<name>.address}` is `127.0.0.1:<port>` for apps on the Mac.
+- Containers in the same workspace reach each other by service name, such as `db:5432`.
+- Pulo chooses all Mac ports. The file can't set one, so two workspaces can't clash.
+
+## Deploying with Compose
+
+`pulo export compose` writes three files to `deploy/`. It never overwrites a file you've changed without showing the difference and asking.
+
+| File | What it's for |
+| --- | --- |
+| `compose.yaml` | The services and apps, with production settings |
+| `.env.example` | Every value you need to fill in |
+| `test.sh` | Starts the file under a throwaway name, checks it and removes it |
+
+[`examples/deploy`](../examples/deploy) is the template it follows. In the exported file:
+
+- Databases and caches publish no ports. Apps publish on `127.0.0.1` only, for a reverse proxy with HTTPS in front.
+- Databases sit on a private network with no internet access.
+- Containers drop all Linux capabilities, get back only what they need, and can't gain new privileges.
+- Every service has a memory limit, a process limit and rotated logs, and restarts after a crash.
+- Databases and caches have health checks, and apps wait for them.
+- Images are pinned to the digests in `pulo.lock`.
+- Passwords are never exported. The file refuses to start until you set them.
+
+Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` for you to fill in. Seed commands are left out, because development data doesn't belong on a server. Backups, HTTPS and database migrations stay your job, and the file says so at the top.
+
+`test.sh` needs Docker with Compose, because it tests the tool the server will use. Without Docker on your Mac, `pulo export compose --ci github` also writes a GitHub Actions workflow that runs the test on every change.
+
+## For agents
+
+`pulo init` offers to add the MCP server to the project's agent settings, along with a short note in `AGENTS.md`. It shows the change before writing it.
+
+`pulo mcp` works out the workspace from the folder it runs in. In a workspace, its tools act on that workspace only. In the main checkout, only `ports`, `workspace_list` and `workspace_create` are available.
+
+| Tool | What it does |
+| --- | --- |
+| `workspace_info` | Returns the status, paths, URLs, ports and connection strings |
+| `workspace_list` | Lists the project's workspaces and what each one runs |
+| `workspace_create` | Creates a workspace |
+| `workspace_reset` | Restores data, never code |
+| `ports` | Lists every port in use on the Mac, with its owner |
+| `port_request` | Reserves a free port for this workspace |
+| `logs` | Returns up to 500 recent lines from an app or service |
+| `restart` | Restarts an app or service and returns its health |
+| `run` | Starts a long-running command that Pulo tracks |
+
+No tool destroys a workspace. That stays with you.
+
+### Cleanup
+
+1. Pulo starts apps and `run` commands in their own process groups, so it can stop each one with its children.
+2. A workspace counts as in use while an agent is connected through MCP, or while you've started it from the CLI or app.
+3. When the last agent disconnects, Pulo waits 10 minutes and then stops the workspace: apps, containers and ports. Data and code stay.
+4. A program that opened a port from inside the workspace folder, but wasn't started by Pulo, is stopped too. Pulo checks its working folder, process ID and start time first.
+5. Pulo never stops a program outside its workspaces unless you ask it to in the app.
+
+`pulo start` and "Keep running" in the app turn off the automatic stop.
+
+## Mac app
+
+One window. The left side lists projects and their workspaces. The right side shows the selected one.
+
+- **Workspace:** status, branch, connected agent, uncommitted files, app URLs, services, live logs and the current operation's steps
+- **This Mac:** every listening port and its owner, grouped by project, plus the disk space Pulo uses
+- **Actions:** new, open URL, copy path, copy connection string, start, stop, restart, reset, destroy
+- **States to design:** first launch, no project, no workspaces, creating, ready, stopped, failed with the failing step, daemon unreachable
+- **Keyboard:** `⌘N` new, `⌘R` reset, `⌘⌫` destroy, `⌘L` logs, arrow keys to move
+- **Confirmation:** destroy always asks; reset asks only when it would discard code
+
+Visual direction: black and white, one restrained accent, no gradients or glow. Closing the window leaves the daemon running.
+
+## Workspace lifecycle
+
+Each operation is a list of recorded steps that are safe to run twice, so a crash is recoverable. One operation runs per workspace at a time.
+
+| Status | Meaning | Allowed next |
+| --- | --- | --- |
+| `creating` | Steps are running | Wait |
+| `ready` | Everything is healthy | Stop, restart, reset, destroy |
+| `degraded` | An app or service exited or is unhealthy | Stop, restart, reset, destroy |
+| `stopped` | Nothing is running; data is kept | Start, reset, destroy |
+| `resetting` | Data is being restored | Wait |
+| `failed` | A step failed; its output is kept | Retry, destroy |
+| `destroying` | Cleanup is running | Wait, or retry if it fails |
+
+**Create:** check the name, file and approval; reserve ports; add the worktree at `~/.pulo/worktrees/<project>/<name>`; copy files; build the seed disk if needed; copy it; start the VM and services; run setup; start apps in order.
+
+**Retry** after a failed create continues from the step that failed. Reset is only allowed once the worktree and data exist.
+
+**Reset:** stop the apps; shut down the VM; replace its disk; start the VM and services, then the apps. With `--code`, first save all changes to `refs/pulo/backup/<name>/<timestamp>`. Migrations that exist only on the agent's branch must be run again, and Pulo says so when the branch changed a seed input.
+
+**Destroy:** refuse if there are uncommitted changes, unless `--force` is given. Then remove URLs, apps, the VM and its disk, the worktree and ports, in that order. Keep the branch.
+
+**After a crash:** the daemon compares its records with what is running before it accepts requests. An interrupted create becomes `failed`. An interrupted reset or destroy runs again. Anything unrecognised is listed by `pulo doctor` and never deleted silently.
+
+## Networking
+
+| What | Address |
+| --- | --- |
+| App, by name | `http://<app>.<workspace>.<project>.localhost:7700` |
+| App, direct | `http://localhost:<port>` |
+| Service | `127.0.0.1:<port>` |
+
+- Ports come from 41000–41999. Pulo checks that each is free and keeps it for the life of the workspace.
+- The proxy is part of the daemon and supports WebSockets. It accepts only hostnames it knows.
+- Chrome and Firefox resolve `.localhost` names themselves, but other tools vary, so `${apps.*.url}` always gives the direct address.
+- Dev servers may listen on IPv6 only, so health checks and the proxy try both `127.0.0.1` and `::1`.
+- If an app ignores `$PORT`, the error says so and suggests the framework's port flag.
+
+## Daemon API
+
+HTTP and JSON on `~/.pulo/pulo.sock`. The CLI, MCP server and app use only this API. Slow calls return an operation at once, and clients follow `GET /v1/events?after=<seq>`.
+
+Every error has the same shape:
+
+```json
+{
+  "error": {
+    "code": "workspace_busy",
+    "message": "agent-1 is already resetting.",
+    "hint": "Wait for op_01 to finish, then try again."
+  }
+}
+```
+
+Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exists`, `workspace_busy`, `uncommitted_changes`, `dependency_missing`, `image_failed`, `engine_failed`, `step_failed`, `internal`.
+
+`docs/api.md` will hold the full contract, written with M2.
+
+## Files on disk
+
+```text
+~/.pulo/                    # mode 0700
+├── pulo.sock               # API, mode 0600
+├── state.db                # projects, workspaces, ports, operations, events
+├── secrets.json            # generated passwords, mode 0600
+├── images/                 # downloaded layers, by digest
+├── vm/                     # kernel and guest
+├── disks/<project>/        # the seed disk and one disk per workspace
+├── logs/<project>/<workspace>/
+└── worktrees/<project>/<workspace>/
+```
+
+State is in SQLite, with foreign keys turned on for every connection. App logs rotate at 10 MB, keeping one old file. Pulo keeps the latest 10,000 events.
+
+## Code layout
+
+```text
+pulo/
+├── apps/cli/               # pulo: commands, daemon and MCP server
+├── apps/desktop/           # Mac app
+├── apps/guest/             # pulo-guest: the Linux side
+├── packages/api/           # shared request, response and event types
+├── packages/engine/        # VM, images, containers, disks
+├── packages/workspace/     # manifest, lifecycle, recovery
+├── packages/supervisor/    # processes, ports, health, logs, proxy
+├── packages/store/         # SQLite
+├── guest/kernel/           # kernel config and build script
+├── examples/demo-app/      # used by the demo and tests
+├── examples/deploy/        # Compose template and its test
+└── spike/                  # M0 programs, kept as compiler checks
+```
+
+Blood is pinned to 0.0.25. Compiler upgrades get their own pull request and must pass `spike/`.
+
+## Build plan
+
+### M0: Prove the hard parts
+
+Small programs under `spike/`, each with a test. The order puts the riskiest first.
+
+1. **Boot.** A Blood program on the Mac starts a Linux VM whose first process is also written in Blood, and they exchange a message.
+2. **Pull.** Download a Postgres image over HTTPS, check every digest and unpack it safely.
+3. **Run.** Start that image with its own namespaces, user IDs, limits and system-call filter.
+4. **Connect.** Reach Postgres from the Mac at `127.0.0.1:<port>`.
+5. **Reset.** Seed a disk, start two VMs from copies of it, wipe one and restore it while the other keeps answering.
+6. **Memory.** Measure three VMs running Postgres and Valkey at once. If they're too heavy, decide whether to share one VM.
+7. **Window.** Show a live-updating list with `pkg/ui`, and render it in a test without a screen.
+8. **Processes.** Stop a server and its children, including after the daemon was killed.
+9. **Plumbing.** Serve JSON on a Unix socket, survive a kill during a SQLite write, and answer an MCP client.
+
+If a check fails, record the exact error, try a small C file behind a Blood interface, and then stop for a decision. Results go in `spike/RESULTS.md`.
+
+### M1: Engine
+
+**Done when** `pulo` can pull, run, stop and remove Postgres, Valkey and Mailpit on a Mac with no Docker, and one VM can't reach another.
+
+### M2: Workspaces
+
+**Done when** the demo works in the terminal: destroy one agent's data, restore it, and the other two serve every request without a failure.
+
+### M3: Agents
+
+**Done when** an agent sets up its own workspace through MCP, sees the ports other agents use, and leaves nothing running after it disconnects.
+
+### M4: Mac app
+
+**Done when** every designed state renders in a test, and the app follows a reset started from the CLI.
+
+### Compose export
+
+Built alongside M4. **Done when** the exported file for the demo app passes its own `test.sh` in CI.
+
+### M5: Launch
+
+A README that opens with the demo and states the security limits, a signed and notarized app, a Homebrew tap, published measurements with the hardware used, a kernel source download, and a chosen licence.
+
+## Testing
+
+| Layer | What it covers |
+| --- | --- |
+| Unit | Manifest rules, names, step order, port choice, image parsing |
+| Hostile input | Broken manifests, wrong digests, layers that try to escape their folder |
+| Isolation | From inside a container: reach another workspace, the Mac, the API socket or extra privileges |
+| Failure | Every step of create, reset and destroy failing, then a retry |
+| Crash | Kill the daemon, guest and VM during each operation |
+| End to end | A script that performs the demo |
+
+Cases that are easy to miss: two creates at once, a reset during an open transaction, a deleted worktree folder, a port taken while a workspace was stopped, a full data disk, the Mac going to sleep, and an agent that crashes instead of disconnecting.
+
+## Risks
+
+| Risk | Response |
+| --- | --- |
+| Our own engine is by far the largest part of Pulo | M0 tests it first, and v0.1 supports only what databases and similar services need |
+| Security mistakes in a new engine | A VM around everything, isolation tests, clear limits in the README |
+| Some images won't work | Test a published list of common images, and give a clear error for the rest |
+| Blood breaks or lacks something | Pinned compiler, small C fallback, `spike/` kept as checks |
+| Several VMs use too much memory | Measured in M0; most of the engine also works with one shared VM |
+| The seed disk of a running database is damaged | Seed disks are made only after a clean shutdown |
+| `pkg/ui` uses too much memory | Measure in M0; the app can close while the daemon keeps running |
+
+## Open questions
+
+- **Licence.** MIT matches Blood. Pick one before inviting contributions.
+- **Name.** Other projects already use "Pulo", so check domains and trademarks before launch.
+- **After v0.1.** Dockerfile builds, a Docker-compatible API, or local CI?
