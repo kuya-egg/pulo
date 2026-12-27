@@ -1,6 +1,6 @@
 # Pulo v0.1 spec
 
-Status: draft for review. Nothing described here is built yet.
+Status: M0 has started. See the [results so far](../spike/RESULTS.md).
 
 ## Summary
 
@@ -469,7 +469,7 @@ Built alongside M4. **Done when** the exported file for the demo app passes its 
 
 ### M5: Launch
 
-A README that opens with the demo and states the security limits, a signed and notarized app, a Homebrew tap, published measurements with the hardware used, a kernel source download, and a chosen licence.
+A README that opens with the demo and states the security limits, a signed and notarized app, a Homebrew tap, published measurements with the hardware used, and a kernel source download.
 
 ## Testing
 
@@ -498,6 +498,5 @@ Cases that are easy to miss: two creates at once, a reset during an open transac
 
 ## Open questions
 
-- **Licence.** MIT matches Blood. Pick one before inviting contributions.
 - **Name.** Other projects already use "Pulo", so check domains and trademarks before launch.
 - **After v0.1.** Dockerfile builds, a Docker-compatible API, or local CI?

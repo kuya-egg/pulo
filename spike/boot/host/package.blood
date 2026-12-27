@@ -1,0 +1,24 @@
+/// M0 check 1, the Mac side: starts a Linux VM and talks to the Blood program inside it.
+Package {
+    name: "boot_host"
+    entry: "boot_host.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "NSString", "NSURL", "NSMutableArray", "NSFileHandle",
+            "VZLinuxBootLoader", "VZVirtualMachine", "VZVirtualMachineConfiguration",
+            "VZVirtioSocketDeviceConfiguration", "VZVirtioConsoleDeviceSerialPortConfiguration",
+            "VZFileHandleSerialPortAttachment",
+            "alloc", "init", "initWithUTF8String:", "initFileURLWithPath:", "addObject:", "firstObject",
+            "initWithFileDescriptor:", "initWithFileHandleForReading:fileHandleForWriting:", "setAttachment:",
+            "initWithKernelURL:", "setInitialRamdiskURL:", "setCommandLine:",
+            "setBootLoader:", "setCPUCount:", "setMemorySize:", "setSerialPorts:", "setSocketDevices:",
+            "validateWithError:", "initWithConfiguration:", "startWithCompletionHandler:", "state",
+            "socketDevices", "connectToPort:completionHandler:", "fileDescriptor",
+            "localizedDescription", "UTF8String", "_Block_copy", "objc_release",
+            "CFRunLoopRunInMode", "pipe", "dup", "read", "write", "close", "poll",
+        ]
+        macos: Link { frameworks: ["Foundation", "CoreFoundation", "Virtualization"] }
+    }
+}

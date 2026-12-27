@@ -1,0 +1,4 @@
+Workspace {
+    members: ["apps/cli", "spike/boot/guest", "spike/boot/host"]
+    toolchain: "0.0.25"
+}

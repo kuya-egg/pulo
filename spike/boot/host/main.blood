@@ -1,0 +1,254 @@
+namespace boot_host
+
+/// The port `boot_guest` listens on.
+const PORT: u32 = 1024
+const TIMEOUT_NS: u64 = 10_000_000_000
+
+
+/// An Apple object. `Vz.alloc`, `Vz.init*` return one we own and must `Vz.release`;
+/// every other call lends one that lives as long as the object it came from.
+@derive(Copy)
+@repr(transparent)
+struct Obj { priv raw: u64 }
+
+priv extern service Vz {
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_class() -> objc.ObjcClass
+    @objc_class("NSMutableArray") fn array_class() -> objc.ObjcClass
+    @objc_class("NSFileHandle") fn file_class() -> objc.ObjcClass
+    @objc_class("VZLinuxBootLoader") fn loader_class() -> objc.ObjcClass
+    @objc_class("VZVirtualMachine") fn vm_class() -> objc.ObjcClass
+    @objc_class("VZVirtualMachineConfiguration") fn config_class() -> objc.ObjcClass
+    @objc_class("VZVirtioSocketDeviceConfiguration") fn socket_class() -> objc.ObjcClass
+    @objc_class("VZVirtioConsoleDeviceSerialPortConfiguration") fn serial_class() -> objc.ObjcClass
+    @objc_class("VZFileHandleSerialPortAttachment") fn attachment_class() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(cls: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("initWithUTF8String:") fn init_text(o: Obj, text: std.ffi.CStr) -> Obj
+    @objc("initFileURLWithPath:") fn init_url(o: Obj, path: Obj) -> Obj
+    @objc("addObject:") fn add(list: Obj, item: Obj)
+    @objc("initWithFileDescriptor:") fn init_file(o: Obj, fd: i32) -> Obj
+    @objc("initWithFileHandleForReading:fileHandleForWriting:") fn init_attachment(o: Obj, input: Option<Obj>, output: Option<Obj>) -> Obj
+    @objc("setAttachment:") fn set_attachment(serial: Obj, attachment: Obj)
+
+    @objc("initWithKernelURL:") fn init_loader(o: Obj, kernel: Obj) -> Obj
+    @objc("setInitialRamdiskURL:") fn set_ramdisk(loader: Obj, url: Obj)
+    @objc("setCommandLine:") fn set_command_line(loader: Obj, text: Obj)
+
+    @objc("setBootLoader:") fn set_loader(config: Obj, loader: Obj)
+    @objc("setCPUCount:") fn set_cpus(config: Obj, n: u64)
+    @objc("setMemorySize:") fn set_memory(config: Obj, bytes: u64)
+    @objc("setSerialPorts:") fn set_serial(config: Obj, list: Obj)
+    @objc("setSocketDevices:") fn set_sockets(config: Obj, list: Obj)
+    @objc("validateWithError:") fn validate(config: Obj, error: Option<std.ffi.Ptr<u8>>) -> bool
+
+    @objc("initWithConfiguration:") fn init_vm(o: Obj, config: Obj) -> Obj
+    @objc("state") fn state(vm: Obj) -> i64
+    @objc("startWithCompletionHandler:") fn start(vm: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("socketDevices") fn sockets(vm: Obj) -> Obj
+    @objc("firstObject") fn first(list: Obj) -> Obj
+    @objc("connectToPort:completionHandler:") fn connect(device: Obj, port: u32, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("fileDescriptor") fn descriptor(conn: Obj) -> i32
+
+    @objc_block("repeatable") fn on_start(f: (Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc_block("repeatable") fn on_connect(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+
+    fn run_loop(mode: Obj, seconds: f64, one: bool) -> i32 = "CFRunLoopRunInMode"
+    fn dup(fd: i32) -> i32 = "dup"
+    fn release(o: Obj) = "objc_release"
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+    @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
+}
+
+/// The C library's `struct pollfd`.
+@repr(C)
+@derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+priv extern service Posix {
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn poll(mut fds: PollFd, count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+struct Failed { why: str }
+
+/// What Apple's callbacks report. They run inside the run loop and can't change
+/// our variables, so each one writes `[kind, fd]` to a pipe that `main` reads.
+const STARTED: u8 = 1
+const START_FAILED: u8 = 2
+const CONNECTED: u8 = 3
+const NOT_READY: u8 = 4
+
+fn text(s: str) -> Obj needs { Vz } fails { Failed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => { fail Failed { why: "text contains a NUL" } } }
+        Vz.init_text(Vz.alloc(Vz.string_class()), c)
+    }
+}
+
+fn file_url(path: str) -> Obj needs { Vz } fails { Failed } {
+    let p = text(path)?
+    defer Vz.release(p)
+    Vz.init_url(Vz.alloc(Vz.url_class()), p)
+}
+
+fn array_of(item: Obj) -> Obj needs { Vz } {
+    let list = Vz.init(Vz.alloc(Vz.array_class()))
+    Vz.add(list, item)
+    list
+}
+
+/// The console the VM's kernel writes to, sent to `fd`.
+fn console(fd: i32) -> Obj needs { Vz } {
+    let file = Vz.init_file(Vz.alloc(Vz.file_class()), fd)
+    defer Vz.release(file)
+    let attachment = Vz.init_attachment(Vz.alloc(Vz.attachment_class()), .None, .Some(file))
+    defer Vz.release(attachment)
+    let serial = Vz.init(Vz.alloc(Vz.serial_class()))
+    Vz.set_attachment(serial, attachment)
+    serial
+}
+
+fn boot_loader(kernel: str, ramdisk: str) -> Obj needs { Vz } fails { Failed } {
+    let kernel_url = file_url(kernel)?
+    defer Vz.release(kernel_url)
+    let ramdisk_url = file_url(ramdisk)?
+    defer Vz.release(ramdisk_url)
+    let line = text("console=hvc0 quiet panic=-1")?
+    defer Vz.release(line)
+    let loader = Vz.init_loader(Vz.alloc(Vz.loader_class()), kernel_url)
+    Vz.set_ramdisk(loader, ramdisk_url)
+    Vz.set_command_line(loader, line)
+    loader
+}
+
+/// A VM with one CPU, 256 MB, a console and a private channel. No disk and no network.
+fn new_vm(kernel: str, ramdisk: str, console_fd: i32) -> Obj needs { Vz } fails { Failed } {
+    let config = Vz.init(Vz.alloc(Vz.config_class()))
+    defer Vz.release(config)
+    let loader = boot_loader(kernel, ramdisk)?
+    defer Vz.release(loader)
+    let serial = console(console_fd)
+    defer Vz.release(serial)
+    let serials = array_of(serial)
+    defer Vz.release(serials)
+    let socket = Vz.init(Vz.alloc(Vz.socket_class()))
+    defer Vz.release(socket)
+    let sockets = array_of(socket)
+    defer Vz.release(sockets)
+    Vz.set_loader(config, loader)
+    Vz.set_cpus(config, 1)
+    Vz.set_memory(config, 256 * 1024 * 1024)
+    Vz.set_serial(config, serials)
+    Vz.set_sockets(config, sockets)
+    if !Vz.validate(config, .None) {
+        fail Failed { why: "macOS refused the VM settings; is the program signed with the virtualization entitlement?" }
+    }
+    Vz.init_vm(Vz.alloc(Vz.vm_class()), config)
+}
+
+/// Reads what is there now: `.None` when nothing has arrived yet, empty at the end.
+/// Asks `poll` first instead of using `fcntl`, whose variadic argument Blood can't pass on arm64.
+fn read_now(fd: i32, max: u64) -> Option<Vec<u8>> needs { Posix } fails { std.os.Errno } {
+    let waiting = PollFd { fd: fd, events: 1, revents: 0 }
+    if Posix.poll(mut waiting, 1, 0)? == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(max, 0)
+    let n = Posix.read(fd, mut buf)?
+    buf.truncate(n.to_u64())
+    .Some(move buf)
+}
+
+/// Boots the VM, sends `hello` and returns the guest's answer.
+fn boot(kernel: str, ramdisk: str, console_fd: i32, hello: str) -> str
+    needs { Vz, Posix, std.sys.Stdio, objc.AutoreleasePool, objc.BlockRuntime }
+    fails { Failed, std.os.Errno } {
+    let vm = new_vm(kernel, ramdisk, console_fd)?
+    defer Vz.release(vm)
+    let mode = text("kCFRunLoopDefaultMode")?
+    defer Vz.release(mode)
+
+    let ends: Vec<i32> = Vec.filled<i32>(2, 0)
+    let _ = Posix.pipe(mut ends)?
+    let news_in = ends[0]
+    let news_out = ends[1]
+
+    let on_start = Vz.on_start() { error =>
+        match error {
+            .Some(e) => {
+                std.sys.Stdio.eprintln("macOS: ${Vz.utf8(Vz.describe(e)) ?? "unknown error"}")
+                let _ = try Posix.write(news_out, [START_FAILED, 0])
+            }
+            .None => { let _ = try Posix.write(news_out, [STARTED, 0]) }
+        }
+    }
+    defer objc.block_release(move on_start)
+    let on_connect = Vz.on_connect() { conn, _error =>
+        match conn {
+            // Apple closes its descriptor with the connection object, so keep a copy.
+            .Some(c) => { let _ = try Posix.write(news_out, [CONNECTED, Vz.dup(Vz.descriptor(c)).to_u8()]) }
+            .None => { let _ = try Posix.write(news_out, [NOT_READY, 0]) }
+        }
+    }
+    defer objc.block_release(move on_connect)
+
+    let begin = std.perf.now_ns()
+    Vz.start(vm, on_start)
+    let chan: i32 = -1
+    let answer = std.bytes.Bytes.new()
+    while std.perf.now_ns() - begin < TIMEOUT_NS {
+        let _ = Vz.run_loop(mode, 0.002, true)
+        if read_now(news_in, 2)? is .Some(news) {
+            if news[0] == START_FAILED { fail Failed { why: "macOS could not start the VM" } }
+            if news[0] == CONNECTED {
+                chan = news[1].to_i32()
+                let _ = Posix.write(chan, std.bytes.of_str(hello))?
+            } else {
+                connect(vm, on_connect)
+            }
+        }
+        if chan >= 0 {
+            if read_now(chan, 256)? is .Some(part) {
+                if part.len() == 0 { fail Failed { why: "the VM hung up without answering" } }
+                answer.push_bytes(part.view_of())
+                if part[part.len() - 1] == 10 {
+                    let _ = Posix.close(chan)?
+                    let ms = (std.perf.now_ns() - begin) / 1_000_000
+                    let said = answer.to_str() catch { std.Malformed { .. } => { fail Failed { why: "the answer was not text" } } }
+                    return "${said.trim()} (${ms} ms after start)"
+                }
+            }
+        }
+    }
+    fail Failed { why: "no answer from the VM within 10 seconds" }
+}
+
+fn connect(vm: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    needs { Vz, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() {
+        Vz.connect(Vz.first(Vz.sockets(vm)), PORT, done)
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, Vz, Posix, objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime,
+        objc.DarwinAutoreleasePool,
+    } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: boot_host KERNEL INITRAMFS")
+            return 2
+        }
+        // The VM's console goes to stderr.
+        let said = boot(args[0], args[1], 2, "hello from the Mac\n") catch {
+            Failed { why } => { std.sys.Stdio.eprintln("boot failed: $why"); return 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("boot failed: errno $code"); return 1 }
+        }
+        std.sys.Stdio.write_out("$said\n") catch { std.sys.IoError { .. } => { return 1 } }
+        0
+    }
+}

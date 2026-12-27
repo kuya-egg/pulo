@@ -1,0 +1,7 @@
+/// M0 check 1, the Linux side: the first program the VM's kernel starts.
+Package {
+    name: "boot_guest"
+    entry: "boot_guest.main"
+    caps: [.Fs, .Stdio]
+    ffi: Ffi { symbols: ["socket", "bind", "listen", "accept", "read", "write", "close", "getpid", "mount", "reboot"] }
+}

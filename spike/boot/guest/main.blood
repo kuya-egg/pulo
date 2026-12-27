@@ -1,0 +1,67 @@
+namespace boot_guest
+
+/// The port the Mac connects to on this VM's private channel (vsock).
+const PORT: u32 = 1024
+
+/// Linux's `struct sockaddr_vm`.
+@repr(C)
+@derive(Copy)
+struct VsockAddr {
+    family: u16
+    reserved: u16
+    port: u32
+    cid: u32
+    flags: u8
+    zero_a: u8
+    zero_b: u16
+}
+
+priv extern service Lx {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, addr: VsockAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn getpid() -> i32 = "getpid"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "mount"
+    fn reboot(command: i32) -> i32 fails { std.os.Errno } = "reboot"
+}
+
+/// Waits for one message from the Mac and answers it.
+fn answer_one() needs { Lx, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/proc")?
+    let _ = Lx.mount(c"proc", c"/proc", c"proc", 0, .None)?
+    let release = std.sys.Fs.read_text("/proc/sys/kernel/osrelease")?
+
+    // AF_VSOCK, SOCK_STREAM, and any address on this VM.
+    let listener = Lx.socket(40, 1, 0)?
+    let addr = VsockAddr { family: 40, reserved: 0, port: PORT, cid: 0xFFFFFFFF, flags: 0, zero_a: 0, zero_b: 0 }
+    let _ = Lx.bind(listener, addr, 16)?
+    let _ = Lx.listen(listener, 1)?
+    let conn = Lx.accept(listener, .None, .None)?
+
+    let buf: Vec<u8> = Vec.filled<u8>(256, 0)
+    let n = Lx.read(conn, mut buf)?
+    buf.truncate(n.to_u64())
+    let heard = std.text.from_utf8(buf)?
+    let reply = "pid ${Lx.getpid()} on Linux ${release.trim()} heard: ${heard.trim()}\n"
+    let _ = Lx.write(conn, std.bytes.of_str(reply))?
+    // Wait for the Mac to hang up, so the reply isn't lost at power-off.
+    let last: Vec<u8> = Vec.filled<u8>(1, 0)
+    let _ = Lx.read(conn, mut last)?
+    let _ = Lx.close(conn)?
+}
+
+pub fn main() {
+    provide { std.sys.Host, Lx } {
+        answer_one() catch {
+            std.os.Errno { code } => std.sys.Stdio.eprintln("boot_guest failed: errno $code")
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("boot_guest failed: could not read /proc")
+            std.Malformed { .. } => std.sys.Stdio.eprintln("boot_guest failed: message was not text")
+        }
+        // RB_POWER_OFF. PID 1 must never return: the kernel would panic.
+        let _ = try Lx.reboot(0x4321FEDC)
+    }
+}
