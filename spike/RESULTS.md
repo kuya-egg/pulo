@@ -6,7 +6,9 @@
 | 2 | Pull | **Pass** |
 | 3 | Run | **Pass** |
 | 4 | Connect | **Pass** |
-| 5–9 | Reset, Memory, Window, Processes, Plumbing | Not started |
+| 5 | Reset | **Pass** |
+| 6 | Memory | **Pass**, with one part estimated |
+| 7–9 | Window, Processes, Plumbing | Not started |
 
 ## 1. Boot
 
@@ -15,7 +17,7 @@ A Blood program on the Mac starts Linux in a VM. The first and only program in t
 | Measured on Apple M4 Pro, macOS 27.3, Blood 0.0.25 | |
 | --- | --- |
 | From starting the VM to its answer | 169–196 ms over 10 boots |
-| Linux 6.18.71 kernel | 7.9 MB |
+| Linux 6.18.71 kernel | 8.0 MB |
 | Linux program | 188 KB |
 | VM size | 1 CPU, 256 MB, no disk or network |
 
@@ -23,7 +25,7 @@ The time doesn't include a disk, containers or Postgres, so it isn't yet compara
 
 A missing kernel and a guest that can't run both end with an error.
 
-No C code was needed. What we learned:
+No C or Rust was needed. What we learned:
 
 - **Variadic C functions.** Blood can't pass the extra argument of functions such as `fcntl` correctly on arm64 Macs. The call seems to work and does nothing. Use an alternative such as `poll`.
 - **Apple objects.** The owning types in Blood's `objc` package can't be fully used from other packages. We use our own small handle type and release objects ourselves.
@@ -50,7 +52,7 @@ Pulo downloads `postgres:18-alpine`, runs it in a locked-down container inside i
 
 These leave out creating a worktree, starting apps and seeding data, so they aren't the full targets in the spec.
 
-`spike/postgres/test.sh` runs eight cases, each in its own VM:
+`spike/postgres/test.sh` runs nine cases, each in its own VM:
 
 | Case | What it shows |
 | --- | --- |
@@ -59,6 +61,7 @@ These leave out creating a worktree, starting apps and seeding data, so they are
 | escapes | A hostile program running as root can't reach the Mac, the VM's disks, the internet or more privileges |
 | fork_bomb, memory | Limits hold, and a container killed for memory is reported as killed |
 | hostile_image | An image can't write outside its folder, and deleted files stay deleted |
+| valkey | A second kind of database starts, answers and stops cleanly |
 | crowd | 200 connections at once don't take the database down |
 | port_taken | A port used by another program is reported, never shared |
 
@@ -70,7 +73,7 @@ An independent AI review of the code found no way out of the container. It did f
 - The download can be sent to any HTTPS address by a hostile registry when it asks for a token. No password is sent, but M1 should refuse private addresses.
 - Files changed outside a data folder also survive a restart, which the spec doesn't want.
 - Stopping a download with Ctrl-C can leave a temporary file behind.
-- Only `postgres:18-alpine` and `alpine:3.23` have been run. zstd layers are covered by a unit test only.
+- Only `postgres:18-alpine`, `valkey:8-alpine` and `alpine:3.23` have been run. zstd layers are covered by a unit test only.
 
 ### What we learned
 
@@ -87,3 +90,38 @@ tools/empty-disk.sh      # once
 spike/postgres/test.sh
 spike/pull/test.sh       # the downloader's own tests
 ```
+
+## 5. Reset
+
+`spike/reset/demo.py` seeds one 112 MB Postgres database, gives three agents a copy each, and has agent-1 drop its tables while someone is in the middle of a transaction. It then restores agent-1 five times. The other two agents answer queries the whole time.
+
+| Measured over 3 runs, same Mac as above | |
+| --- | --- |
+| Copy the seed disk for three agents | 11–16 ms in total |
+| Start three agents, each with its own database | 0.6–0.9 s in total |
+| Reset, from the command to the first answer | 0.45–0.52 s over 15 resets |
+| agent-2, on open connections | 60,000–73,000 queries, 0 failed, longest wait 10 ms |
+| agent-3, opening a connection for each query | 1,500–1,900 queries, 0 failed, longest wait 31 ms |
+
+The restored data matches the original every time, the seed disk is never changed, and no VM or port is left behind.
+
+A reset doesn't shut the old database down gently, because its data is thrown away. The longest waits are for the query itself and leave out the time to connect.
+
+This covers the database only. A full reset also stops and starts the project's apps.
+
+## 6. Memory
+
+| Memory used on the Mac by one agent's VM | |
+| --- | --- |
+| Postgres, idle | about 125 MB |
+| Postgres, after heavy work | 220–355 MB |
+| Valkey, idle, in a VM of its own | 150 MB |
+| Pulo's own process for each VM | about 18 MB |
+
+One VM per agent is affordable, so the design stays as it is. Postgres and Valkey together haven't been measured, because a VM can only run one container so far. Two separate VMs add up to about 275 MB, under the 400 MB target, and sharing one should need less.
+
+A VM keeps the memory it has used until it stops. If that becomes a problem with long-running agents, Linux can hand memory back through a "balloon" device, which we haven't added.
+
+### What we learned
+
+- **A kernel can be too small.** Valkey checks its own memory map before starting and refused to run until we added `CONFIG_PROC_PAGE_MONITOR`. Expect other images to need something too, which is why M1 tests a list of common ones.

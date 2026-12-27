@@ -136,7 +136,7 @@ The seed key is a hash of the image digests, service settings, seed commands and
 | A C library inside the guest | Blood's Linux programs link against musl. |
 | Git | Pulo runs the installed `git` for worktrees. |
 
-If Blood can't do something the engine needs, a small C file behind a Blood interface is the first fallback. Each one is listed in the README.
+If Blood can't do something the engine needs, that piece is written in Rust, behind a Blood interface and kept as small as possible. We don't write C. Each Rust piece is listed in the README; so far there are none.
 
 ## Security
 
@@ -450,7 +450,7 @@ Small programs under `spike/`, each with a test. The order puts the riskiest fir
 8. **Processes.** Stop a server and its children, including after the daemon was killed.
 9. **Plumbing.** Serve JSON on a Unix socket, survive a kill during a SQLite write, and answer an MCP client.
 
-If a check fails, record the exact error, try a small C file behind a Blood interface, and then stop for a decision. Results go in `spike/RESULTS.md`.
+If a check fails, record the exact error, try a small Rust piece behind a Blood interface, and then stop for a decision. Results go in `spike/RESULTS.md`.
 
 ### M1: Engine
 
@@ -496,7 +496,7 @@ Cases that are easy to miss: two creates at once, a reset during an open transac
 | Our own engine is by far the largest part of Pulo | M0 tests it first, and v0.1 supports only what databases and similar services need |
 | Security mistakes in a new engine | A VM around everything, isolation tests, clear limits in the README |
 | Some images won't work | Test a published list of common images, and give a clear error for the rest |
-| Blood breaks or lacks something | Pinned compiler, small C fallback, `spike/` kept as checks |
+| Blood breaks or lacks something | Pinned compiler, small Rust fallback, `spike/` kept as checks |
 | Several VMs use too much memory | Measured in M0; most of the engine also works with one shared VM |
 | The seed disk of a running database is damaged | Seed disks are made only after a clean shutdown |
 | `pkg/ui` uses too much memory | Measure in M0; the app can close while the daemon keeps running |

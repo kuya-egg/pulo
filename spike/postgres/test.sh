@@ -5,28 +5,22 @@
 set -u
 cd "$(dirname "$0")/../.."
 cache="${PULO_CACHE:-$HOME/.cache/pulo}"
-for f in kernel/Image empty.ext4; do [ -f "$cache/$f" ] || { echo "missing $cache/$f; see the top of this script" >&2; exit 1; }; done
 w=$(mktemp -d /tmp/pulo-postgres.XXXXXX)
 cleanup() { pkill -f "$w/run_host" 2>/dev/null; if [ "${KEEP:-}" ]; then echo "logs: $w"; else rm -rf "$w"; fi; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-toolchain=$(tools/guest-toolchain.sh) || exit 1
-( eval "$toolchain"
-  blood build run_guest.main --release --target aarch64-unknown-linux-musl -o "$w/init" &&
-  blood build probe.main --release --target aarch64-unknown-linux-musl -o "$w/probe" ) || exit 1
-blood build run_host.main --release -o "$w/run_host" && blood build image_pull.main --release -o "$w/image_pull" || exit 1
-codesign --sign - --force --entitlements spike/boot/host/entitlements.plist "$w/run_host" 2>/dev/null || exit 1
-( cd "$w" && echo init | cpio -o -H newc --quiet > init.cpio )
+spike/postgres/build.sh "$w" || exit 1
 "$w/image_pull" postgres:18-alpine "$w/pg.bundle" & a=$!
 "$w/image_pull" alpine:3.23 "$w/alpine.bundle" & b=$!
-wait $a && wait $b || exit 1
+"$w/image_pull" valkey/valkey:8-alpine "$w/valkey.bundle" & c=$!
+wait $a && wait $b && wait $c || exit 1
 
 export PGPASSWORD=trial PGUSER=postgres PGHOST=127.0.0.1 PGCONNECT_TIMEOUT=2
 die() { echo "$*"; exit 1; }
 disk() { cp -c "$cache/empty.ext4" "$w/$1.disk"; } # an instant copy
-# vm NAME BUNDLE PORT: runs until its input ends. Never longer than 40 seconds.
-vm() { perl -e 'alarm 40; exec @ARGV' "$w/run_host" "$cache/kernel/Image" "$w/init.cpio" "$w/$2.bundle" "$w/$1.disk" "$3" 5432 POSTGRES_PASSWORD=trial PULO_TEST=ours > "$w/$1.out" 2> "$w/$1.err"; }
+# vm NAME BUNDLE PORT [CONTAINER_PORT]: runs until its input ends. Never longer than 40 seconds.
+vm() { perl -e 'alarm 40; exec @ARGV' "$w/run_host" "$cache/kernel/Image" "$w/init.cpio" "$w/$2.bundle" "$w/$1.disk" "$3" "${4:-5432}" POSTGRES_PASSWORD=trial PULO_TEST=ours > "$w/$1.out" 2> "$w/$1.err"; }
 ready() { # ready NAME: waits for Postgres on $PGPORT
   for _ in $(seq 1 200); do
     psql -Atc 'select 1' >/dev/null 2>&1 && return 0
@@ -110,6 +104,15 @@ case_hostile_image() {
   sleep 6 | vm hostile hostile 41956
   grep -q '^exited 0' "$w/hostile.out" || die "$(cat "$w/hostile.out"; tail -5 "$w/hostile.err")"
 }
+case_valkey() {
+  disk valkey
+  ( for _ in $(seq 1 100); do
+      printf 'SET a hello\r\nGET a\r\nQUIT\r\n' | nc -w 2 127.0.0.1 41959 > "$w/valkey.log" 2>/dev/null
+      grep -q hello "$w/valkey.log" && break
+      sleep 0.05
+    done ) | vm valkey valkey 41959 6379
+  grep -q hello "$w/valkey.log" && grep -q '^stopped' "$w/valkey.out" || die "$(cat "$w/valkey.out"; tail -4 "$w/valkey.err")"
+}
 case_crowd() {
   export PGPORT=41958; disk crowd
   with_pg crowd crowd || die "$(tail -5 "$w/crowd.out" "$w/crowd.err" "$w/crowd.log")"
@@ -126,7 +129,7 @@ case_port_taken() {
   done
 }
 
-cases="postgres power_cut escapes fork_bomb memory hostile_image crowd port_taken"
+cases="postgres power_cut escapes fork_bomb memory hostile_image crowd valkey port_taken"
 for c in $cases; do ( case_$c > "$w/case.$c" 2>&1; echo $? > "$w/rc.$c" ) & done
 wait
 failed=0

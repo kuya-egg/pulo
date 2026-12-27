@@ -33,6 +33,7 @@ guest/kernel/build.sh    # builds the Linux kernel, once
 tools/empty-disk.sh      # makes an empty Linux disk, once
 spike/boot/test.sh       # boots the kernel with our own program inside
 spike/postgres/test.sh   # runs real Postgres and tries to break out of its container
+spike/reset/demo.py      # three agents, one wrecked database, one half-second restore
 ```
 
 ## Licence

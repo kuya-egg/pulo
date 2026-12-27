@@ -52,6 +52,8 @@ CONFIG_INOTIFY_USER=y
 # Files and disks
 CONFIG_PROC_FS=y
 CONFIG_PROC_SYSCTL=y
+# Valkey and Redis read /proc/self/smaps and refuse to start without it.
+CONFIG_PROC_PAGE_MONITOR=y
 CONFIG_SYSFS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_XATTR=y
