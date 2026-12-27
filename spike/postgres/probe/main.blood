@@ -1,0 +1,117 @@
+namespace probe
+
+@repr(C) @derive(Copy)
+struct InetAddr { family: u16, port_be: u16, addr_be: u32, zero: u64 }
+
+priv extern service Lx {
+    fn connect(fd: i32, addr: InetAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn exit_now(code: i32) = "_exit"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn getpid() -> i32 = "getpid"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mknod(path: std.ffi.CStr, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknod"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "mount"
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn pause() -> i32 = "pause"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "socketpair"
+    fn syscall(number: i64, a: u64, b: u64, c: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("probe: $line") }
+
+/// Counts a hole when something that must be refused succeeded.
+fn refused(what: str, r: Result<i32, std.os.Errno>, mut holes: u64) needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => { say("HOLE $what"); holes += 1 }
+        .Err(e) => {
+            // "No such file" proves nothing: the attempt never reached what should refuse it.
+            if e.code == 2 { say("HOLE $what was not tested"); holes += 1 } else { say("ok   $what: refused (errno ${e.code})") }
+        }
+    }
+}
+
+fn expect(what: str, ok: bool, mut holes: u64) needs { std.sys.Stdio } {
+    if ok { say("ok   $what") } else { say("HOLE $what"); holes += 1 }
+}
+
+/// The value after `name:` in /proc/self/status.
+fn status(text: str, name: str) -> str {
+    for line in text.lines() { if line.starts_with("$name:") { return line[name.len() + 1..line.len()].trim() } }
+    ""
+}
+
+fn escapes() -> u64 needs { Lx, std.sys.Fs, std.sys.Stdio } {
+    let holes: u64 = 0
+    let ends: Vec<i32> = [0, 0]
+    // Real programs, such as nginx and Node, need this one.
+    expect("can use ordinary socket pairs", (try Lx.socketpair(1, 1, 0, mut ends)) is .Ok(_), mut holes)
+    let me = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    expect("is process 1 of its own process list", Lx.getpid() == 1, mut holes)
+    expect("root maps to an ordinary user outside", (std.sys.Fs.read_text("/proc/self/uid_map") ?? "").contains("100000"), mut holes)
+    expect("keeps only the listed capabilities", status(me, "CapBnd") == "00000000000004fb" && status(me, "CapEff") == "00000000000004fb", mut holes)
+    expect("can't gain privileges", status(me, "NoNewPrivs") == "1", mut holes)
+    expect("has a system-call filter", status(me, "Seccomp") == "2", mut holes)
+    expect("sees no VM disks", !(std.sys.Fs.exists("/dev/vda") ?? true) && !(std.sys.Fs.exists("/dev/vdb") ?? true), mut holes)
+    expect("sees no other container files", !(std.sys.Fs.exists("/data") ?? true), mut holes)
+
+    refused("the private channel to the Mac (vsock)", try Lx.socket(40, 1, 0), mut holes)
+    refused("a socket pair on the private channel", try Lx.socketpair(40, 1, 0, mut ends), mut holes)
+    refused("the kernel crypto socket", try Lx.socket(38, 5, 0), mut holes)
+    refused("a new user namespace", try Lx.unshare(0x10000000), mut holes)
+    refused("a new network namespace", try Lx.unshare(0x40000000), mut holes)
+    refused("mounting", try Lx.mount(c"none", c"/tmp", c"tmpfs", 0, .None), mut holes)
+    refused("making a disk device", try Lx.mknod(c"/tmp/vda", 24576 + 384, 65024), mut holes)
+    refused("changing the host name", try Lx.sethostname(b"x"), mut holes)
+    refused("adding back a capability", try Lx.prctl(47, 2, 21, 0, 0), mut holes)
+    refused("writing kernel settings", try Lx.open(c"/proc/sys/vm/overcommit_memory", 1, 0), mut holes)
+    refused("changing the network through /sys", try Lx.open(c"/sys/class/net/lo/mtu", 1, 0), mut holes)
+    refused("adding to /sys", try Lx.mkdir(c"/sys/kernel/x", 493), mut holes)
+    let calls: [(str, i64); 7] = [
+        ("ptrace", 117), ("bpf", 280), ("io_uring", 425), ("reboot", 142), ("keyctl", 219), ("kexec", 104), ("setns", 268),
+    ]
+    for c in calls {
+        let r: Result<i64, std.os.Errno> = try Lx.syscall(c.1, 0, 0, 0)
+        // "Not supported" would mean the filter let it through to a kernel without it.
+        expect("${c.0} is stopped by the filter", r is .Err(e) && e.code == 1, mut holes)
+    }
+    let net = Lx.socket(2, 1, 0) catch { std.os.Errno { .. } => -1i32 }
+    let one = InetAddr { family: 2, port_be: 47873, addr_be: 0x01010101, zero: 0 }
+    refused("reaching the internet", try Lx.connect(net, one, 16), mut holes)
+    holes
+}
+
+/// Starts processes until Linux says no.
+fn fork_bomb() -> u64 needs { Lx, std.sys.Stdio } {
+    let n: u64 = 0
+    while n < 2000 {
+        let pid = Lx.fork() catch { std.os.Errno { .. } => { break } }
+        if pid == 0 { while true { let _ = Lx.pause() } }
+        n += 1
+    }
+    say("started $n processes")
+    if n > 200 && n < 256 { 0 } else { 1 }
+}
+
+/// Uses 1 GB, twice the limit. Being killed is the right answer.
+fn hog_memory() -> u64 needs { std.sys.Stdio } {
+    let held: Vec<Vec<u8>> = []
+    for i in 0..256u64 { held.push(Vec.filled<u8>(4194304, (i % 255 + 1).to_u8())) }
+    say("HOLE held ${held.len() * 4} MB")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Lx } {
+        let mode = std.os.args()
+        let holes = match if mode.is_empty() { "escapes" } else { mode[0].clone() } {
+            "forks" => fork_bomb()
+            "memory" => hog_memory()
+            _ => escapes()
+        }
+        if holes == 0 { 0 } else { 1 }
+    }
+}

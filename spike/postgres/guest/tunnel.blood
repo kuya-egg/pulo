@@ -1,0 +1,55 @@
+/// Carries connections from the Mac (over vsock) to a port inside the container's network.
+namespace run_guest
+
+const AF_VSOCK: i32 = 40
+
+fn vsock_listen(port: u32) -> i32 needs { Lx } fails { std.os.Errno } {
+    let fd = Lx.socket(AF_VSOCK, 1 + 524288, 0)? // SOCK_STREAM | SOCK_CLOEXEC
+    let addr = VsockAddr { family: 40, reserved: 0, port: port, cid: 0xFFFFFFFF, flags: 0, zero_a: 0, zero_b: 0 }
+    let _ = Lx.bind_vsock(fd, addr, 16)?
+    let _ = Lx.listen(fd, 128)?
+    fd
+}
+
+/// Copies one direction until it ends, then tells the other side no more is coming.
+fn copy(from: i32, to: i32) needs { Lx } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let n = Lx.read(from, mut buf) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if n <= 0 { break }
+        write_all(to, buf[0..n.to_u64()])?
+    }
+}
+
+/// One process per direction, so neither can block the other.
+fn carry(conn: i32, port: u16) needs { Lx } fails { std.os.Errno } {
+    let inner = Lx.socket(2, 1, 0)?
+    let port_be = port % 256 * 256 + port / 256
+    let _ = Lx.connect(inner, InetAddr { family: 2, port_be: port_be, addr_be: 0x0100007F, zero: 0 }, 16)?
+    let back = Lx.fork()? == 0
+    let (from, to) = if back { (inner, conn) } else { (conn, inner) }
+    let _ = try copy(from, to)
+    let _ = Lx.shutdown(to, 1)
+}
+
+/// Runs forever in its own process, inside the container's network but none of its other namespaces.
+fn run_tunnel(listener: i32, init: i32, port: u16) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let net = Lx.open(cstr("/proc/$init/ns/net")?, 0, 0)?
+        let _ = Lx.setns(net, 0x40000000)?
+    }
+    let _ = Lx.signal(17, 1) // finished helpers need no waiting for
+    while true {
+        let conn = Lx.accept(listener, .None, .None) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if Lx.fork()? == 0 {
+            let _ = Lx.close(listener)
+            let _ = try carry(conn, port)
+            Lx.exit_now(0)
+        }
+        let _ = Lx.close(conn)
+    }
+}

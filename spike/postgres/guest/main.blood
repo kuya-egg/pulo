@@ -1,0 +1,186 @@
+/// The first program in the VM. It takes orders on vsock port 1024 and carries connections on 1025.
+///
+/// The Mac sends one JSON line, `Order`, and later `stop`. The guest answers in lines:
+/// `unpacked N ms`, `started`, `exited CODE`, `stopped` or `failed WHY`.
+namespace run_guest
+
+const CONTROL_PORT: u32 = 1024
+const TUNNEL_PORT: u32 = 1025
+const BUNDLE_DISK: str = "/dev/vda"
+const DATA_DISK: str = "/dev/vdb"
+/// How long a container gets to stop before it is killed.
+const STOP_NS: u64 = 10_000_000_000
+
+/// `now_ns` is the Mac's clock: a new VM would otherwise think it is 1970.
+@derive(std.Json)
+struct Order { env: Vec<str>, port: u16, now_ns: i64 }
+
+fn say(conn: i32, line: str) needs { Lx } { let _ = try write_all(conn, std.bytes.of_str("$line\n")) }
+
+/// Mounts what Linux programs expect, and moves off the boot filesystem so containers can `pivot_root`.
+fn prepare(mut at: str) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        at = "mount the base folders"
+        let _ = Lx.mkdir(c"/new", 493)?
+        let _ = Lx.mount(c"tmpfs", c"/new", .Some(c"tmpfs"), 0, .Some(c"mode=755,size=1m"))?
+        for dir in ["proc", "sys", "dev", "data"] { let _ = Lx.mkdir(cstr("/new/$dir")?, 493)? }
+        let _ = Lx.mount(c"proc", c"/new/proc", .Some(c"proc"), 14, .None)?
+        let _ = Lx.mount(c"sysfs", c"/new/sys", .Some(c"sysfs"), 14, .None)?
+        let _ = Lx.mount(c"devtmpfs", c"/new/dev", .Some(c"devtmpfs"), 2, .None)?
+        let _ = Lx.mount(c"cgroup2", c"/new/sys/fs/cgroup", .Some(c"cgroup2"), 14, .None)?
+        at = "mount the data disk"
+        let _ = Lx.mount(cstr("/new$DATA_DISK")?, c"/new/data", .Some(c"ext4"), 6, .None)?
+        at = "switch to the new root"
+        let _ = Lx.chdir(c"/new")?
+        let _ = Lx.mount(c".", c"/", .None, 8192, .None)?
+        let _ = Lx.chroot(c".")?
+        let _ = Lx.chdir(c"/")?
+    }
+}
+
+/// Unpacks the image unless a finished copy is already on the disk. Returns the milliseconds it took.
+fn ensure_unpacked(bundle_fd: i32, bundle: Bundle, mut at: str) -> u64
+    needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    if std.sys.Fs.exists("/data/root")? { return 0 }
+    let begin = std.perf.now_ns()
+    at = "unpack the image"
+    provide { std.mem.Arena } {
+        remove_tree("/data/root.part")?
+        let _ = Lx.mkdir(c"/data/root.part", 493)?
+        let _ = Lx.lchown(c"/data/root.part", ID_SHIFT, ID_SHIFT)?
+        let worker = Lx.fork()?
+        if worker == 0 {
+            let _ = Lx.chroot(c"/data/root.part")?
+            let _ = Lx.chdir(c"/")?
+            unpack_all(bundle_fd, bundle.layers) catch {
+                std.os.Errno { code } => { std.sys.Stdio.eprintln("unpack: errno $code"); Lx.exit_now(1) }
+                std.Malformed { at } => { std.sys.Stdio.eprintln("unpack: bad data at $at"); Lx.exit_now(1) }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("unpack: could not list a folder"); Lx.exit_now(1) }
+                _ => { std.sys.Stdio.eprintln("unpack: a layer is not a valid tar file"); Lx.exit_now(1) }
+            }
+            Lx.exit_now(0)
+        }
+        let status: Vec<i32> = [0]
+        let _ = Lx.waitpid(worker, mut status, 0)?
+        if status[0] != 0 { fail std.Malformed { at: 0 } }
+        // Everything reaches the disk before the finished name appears.
+        Lx.sync()
+        let _ = Lx.rename(c"/data/root.part", c"/data/root")?
+        Lx.sync()
+    }
+    (std.perf.now_ns() - begin) / 1_000_000
+}
+
+fn signal_number(name: str) -> i32 {
+    match name {
+        "SIGINT" | "2" => 2
+        "SIGQUIT" | "3" => 3
+        "SIGHUP" | "1" => 1
+        _ => 15
+    }
+}
+
+/// Reads one line; `.None` when the Mac has hung up.
+fn read_line(fd: i32) -> Option<str> needs { Lx } fails { std.os.Errno, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    let one: Vec<u8> = [0]
+    while line.len() < 65536 {
+        if read_full(fd, mut one)? == 0 { return .None }
+        if one[0] == 10 { return .Some(line.to_str()?) }
+        line.push_byte(one[0])
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn serve(conn: i32, mut at: str) needs { Lx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    at = "read the order"
+    let .Some(line) = read_line(conn)? else { return }
+    let order = std.json.decode<Order>(line) catch { std.json.Bad { .. } => { fail std.Malformed { at: 0 } } }
+    at = "set the clock"
+    let _ = Lx.clock_settime(0, TimeSpec { sec: order.now_ns / 1_000_000_000, nsec: order.now_ns % 1_000_000_000 })?
+    at = "read the image"
+    let bundle_fd = provide { std.mem.Arena } { Lx.open(cstr(BUNDLE_DISK)?, 524288, 0)? }
+    let bundle = read_bundle(bundle_fd)?
+    let ms = ensure_unpacked(bundle_fd, bundle, mut at)?
+    say(conn, "unpacked $ms ms")
+
+    at = "start the container"
+    // Programs use the first value they find, so the order's must replace the image's, not follow it.
+    let env: Vec<str> = order.env.clone()
+    for e in bundle.env {
+        let key = e[0..(e.find("=") ?? e.len())].clone()
+        if !(order.env.any { o => o.starts_with("$key=") }) { env.push(e.clone()) }
+    }
+    let app = start_container("/data/root", bundle, env)?
+    let listener = vsock_listen(TUNNEL_PORT)?
+    let tunnel = Lx.fork()?
+    if tunnel == 0 {
+        let _ = Lx.close(conn)
+        let _ended: Option<()> = try run_tunnel(listener, app.init, order.port)
+        Lx.exit_now(1)
+    }
+    let _ = Lx.close(listener)
+    say(conn, "started")
+
+    let status: Vec<i32> = [0]
+    let deadline: u64 = 0
+    while true {
+        // As the first process, the guest inherits every orphan and has to collect them.
+        let pid = Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 }
+        if pid == app.keeper {
+            say(conn, if deadline == 0 { "exited ${exit_code(status[0])}" } else { "stopped" })
+            break
+        }
+        if pid > 0 { continue }
+        if deadline != 0 && std.perf.now_ns() > deadline { let _ = try Lx.kill(app.init, 9) }
+        let news: Vec<PollFd> = [PollFd { fd: conn, events: 1, revents: 0 }]
+        let ready = Lx.poll(mut news, 1, 50) catch { std.os.Errno { .. } => 0i32 }
+        if ready > 0 && deadline == 0 {
+            // `stop`, or the Mac is gone: either way, finish cleanly.
+            let _ = read_line(conn)?
+            let _ = try Lx.kill(app.init, signal_number(bundle.stop_signal))
+            deadline = std.perf.now_ns() + STOP_NS
+        } else if ready > 0 {
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+    let _ = try Lx.kill(tunnel, 9)
+}
+
+pub fn main() {
+    provide { std.sys.Host, Lx } {
+        let at: str = ""
+        let conn: i32 = -1
+        let why: str = ""
+        try {
+            prepare(mut at)?
+            at = "listen for the Mac"
+            let listener = vsock_listen(CONTROL_PORT)?
+            conn = Lx.accept(listener, .None, .None)?
+            let _ = Lx.close(listener)
+            serve(conn, mut at)?
+        } catch {
+            std.os.Errno { code } => { why = "$at: errno $code" }
+            std.Malformed { .. } => { why = "$at: not valid" }
+            std.sys.IoError { .. } => { why = "$at: file error" }
+        }
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("run_guest: $why")
+            if conn >= 0 { say(conn, "failed $why") }
+        }
+        // Everything still running is killed, and the disk is written out, before the power goes.
+        let _ = try Lx.kill(-1, 9)
+        let status: Vec<i32> = [0]
+        while (Lx.waitpid(-1, mut status, 0) catch { std.os.Errno { .. } => -1i32 }) > 0 {}
+        Lx.sync()
+        let _ = try Lx.umount(c"/data", 2)
+        Lx.sync()
+        if conn >= 0 {
+            // Wait for the Mac to have read the last line.
+            let _ = Lx.shutdown(conn, 1)
+            let last: Vec<u8> = [0]
+            let _ = try Lx.read(conn, mut last)
+        }
+        let _ = try Lx.reboot(0x4321FEDC)
+    }
+}

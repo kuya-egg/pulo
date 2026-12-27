@@ -1,0 +1,7 @@
+/// Runs as root inside a container and tries things a container must not be able to do.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi { symbols: ["_exit", "connect", "fork", "getpid", "mkdir", "mknod", "mount", "open", "pause", "prctl", "sethostname", "socket", "socketpair", "syscall", "unshare"] }
+}

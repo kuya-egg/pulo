@@ -1,0 +1,16 @@
+/// M0 checks 2-4, the Linux side: unpacks an image, runs it in a container and carries connections.
+Package {
+    name: "run_guest"
+    entry: "run_guest.main"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [Dep { name: "tar", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "accept", "bind", "capset", "chdir", "chmod", "chroot", "clock_settime", "close", "connect", "execve", "fork", "getpid",
+            "ioctl", "kill", "lchown", "link", "listen", "lseek", "memmove", "mkdir", "mount", "open", "pipe", "pivot_root", "poll", "prctl",
+            "read", "reboot", "rename", "rmdir", "sethostname", "setns", "setresgid", "setresuid", "setgroups", "setsid",
+            "shutdown", "signal", "socket", "symlink", "sync", "syscall", "umount2", "unlink", "unshare", "waitpid",
+            "write", "_exit", "dup2", "umask",
+        ]
+    }
+}

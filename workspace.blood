@@ -1,4 +1,4 @@
 Workspace {
-    members: ["apps/cli", "spike/boot/guest", "spike/boot/host"]
+    members: ["apps/cli", "spike/vz", "spike/boot/guest", "spike/boot/host", "spike/postgres/guest", "spike/postgres/host", "spike/postgres/probe", "spike/pull"]
     toolchain: "0.0.25"
 }

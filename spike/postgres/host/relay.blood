@@ -1,0 +1,116 @@
+/// Copies bytes between a local connection and its partner in the VM, without ever blocking.
+namespace run_host
+
+const EAGAIN: i32 = 35
+const BUFFER: u64 = 65536
+
+/// The C library's `struct pollfd`.
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// macOS `struct sockaddr_in`.
+@repr(C) @derive(Copy)
+struct InetAddr { len: u8, family: u8, port_be: u16, addr_be: u32, zero: u64 }
+
+extern service Posix {
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn bind(fd: i32, addr: InetAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn close(fd: i32) -> i32 = "close"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+/// One direction of a connection.
+struct Flow { from: i32, to: i32, buf: Vec<u8>, at: u64 = 0, end: u64 = 0, ended: bool = false, told: bool = false }
+
+struct Pair { out: Flow, back: Flow }
+
+fn new_pair(local: i32, remote: i32) -> Pair {
+    Pair {
+        out: Flow { from: local, to: remote, buf: Vec.filled<u8>(BUFFER, 0) }
+        back: Flow { from: remote, to: local, buf: Vec.filled<u8>(BUFFER, 0) }
+    }
+}
+
+fn close_pair(p: Pair) needs { Posix } { let _ = Posix.close(p.out.from); let _ = Posix.close(p.back.from) }
+
+fn wants_read(f: Flow) -> bool { !f.ended && f.at == f.end }
+fn wants_write(f: Flow) -> bool { f.at < f.end }
+fn finished(p: Pair) -> bool { p.out.told && p.back.told }
+
+/// Moves what it can. Returns false when the connection is broken.
+fn move_bytes(mut f: Flow) -> bool needs { Posix } {
+    if wants_read(f) {
+        let size = f.buf.len()
+        let n = Posix.read(f.from, mut f.buf) catch {
+            std.os.Errno { code } => { if code != EAGAIN { return false }; -1i64 }
+        }
+        if n == 0 { f.ended = true }
+        if n > 0 { f.at = 0; f.end = std.num.min(n.to_u64(), size) }
+    }
+    if wants_write(f) {
+        let n = Posix.write(f.to, f.buf[f.at..f.end]) catch {
+            std.os.Errno { code } => { if code != EAGAIN { return false }; 0i64 }
+        }
+        f.at += n.to_u64()
+    }
+    if f.ended && f.at == f.end && !f.told {
+        let _ = Posix.shutdown(f.to, 1)
+        f.told = true
+    }
+    true
+}
+
+/// What to wait for on the descriptor that `reads` reads from and `writes` writes to. A descriptor
+/// with nothing to do is left out (-1), or `poll` would keep reporting that its other end has gone.
+fn interest(reads: Flow, writes: Flow) -> PollFd {
+    let events: i16 = 0
+    if wants_read(reads) { events += 1 }
+    if wants_write(writes) { events += 4 }
+    PollFd { fd: if events == 0 { -1 } else { reads.from }, events: events, revents: 0 }
+}
+
+/// Whether a program already answers on this port, on either loopback address.
+fn answers(port: u16) -> bool needs { Posix, std.os.Libc } {
+    let quick = std.os.Timespec { sec: 0, nsec: 200_000_000 }
+    for addr in [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] {
+        match try std.os.tcp_connect_addr(addr, .Some(quick)) {
+            .Ok(fd) => { std.os.close_quiet(move fd); return true }
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Listens on `127.0.0.1` only. macOS would let us share the port with a program that listens on every
+/// address, and we'd quietly take over its local connections, so ask first.
+fn listen_local(port: u16) -> i32 needs { Posix, std.os.Libc } fails { std.os.Errno } {
+    if answers(port) { fail std.os.Errno { code: 48 } }
+    let fd = Posix.socket(2, 1, 0)?
+    let on: Vec<i32> = [1]
+    let _ = Posix.setsockopt(fd, 0xFFFF, 4, on, 4)? // SO_REUSEADDR
+    let port_be = port % 256 * 256 + port / 256
+    let _ = Posix.bind(fd, InetAddr { len: 16, family: 2, port_be: port_be, addr_be: 0x0100007F, zero: 0 }, 16)?
+    let _ = Posix.listen(fd, 128)?
+    fd
+}
+
+/// Text from the VM made safe to show: everything in there is untrusted, and control characters can
+/// retitle a terminal, write to the clipboard or fake our own output. Keeps tabs and new lines.
+fn plain(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes { out.push_byte(if b == 9 || b == 10 || (b >= 32 && b < 127) { b } else if b == 13 { 32 } else { 63 }) }
+    out.to_str() ?? ""
+}
+
+test "control characters from the VM are not shown" {
+    assert plain(b"ok\tline\n") == "ok\tline\n"
+    assert plain([27, 93, 53, 50, 7, 155, 127]) == "?]52???"
+}

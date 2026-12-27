@@ -1,0 +1,26 @@
+/// Runs Linux VMs through Apple's Virtualization framework. Shared by the spike programs.
+Package {
+    name: "vz"
+    caps: []
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "NSString", "NSURL", "NSMutableArray", "NSFileHandle",
+            "VZLinuxBootLoader", "VZVirtualMachine", "VZVirtualMachineConfiguration",
+            "VZVirtioSocketDeviceConfiguration", "VZVirtioConsoleDeviceSerialPortConfiguration",
+            "VZFileHandleSerialPortAttachment", "VZDiskImageStorageDeviceAttachment",
+            "VZVirtioBlockDeviceConfiguration", "VZVirtioEntropyDeviceConfiguration",
+            "alloc", "init", "initWithUTF8String:", "initFileURLWithPath:", "addObject:", "firstObject",
+            "initWithFileDescriptor:", "initWithFileHandleForReading:fileHandleForWriting:", "setAttachment:",
+            "initWithURL:readOnly:error:", "initWithAttachment:",
+            "initWithKernelURL:", "setInitialRamdiskURL:", "setCommandLine:",
+            "setBootLoader:", "setCPUCount:", "setMemorySize:", "setSerialPorts:", "setSocketDevices:",
+            "setStorageDevices:", "setEntropyDevices:",
+            "validateWithError:", "initWithConfiguration:queue:", "startWithCompletionHandler:",
+            "stopWithCompletionHandler:", "socketDevices", "connectToPort:completionHandler:", "fileDescriptor",
+            "localizedDescription", "UTF8String", "_Block_copy", "objc_release",
+            "dispatch_queue_create", "dispatch_sync", "dispatch_release", "dup", "pipe", "read", "write", "close",
+        ]
+        macos: Link { frameworks: ["Foundation", "Virtualization"] }
+    }
+}

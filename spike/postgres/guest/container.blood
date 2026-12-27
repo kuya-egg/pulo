@@ -1,0 +1,324 @@
+/// Starts one locked-down container.
+namespace run_guest
+
+// mount(2) flags
+const MS_RDONLY: u64 = 1
+const MS_NOSUID: u64 = 2
+const MS_NODEV: u64 = 4
+const MS_NOEXEC: u64 = 8
+const MS_REMOUNT: u64 = 32
+const MS_BIND: u64 = 4096
+const MS_REC: u64 = 16384
+const MS_PRIVATE: u64 = 262144
+
+/// NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET
+const NEW_NAMESPACES: i32 = 0x7E020000
+
+/// The Linux capabilities root in a container keeps: changing file owners and modes, switching
+/// user, signalling its own processes and using low ports. Docker allows five more.
+/// CHOWN 0, DAC_OVERRIDE 1, FOWNER 3, FSETID 4, KILL 5, SETGID 6, SETUID 7, NET_BIND_SERVICE 10
+const KEPT_CAPS: u32 = 0x4FB
+
+const MEMORY_MAX: str = "536870912"
+const PIDS_MAX: str = "256"
+const CGROUP: str = "/sys/fs/cgroup/app"
+
+struct Running {
+    /// Our child: it lives outside the container and ends with it.
+    keeper: i32
+    /// The container's first process, as seen from outside.
+    init: i32
+}
+
+fn bind(from: str, to: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let _ = Lx.mount(cstr(from)?, cstr(to)?, .None, MS_BIND, .None)?
+}
+
+fn read_only(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    bind(path, path)?
+    let flags = MS_BIND + MS_REMOUNT + MS_RDONLY + MS_NOSUID + MS_NODEV + MS_NOEXEC
+    let _ = Lx.mount(c"none", cstr(path)?, .None, flags, .None)?
+}
+
+/// Gives the container its own /proc, /dev, /sys and /tmp, then makes `root` the only files it can see.
+fn build_root(root: str, mut at: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    at = "make mounts private"
+    let _ = Lx.mount(c"none", c"/", .None, MS_REC + MS_PRIVATE, .None)?
+    at = "bind the image folder"
+    let _ = Lx.mount(cstr(root)?, cstr(root)?, .None, MS_BIND + MS_REC, .None)?
+    for dir in ["proc", "sys", "dev", "tmp"] {
+        // An image could make one of these a symlink, and the mounts below would follow it.
+        // This removes anything except a real folder.
+        let _ = Lx.unlink(cstr("$root/$dir")?) catch { std.os.Errno { .. } => 0i32, _ => ? }
+        Lx.mkdir(cstr("$root/$dir")?, 493) catch {
+            std.os.Errno { code } => { if code != EEXIST { fail std.os.Errno { code: code } }; 0i32 }
+            _ => ?
+        }
+    }
+    at = "mount /proc"
+    let safe = MS_NOSUID + MS_NODEV + MS_NOEXEC
+    let _ = Lx.mount(c"proc", cstr("$root/proc")?, .Some(c"proc"), safe, .None)?
+    at = "mount /sys"
+    let _ = Lx.mount(c"sysfs", cstr("$root/sys")?, .Some(c"sysfs"), safe + MS_RDONLY, .None)?
+    at = "mount /dev"
+    let _ = Lx.mount(c"tmpfs", cstr("$root/dev")?, .Some(c"tmpfs"), MS_NOSUID + MS_NOEXEC, .Some(c"mode=755,size=65536"))?
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        at = "bind /dev/$name"
+        let target = "$root/dev/$name"
+        let fd = Lx.open(cstr(target)?, 1 + 64, 438)?
+        let _ = Lx.close(fd)
+        bind("/dev/$name", target)?
+    }
+    at = "fill /dev"
+    let _ = Lx.symlink(c"/proc/self/fd", cstr("$root/dev/fd")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/0", cstr("$root/dev/stdin")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/1", cstr("$root/dev/stdout")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/2", cstr("$root/dev/stderr")?)?
+    let _ = Lx.mkdir(cstr("$root/dev/shm")?, 1023)?
+    let _ = Lx.mount(c"shm", cstr("$root/dev/shm")?, .Some(c"tmpfs"), safe, .Some(c"mode=1777,size=134217728"))?
+    let _ = Lx.mkdir(cstr("$root/dev/pts")?, 493)?
+    let _ = Lx.mount(c"devpts", cstr("$root/dev/pts")?, .Some(c"devpts"), MS_NOSUID + MS_NOEXEC, .Some(c"newinstance,ptmxmode=0666,mode=0620"))?
+    let _ = Lx.symlink(c"pts/ptmx", cstr("$root/dev/ptmx")?)?
+    at = "mount /tmp"
+    let _ = Lx.mount(c"tmpfs", cstr("$root/tmp")?, .Some(c"tmpfs"), MS_NOSUID + MS_NODEV, .Some(c"mode=1777,size=268435456"))?
+    at = "protect /proc"
+    for path in ["sys", "sysrq-trigger", "irq", "bus", "fs"] { read_only_if_there("$root/proc/$path")? }
+    for path in ["kcore", "keys", "timer_list", "sched_debug"] { hide_if_there("$root/proc/$path")? }
+
+    // Swap the old root for the new one in place, then let the old one go.
+    at = "switch root"
+    let _ = Lx.chdir(cstr(root)?)?
+    let _ = Lx.pivot_root(c".", c".")?
+    let _ = Lx.umount(c".", 2)?
+    let _ = Lx.chdir(c"/")?
+}
+
+fn read_only_if_there(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    read_only(path) catch {
+        std.os.Errno { code } => { if code != ENOENT { fail std.os.Errno { code: code } } }
+        _ => ?
+    }
+}
+
+fn hide_if_there(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    bind("/dev/null", path) catch {
+        std.os.Errno { code } => { if code != ENOENT { fail std.os.Errno { code: code } } }
+        _ => ?
+    }
+}
+
+/// The system-call filter: only calls in `ALLOWED`, on arm64 only, with three calls checked further.
+fn filter_code() -> Vec<Insn> {
+    let load: u16 = 0x20
+    let equal: u16 = 0x15
+    let at_least: u16 = 0x35
+    let above: u16 = 0x25
+    let any_bit: u16 = 0x45
+    let done: u16 = 0x06
+    let allow: u32 = 0x7FFF0000
+    let refuse: u32 = 0x00050001 // EPERM
+    let missing: u32 = 0x00050026 // ENOSYS
+    let kill: u32 = 0x80000000
+    let v: Vec<Insn> = [
+        Insn { code: load, yes: 0, no: 0, k: 4 }, // which CPU type the call is for
+        Insn { code: equal, yes: 1, no: 0, k: 0xC00000B7 },
+        Insn { code: done, yes: 0, no: 0, k: kill },
+        Insn { code: load, yes: 0, no: 0, k: 0 }, // the call's number
+        // socket and socketpair: no AF_ALG (38) and no AF_VSOCK (40), which is our private channel to the Mac.
+        Insn { code: equal, yes: 1, no: 0, k: 198 },
+        Insn { code: equal, yes: 0, no: 5, k: 199 },
+        Insn { code: load, yes: 0, no: 0, k: 16 },
+        Insn { code: equal, yes: 2, no: 0, k: 38 },
+        Insn { code: equal, yes: 1, no: 0, k: 40 },
+        Insn { code: done, yes: 0, no: 0, k: allow },
+        Insn { code: done, yes: 0, no: 0, k: refuse },
+        // clone: new processes and threads, but no new namespaces.
+        Insn { code: equal, yes: 0, no: 4, k: 220 },
+        Insn { code: load, yes: 0, no: 0, k: 16 },
+        Insn { code: any_bit, yes: 1, no: 0, k: 0x7E020000 },
+        Insn { code: done, yes: 0, no: 0, k: allow },
+        Insn { code: done, yes: 0, no: 0, k: refuse },
+        // clone3 hides its flags from filters. "Not supported" makes libraries use clone.
+        Insn { code: equal, yes: 0, no: 1, k: 435 },
+        Insn { code: done, yes: 0, no: 0, k: missing },
+    ]
+    for r in ALLOWED {
+        v.push(Insn { code: at_least, yes: 0, no: 2, k: r.0 })
+        v.push(Insn { code: above, yes: 1, no: 0, k: r.1 })
+        v.push(Insn { code: done, yes: 0, no: 0, k: allow })
+    }
+    v.push(Insn { code: done, yes: 0, no: 0, k: refuse })
+    v
+}
+
+/// Gives up every power the program doesn't need. Nothing after this can take them back.
+fn lock_down(mut at: str) needs { Lx } fails { std.os.Errno } {
+    at = "drop capabilities"
+    for cap in 0..41u32 {
+        let kept = cap < 32 && (KEPT_CAPS / (1u32 << cap)) % 2 == 1
+        if !kept { let _ = Lx.prctl(24, cap.to_u64(), 0, 0, 0)? }
+    }
+    let caps = CapData { eff_lo: KEPT_CAPS, perm_lo: KEPT_CAPS, inh_lo: 0, eff_hi: 0, perm_hi: 0, inh_hi: 0 }
+    let _ = Lx.capset(CapHeader { version: 0x20080522, pid: 0 }, caps)?
+    at = "forbid new privileges"
+    let _ = Lx.prctl(38, 1, 0, 0, 0)?
+    at = "install the system-call filter"
+    let code = filter_code()
+    let same: Vec<u8> = []
+    let len = code.len().to_u16()
+    let address = Lx.address_of(mut code, same, 0)
+    let _ = Lx.syscall_filter(277, 1, 0, Filter { len: len, code: address })?
+    // Keeps `code` alive until the kernel has copied it.
+    assert code.len() == len.to_u64()
+}
+
+fn loopback_up() needs { Lx } fails { std.os.Errno } {
+    let fd = Lx.socket(2, 2, 0)?
+    let name: [u8; 16] = [108, 111, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let done = try Lx.ioctl_if(fd, 0x8914, IfReq { name: name, flags: 1, zero_a: 0, zero_b: 0, zero_c: 0, zero_d: 0 })
+    let _ = Lx.close(fd)
+    if done is .Err(e) { fail move e }
+}
+
+fn parse_id(s: str) -> u32 fails { std.Malformed } {
+    let n = std.num.parse_u64(s) catch { std.Overflow { .. } => { fail std.Malformed { at: 0 } }, _ => ? }
+    if n >= ID_COUNT.to_u64() { fail std.Malformed { at: 0 } }
+    n.to_u32()
+}
+
+/// `user` or `user:group` as numbers. Names would need the image's /etc/passwd, which M1 will read.
+fn parse_user(user: str) -> (u32, u32) fails { std.Malformed } {
+    if user.is_empty() || user == "root" { return (0, 0) }
+    let parts = user.split(":")
+    let uid = parse_id(parts[0])?
+    let gid = if parts.len() > 1 { parse_id(parts[1])? } else { 0 }
+    (uid, gid)
+}
+
+/// Replaces this process with the image's program. Returns only on failure.
+fn exec(bundle: Bundle, env: Vec<str>) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let args: Vec<str> = bundle.entrypoint.clone()
+    for a in bundle.cmd { args.push(a.clone()) }
+    if args.is_empty() { fail std.Malformed { at: 0 } }
+    let argv: Vec<u64> = []
+    for a in args { argv.push(cstr(a)?.as_ptr()) }
+    argv.push(0)
+    let envp: Vec<u64> = []
+    let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    for e in env {
+        envp.push(cstr(e)?.as_ptr())
+        if e.starts_with("PATH=") { path = e[5..e.len()].clone() }
+    }
+    envp.push(0)
+    if args[0].contains("/") { let _ = Lx.execve(cstr(args[0])?, argv, envp)? }
+    for dir in path.split(":") {
+        Lx.execve(cstr("$dir/${args[0]}")?, argv, envp) catch {
+            std.os.Errno { code } => { if code != ENOENT && code != 20 { fail std.os.Errno { code: code } }; 0i32 }
+            _ => ?
+        }
+    }
+    fail std.os.Errno { code: ENOENT }
+}
+
+/// The container's first process: everything here happens inside its own namespaces.
+fn inside(root: str, bundle: Bundle, env: Vec<str>, mut at: str) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        at = "start a session"
+        let _ = Lx.setsid()?
+        let _ = Lx.sethostname(std.bytes.of_str("pulo"))?
+        at = "start the loopback network"
+        loopback_up()?
+        build_root(root, mut at)?
+        lock_down(mut at)?
+        at = "switch user"
+        let (uid, gid) = parse_user(bundle.user)?
+        if uid != 0 || gid != 0 {
+            let _ = Lx.setgroups(0, .None)?
+            let _ = Lx.setresgid(gid, gid, gid)?
+            let _ = Lx.setresuid(uid, uid, uid)?
+        }
+        at = "enter ${bundle.workdir}"
+        let _ = Lx.chdir(cstr(bundle.workdir)?)?
+        at = "open /dev/null"
+        let null = Lx.open(c"/dev/null", 0, 0)?
+        let _ = Lx.dup2(null, 0)?
+        for fd in 3..64i32 { let _ = Lx.close(fd) }
+        let _ = Lx.umask(18)
+        let _ = Lx.signal(17, 0)
+        at = "run ${if bundle.entrypoint.is_empty() { "the command" } else { bundle.entrypoint[0].clone() }}"
+        exec(bundle, env)?
+    }
+}
+
+/// A `waitpid` status as shells report it: the program's own code, or 128 plus the signal that killed it.
+fn exit_code(status: i32) -> i32 { if status % 128 == 0 { status / 256 % 256 } else { 128 + status % 128 } }
+
+fn close_pair(p: Vec<i32>) needs { Lx } { let _ = Lx.close(p[0]); let _ = Lx.close(p[1]) }
+
+fn set_limits() needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        write_file("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids")?
+        let _ = Lx.mkdir(cstr(CGROUP)?, 493)?
+        write_file("$CGROUP/memory.max", MEMORY_MAX)?
+        write_file("$CGROUP/memory.oom.group", "1")?
+        write_file("$CGROUP/pids.max", PIDS_MAX)?
+    }
+}
+
+/// Starts the container and returns once its first process exists.
+fn start_container(root: str, bundle: Bundle, env: Vec<str>) -> Running needs { Lx, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
+    set_limits()?
+    let up: Vec<i32> = [0, 0]
+    let down: Vec<i32> = [0, 0]
+    let _ = Lx.pipe(mut up)?
+    let _ = Lx.pipe(mut down)?
+    let keeper = Lx.fork()?
+    if keeper == 0 {
+        // Wait to be put under the limits, then step into new namespaces.
+        let at: str = "create namespaces"
+        let word: Vec<u8> = [0]
+        let code: i32 = 125
+        keep(root, bundle, env, up[1], down[0], mut word, mut at) catch {
+            std.os.Errno { code: e } => { std.sys.Stdio.eprintln("container: $at: errno $e") }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("container: $at: not valid") }
+        }
+        Lx.exit_now(code)
+    }
+    provide { std.mem.Arena } {
+        write_file("$CGROUP/cgroup.procs", "$keeper")?
+        write_all(down[1], b"1")?
+        let word: Vec<u8> = [0]
+        let _ = read_full(up[0], mut word)?
+        write_file("/proc/$keeper/uid_map", "0 $ID_SHIFT $ID_COUNT\n")?
+        write_file("/proc/$keeper/gid_map", "0 $ID_SHIFT $ID_COUNT\n")?
+        write_all(down[1], b"2")?
+        let pid: Vec<u8> = Vec.filled<u8>(4, 0)
+        let got = read_full(up[0], mut pid)?
+        close_pair(up)
+        close_pair(down)
+        if got != 4 { fail std.Malformed { at: 0 } }
+        let init = pid[0].to_i32() + pid[1].to_i32() * 256 + pid[2].to_i32() * 65536
+        Running { keeper: keeper, init: init }
+    }
+}
+
+/// Runs in the keeper: enters the namespaces, starts the first process and waits for it.
+fn keep(root: str, bundle: Bundle, env: Vec<str>, up: i32, down: i32, mut word: Vec<u8>, mut at: str)
+    needs { Lx, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
+    let _ = read_full(down, mut word)?
+    let _ = Lx.unshare(NEW_NAMESPACES)?
+    write_all(up, b"1")?
+    let _ = read_full(down, mut word)?
+    at = "become the container's root"
+    let _ = Lx.setresgid(0, 0, 0)?
+    let _ = Lx.setresuid(0, 0, 0)?
+    let _ = Lx.setgroups(0, .None)?
+    let init = Lx.fork()?
+    if init == 0 { inside(root, bundle, env, mut at)?; return }
+    write_all(up, [(init % 256).to_u8(), (init / 256 % 256).to_u8(), (init / 65536 % 256).to_u8(), 0u8])?
+    let _ = Lx.close(up)
+    let _ = Lx.close(down)
+    let status: Vec<i32> = [0]
+    let _ = Lx.waitpid(init, mut status, 0)?
+    Lx.exit_now(exit_code(status[0]))
+}

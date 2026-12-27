@@ -42,6 +42,7 @@ It fixes three problems:
 
 - Building images from a Dockerfile
 - A Docker-compatible API or `docker` command
+- Freezing a running VM and resuming it later. Apple's framework offers this, but [others found](https://encore.dev/blog/firecracker-apple-silicon) it needs a permission Apple doesn't give outside developers. A stopped workspace boots again instead.
 - Mounting Mac folders into containers
 - amd64 images, private registries, GPUs and Kubernetes
 - Local CI, and managing Node, Python or other runtimes
@@ -107,8 +108,11 @@ Each VM gets 2 CPUs and up to 1 GB of memory by default. `vm.cpus` and `vm.memor
 ### Images
 
 - Pull by tag or digest. A tag is resolved to a digest once and saved in `pulo.lock`, so every agent gets the same image.
-- Check the SHA-256 of every manifest and layer before using it.
-- Reject layer entries that would write outside the image folder, including through symlinks.
+- Always choose the image's Linux arm64 version, whatever the computer doing the download.
+- Check the SHA-256 of every manifest and layer before using it, both compressed and unpacked.
+- Apply the "delete this file" markers in layers, so files an image removed don't come back.
+- Unpack inside the VM, never on the Mac, and confined to the image folder so no path or symlink can lead out.
+- Write downloads and unpacked images under a temporary name and rename them when complete, so a crash never leaves half an image in use.
 - Support the image's entrypoint, command, environment, user, working folder and exposed ports.
 
 ### Seed disks
@@ -143,6 +147,7 @@ If Blood can't do something the engine needs, a small C file behind a Blood inte
 - **The VM from containers.** Containers lose all Linux capabilities except a short list, can't gain new privileges, and run behind a system-call filter with memory and process limits. There is no privileged mode.
 - **Your network.** Everything listens on `127.0.0.1` only.
 - **The control API.** Its socket is readable only by your user and is never available inside a container.
+- **The private channel into the VM.** The system-call filter stops containers from opening vsock connections, so they can't give the engine orders.
 - **You from an untrusted repo.** Commands in `pulo.yaml` don't run until you approve them with `pulo trust`. Changed commands need approval again.
 - **Your work.** Destroy refuses when there are uncommitted changes.
 
@@ -476,8 +481,8 @@ A README that opens with the demo and states the security limits, a signed and n
 | Layer | What it covers |
 | --- | --- |
 | Unit | Manifest rules, names, step order, port choice, image parsing |
-| Hostile input | Broken manifests, wrong digests, layers that try to escape their folder |
-| Isolation | From inside a container: reach another workspace, the Mac, the API socket or extra privileges |
+| Hostile input | Broken manifests, wrong digests, layers that try to escape their folder, downloads and unpacking cut off halfway |
+| Isolation | From inside a container: reach another workspace, the Mac, the API socket, the private channel or extra privileges |
 | Failure | Every step of create, reset and destroy failing, then a retry |
 | Crash | Kill the daemon, guest and VM during each operation |
 | End to end | A script that performs the demo |

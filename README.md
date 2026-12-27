@@ -26,13 +26,15 @@ blood test
 
 Name the folders: a bare `blood check` also reports seven helpers in Blood's own `objc` package, which Pulo doesn't use ([known issue](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/objc/README.md)).
 
-Building the Linux side also needs [uv](https://docs.astral.sh/uv/) and Docker or a compatible engine. They are only used to build Pulo, never to run it.
+Building the Linux side also needs [uv](https://docs.astral.sh/uv/) and Docker or a compatible engine. The Postgres test needs `psql`, `pgbench`, `jq` and Python 3. They are only used to build Pulo, never to run it.
 
 ```sh
 guest/kernel/build.sh    # builds the Linux kernel, once
-spike/boot/test.sh       # boots it with our own program inside
+tools/empty-disk.sh      # makes an empty Linux disk, once
+spike/boot/test.sh       # boots the kernel with our own program inside
+spike/postgres/test.sh   # runs real Postgres and tries to break out of its container
 ```
 
 ## Licence
 
-[MIT](LICENSE). The Linux kernel is a separate work under GPL-2.0. This repository contains only its settings and build script.
+[MIT](LICENSE). The list of allowed system calls comes from Docker's default profile, under Apache-2.0. The Linux kernel is a separate work under GPL-2.0. This repository contains only its settings and build script.

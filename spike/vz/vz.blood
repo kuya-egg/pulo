@@ -1,0 +1,293 @@
+/// One Linux VM. Apple runs its work, and calls us back, on a queue that belongs to the VM; every call
+/// into the VM must happen there too. Callbacks can't change our variables, so each writes an `Event`
+/// to a pipe. A program can therefore wait for the VM and for anything else with one `poll`.
+namespace vz
+
+/// An Apple object. `alloc` and `init*` return one we own and must `release`; every other call lends
+/// one that lives as long as the object it came from.
+@derive(Copy)
+@repr(transparent)
+struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+struct Queue { priv raw: u64 }
+
+pub extern service Vz {
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_class() -> objc.ObjcClass
+    @objc_class("NSMutableArray") fn array_class() -> objc.ObjcClass
+    @objc_class("NSFileHandle") fn file_class() -> objc.ObjcClass
+    @objc_class("VZLinuxBootLoader") fn loader_class() -> objc.ObjcClass
+    @objc_class("VZVirtualMachine") fn vm_class() -> objc.ObjcClass
+    @objc_class("VZVirtualMachineConfiguration") fn config_class() -> objc.ObjcClass
+    @objc_class("VZVirtioSocketDeviceConfiguration") fn socket_class() -> objc.ObjcClass
+    @objc_class("VZVirtioConsoleDeviceSerialPortConfiguration") fn serial_class() -> objc.ObjcClass
+    @objc_class("VZFileHandleSerialPortAttachment") fn attachment_class() -> objc.ObjcClass
+    @objc_class("VZDiskImageStorageDeviceAttachment") fn disk_class() -> objc.ObjcClass
+    @objc_class("VZVirtioBlockDeviceConfiguration") fn block_class() -> objc.ObjcClass
+    @objc_class("VZVirtioEntropyDeviceConfiguration") fn entropy_class() -> objc.ObjcClass
+
+    @objc("alloc") priv fn alloc(cls: objc.ObjcClass) -> Obj
+    @objc("init") priv fn init(o: Obj) -> Obj
+    @objc("initWithUTF8String:") priv fn init_text(o: Obj, text: std.ffi.CStr) -> Obj
+    @objc("initFileURLWithPath:") priv fn init_url(o: Obj, path: Obj) -> Obj
+    @objc("addObject:") priv fn add(list: Obj, item: Obj)
+    @objc("initWithFileDescriptor:") priv fn init_file(o: Obj, fd: i32) -> Obj
+    @objc("initWithFileHandleForReading:fileHandleForWriting:") priv fn init_attachment(o: Obj, input: Option<Obj>, output: Option<Obj>) -> Obj
+    @objc("setAttachment:") priv fn set_attachment(serial: Obj, attachment: Obj)
+    @objc("initWithURL:readOnly:error:") priv fn init_disk(o: Obj, url: Obj, read_only: bool, error: Option<std.ffi.Ptr<u8>>) -> Option<Obj>
+    @objc("initWithAttachment:") priv fn init_block(o: Obj, attachment: Obj) -> Obj
+
+    @objc("initWithKernelURL:") priv fn init_loader(o: Obj, kernel: Obj) -> Obj
+    @objc("setInitialRamdiskURL:") priv fn set_ramdisk(loader: Obj, url: Obj)
+    @objc("setCommandLine:") priv fn set_command_line(loader: Obj, text: Obj)
+
+    @objc("setBootLoader:") priv fn set_loader(config: Obj, loader: Obj)
+    @objc("setCPUCount:") priv fn set_cpus(config: Obj, n: u64)
+    @objc("setMemorySize:") priv fn set_memory(config: Obj, bytes: u64)
+    @objc("setSerialPorts:") priv fn set_serial(config: Obj, list: Obj)
+    @objc("setSocketDevices:") priv fn set_sockets(config: Obj, list: Obj)
+    @objc("setStorageDevices:") priv fn set_disks(config: Obj, list: Obj)
+    @objc("setEntropyDevices:") priv fn set_entropy(config: Obj, list: Obj)
+    @objc("validateWithError:") priv fn validate(config: Obj, error: Option<std.ffi.Ptr<u8>>) -> bool
+
+    @objc("initWithConfiguration:queue:") priv fn init_vm(o: Obj, config: Obj, queue: Queue) -> Obj
+    @objc("startWithCompletionHandler:") priv fn start(vm: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("stopWithCompletionHandler:") priv fn stop(vm: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("socketDevices") priv fn sockets(vm: Obj) -> Obj
+    @objc("firstObject") priv fn first(list: Obj) -> Obj
+    @objc("connectToPort:completionHandler:") priv fn connect(device: Obj, port: u32, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("fileDescriptor") priv fn descriptor(conn: Obj) -> i32
+    @objc("localizedDescription") priv fn describe(error: Obj) -> Obj
+    @objc("UTF8String") priv fn utf8(text: Obj) -> Option<str>
+
+    @objc_block("repeatable") priv fn on_done(f: (Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc_block("repeatable") priv fn on_connect(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("repeatable") priv fn work(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+
+    priv fn queue_create(label: std.ffi.CStr, attr: Option<std.ffi.Ptr<u8>>) -> Queue = "dispatch_queue_create"
+    priv fn queue_sync(queue: Queue, work: objc.ObjcBlock<fn() -> ()>) = "dispatch_sync"
+    priv fn queue_release(queue: Queue) = "dispatch_release"
+    priv fn release(o: Obj) = "objc_release"
+    priv fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup"
+    priv fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    priv fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn close(fd: i32) -> i32 = "close"
+}
+
+pub struct Failed { pub why: str }
+
+pub struct Disk { pub path: str, pub read_only: bool }
+
+pub struct Config {
+    pub kernel: str
+    pub initramfs: str
+    pub disks: Vec<Disk> = []
+    pub cpus: u64 = 1
+    pub memory_mb: u64 = 256
+    /// Where the Linux console goes: a file descriptor such as 2 for stderr.
+    pub console: i32 = 2
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Started
+    StartFailed
+    /// A connection asked for with this tag is open; the descriptor is ours to close.
+    Connected { tag: u32, fd: i32 }
+    /// Nothing is listening on that port, or not yet.
+    Refused { tag: u32 }
+    Stopped
+}
+
+pub linear struct Vm {
+    priv vm: Obj
+    priv queue: Queue
+    priv news_in: i32
+    priv news_out: i32
+}
+
+fn text(s: str) -> Obj needs { Vz } fails { Failed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => { fail Failed { why: "text contains a NUL" } } }
+        Vz.init_text(Vz.alloc(Vz.string_class()), c)
+    }
+}
+
+fn file_url(path: str) -> Obj needs { Vz } fails { Failed } {
+    let p = text(path)?
+    defer Vz.release(p)
+    Vz.init_url(Vz.alloc(Vz.url_class()), p)
+}
+
+fn new_array() -> Obj needs { Vz } { Vz.init(Vz.alloc(Vz.array_class())) }
+
+/// Adds `item` to `list`, which keeps it alive from then on.
+fn give(list: Obj, item: Obj) needs { Vz } { Vz.add(list, item); Vz.release(item) }
+
+fn console(fd: i32) -> Obj needs { Vz } {
+    let file = Vz.init_file(Vz.alloc(Vz.file_class()), fd)
+    defer Vz.release(file)
+    let attachment = Vz.init_attachment(Vz.alloc(Vz.attachment_class()), .None, .Some(file))
+    defer Vz.release(attachment)
+    let serial = Vz.init(Vz.alloc(Vz.serial_class()))
+    Vz.set_attachment(serial, attachment)
+    serial
+}
+
+fn boot_loader(c: Config) -> Obj needs { Vz } fails { Failed } {
+    let kernel = file_url(c.kernel)?
+    defer Vz.release(kernel)
+    let ramdisk = file_url(c.initramfs)?
+    defer Vz.release(ramdisk)
+    let line = text("console=hvc0 quiet panic=-1")?
+    defer Vz.release(line)
+    let loader = Vz.init_loader(Vz.alloc(Vz.loader_class()), kernel)
+    Vz.set_ramdisk(loader, ramdisk)
+    Vz.set_command_line(loader, line)
+    loader
+}
+
+fn block_device(d: Disk) -> Obj needs { Vz } fails { Failed } {
+    let url = file_url(d.path)?
+    defer Vz.release(url)
+    let .Some(image) = Vz.init_disk(Vz.alloc(Vz.disk_class()), url, d.read_only, .None) else {
+        fail Failed { why: "can't open the disk ${d.path}" }
+    }
+    defer Vz.release(image)
+    Vz.init_block(Vz.alloc(Vz.block_class()), image)
+}
+
+fn configuration(c: Config) -> Obj needs { Vz } fails { Failed } {
+    let config = Vz.init(Vz.alloc(Vz.config_class()))
+    errdefer Vz.release(config)
+    let loader = boot_loader(c)?
+    defer Vz.release(loader)
+    Vz.set_loader(config, loader)
+    Vz.set_cpus(config, c.cpus)
+    Vz.set_memory(config, c.memory_mb * 1048576)
+    let serials = new_array()
+    defer Vz.release(serials)
+    give(serials, console(c.console))
+    Vz.set_serial(config, serials)
+    let sockets = new_array()
+    defer Vz.release(sockets)
+    give(sockets, Vz.init(Vz.alloc(Vz.socket_class())))
+    Vz.set_sockets(config, sockets)
+    let entropy = new_array()
+    defer Vz.release(entropy)
+    give(entropy, Vz.init(Vz.alloc(Vz.entropy_class())))
+    Vz.set_entropy(config, entropy)
+    let disks = new_array()
+    defer Vz.release(disks)
+    for d in c.disks { give(disks, block_device(d)?) }
+    Vz.set_disks(config, disks)
+    if !Vz.validate(config, .None) {
+        fail Failed { why: "macOS refused the VM settings; is the program signed with the virtualization entitlement?" }
+    }
+    config
+}
+
+pub fn Vm.open(c: Config) -> Vm needs { Vz } fails { Failed } {
+    let config = configuration(c)?
+    defer Vz.release(config)
+    let ends: Vec<i32> = [0, 0]
+    let _ = Vz.pipe(mut ends) catch { std.os.Errno { code } => { fail Failed { why: "pipe: errno $code" } } }
+    let queue = Vz.queue_create(c"pulo.vm", .None)
+    let vm = Vz.init_vm(Vz.alloc(Vz.vm_class()), config, queue)
+    Vm { vm: vm, queue: queue, news_in: ends[0], news_out: ends[1] }
+}
+
+/// The descriptor that becomes readable when `next_event` has something to return.
+pub fn Vm.events_fd(m: Vm) -> i32 { m.news_in }
+
+/// Events cross the pipe as `[kind, tag, fd]`, small enough to arrive whole.
+fn send(out: i32, kind: u8, tag: u32, fd: i32) needs { Vz } {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(kind)
+    b.push_u32_le(tag)
+    b.push_u32_le(fd.to_u32())
+    let _ = Vz.write(out, b.view_of()) catch { std.os.Errno { .. } => 0i64 }
+}
+
+fn read_u32(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() + b[at + 1].to_u32() * 256 + b[at + 2].to_u32() * 65536 + b[at + 3].to_u32() * 16777216
+}
+
+/// Waits for the next event.
+pub fn Vm.next_event(m: Vm) -> Event needs { Vz } fails { Failed } {
+    let b: Vec<u8> = Vec.filled<u8>(9, 0)
+    let n = Vz.read(m.news_in, mut b) catch { std.os.Errno { code } => { fail Failed { why: "VM events: errno $code" } } }
+    if n != 9 { fail Failed { why: "VM events: cut short" } }
+    let tag = read_u32(b, 1)
+    match b[0] {
+        1 => .Started
+        2 => .StartFailed
+        3 => .Connected { tag: tag, fd: read_u32(b, 5).to_i32() }
+        4 => .Refused { tag: tag }
+        _ => .Stopped
+    }
+}
+
+/// Starts the VM; `Started` or `StartFailed` follows.
+pub fn Vm.start(m: Vm) needs { Vz, std.sys.Stdio, objc.BlockRuntime } {
+    let vm = m.vm
+    let out = m.news_out
+    let work = Vz.work() {
+        let done = Vz.on_done() { error =>
+            if error is .Some(e) {
+                std.sys.Stdio.eprintln("macOS: ${Vz.utf8(Vz.describe(e)) ?? "unknown error"}")
+                send(out, 2, 0, 0)
+            } else {
+                send(out, 1, 0, 0)
+            }
+        }
+        Vz.start(vm, done)
+        objc.block_release(move done)
+    }
+    Vz.queue_sync(m.queue, work)
+    objc.block_release(move work)
+}
+
+/// Asks for a connection to `port` inside the VM; `Connected` or `Refused` follows with `tag`.
+pub fn Vm.connect(m: Vm, port: u32, tag: u32) needs { Vz, objc.BlockRuntime } {
+    let vm = m.vm
+    let out = m.news_out
+    let work = Vz.work() {
+        let done = Vz.on_connect() { conn, _error =>
+            // Apple closes its descriptor along with the connection object, so keep a copy.
+            let fd = if conn is .Some(c) { Vz.dup(Vz.descriptor(c)) catch { std.os.Errno { .. } => -1i32 } } else { -1i32 }
+            if fd >= 0 { send(out, 3, tag, fd) } else { send(out, 4, tag, 0) }
+        }
+        Vz.connect(Vz.first(Vz.sockets(vm)), port, done)
+        objc.block_release(move done)
+    }
+    Vz.queue_sync(m.queue, work)
+    objc.block_release(move work)
+}
+
+/// Turns the VM's power off without asking Linux first; `Stopped` follows.
+pub fn Vm.power_off(m: Vm) needs { Vz, objc.BlockRuntime } {
+    let vm = m.vm
+    let out = m.news_out
+    let work = Vz.work() {
+        let done = Vz.on_done() { _error => send(out, 5, 0, 0) }
+        Vz.stop(vm, done)
+        objc.block_release(move done)
+    }
+    Vz.queue_sync(m.queue, work)
+    objc.block_release(move work)
+}
+
+/// Lets go of the VM. The object must be released on its own queue, and it stops if still running.
+pub fn Vm.close(move m: Vm) needs { Vz, objc.BlockRuntime } {
+    let Vm { vm, queue, news_in, news_out } = m
+    let work = Vz.work() { Vz.release(vm) }
+    Vz.queue_sync(queue, work)
+    objc.block_release(move work)
+    Vz.queue_release(queue)
+    let _ = Vz.close(news_in)
+    let _ = Vz.close(news_out)
+}

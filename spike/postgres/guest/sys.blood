@@ -1,0 +1,121 @@
+/// The Linux calls the guest needs. Blood's `std` has no containers support, so they are bound here.
+namespace run_guest
+
+@repr(C) @derive(Copy)
+struct VsockAddr { family: u16, reserved: u16, port: u32, cid: u32, flags: u8, zero_a: u8, zero_b: u16 }
+
+@repr(C) @derive(Copy)
+struct InetAddr { family: u16, port_be: u16, addr_be: u32, zero: u64 }
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// `struct ifreq`, as far as setting an interface's flags needs it.
+@repr(C) @derive(Copy)
+struct IfReq { name: [u8; 16], flags: i16, zero_a: i16, zero_b: i32, zero_c: u64, zero_d: u64 }
+
+@repr(C) @derive(Copy)
+struct CapHeader { version: u32, pid: i32 }
+
+@repr(C) @derive(Copy)
+struct CapData { eff_lo: u32, perm_lo: u32, inh_lo: u32, eff_hi: u32, perm_hi: u32, inh_hi: u32 }
+
+@repr(C) @derive(Copy)
+struct TimeSpec { sec: i64, nsec: i64 }
+
+/// One instruction of a system-call filter.
+@repr(C) @derive(Copy)
+struct Insn { code: u16, yes: u8, no: u8, k: u32 }
+
+@repr(C) @derive(Copy)
+struct Filter { len: u16, code: std.ffi.Ptr<Insn> }
+
+extern service Lx {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn bind_vsock(fd: i32, addr: VsockAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn capset(header: CapHeader, data: CapData) -> i32 fails { std.os.Errno } = "capset"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn chroot(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chroot"
+    fn clock_settime(clock: i32, to: TimeSpec) -> i32 fails { std.os.Errno } = "clock_settime"
+    fn close(fd: i32) -> i32 = "close"
+    fn connect(fd: i32, addr: InetAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn exit_now(code: i32) = "_exit"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn getpid() -> i32 = "getpid"
+    fn ioctl_if(fd: i32, request: u64, req: IfReq) -> i32 fails { std.os.Errno } = "ioctl"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown"
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    /// `memmove` of nothing: C hands back the buffer's address, which a filter must contain.
+    fn address_of(@ptr mut code: [Insn], @ptr same: [u8], zero: u64) -> std.ffi.Ptr<Insn> = "memmove"
+    fn lseek(fd: i32, offset: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: Option<std.ffi.CStr>, flags: u64, data: Option<std.ffi.CStr>) -> i32 fails { std.os.Errno } = "mount"
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn pivot_root(new_root: std.ffi.CStr, put_old: std.ffi.CStr) -> i32 fails { std.os.Errno } = "pivot_root"
+    fn poll(@ptr mut fds: [PollFd], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn reboot(command: i32) -> i32 fails { std.os.Errno } = "reboot"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
+    fn setgroups(count: u64, groups: Option<std.ffi.Ptr<u32>>) -> i32 fails { std.os.Errno } = "setgroups"
+    fn setresgid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } = "setresgid"
+    fn setresuid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } = "setresuid"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn symlink(target: std.ffi.CStr, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn sync() = "sync"
+    fn syscall_filter(number: i64, op: u64, flags: u64, filter: Filter) -> i64 fails { std.os.Errno } = "syscall"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn umount(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+const ENOENT: i32 = 2
+const EEXIST: i32 = 17
+const EINTR: i32 = 4
+
+fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } { std.ffi.CStr.from_str(s)? }
+
+fn write_all(fd: i32, bytes: [u8]) needs { Lx } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Lx.write(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        at += n.to_u64()
+    }
+}
+
+/// Reads until `into` is full or the input ends; returns how much arrived.
+fn read_full(fd: i32, mut into: [u8]) -> u64 needs { Lx } fails { std.os.Errno } {
+    let at: u64 = 0
+    let size = into.len()
+    while at < size {
+        let n = Lx.read(fd, mut into[at..size]) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if n == 0 { break }
+        at += n.to_u64()
+    }
+    at
+}
+
+fn write_file(path: str, text: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let fd = Lx.open(cstr(path)?, 1, 0)?
+    defer { let _ = Lx.close(fd) }
+    write_all(fd, std.bytes.of_str(text))?
+}

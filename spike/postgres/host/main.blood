@@ -1,0 +1,175 @@
+/// run_host KERNEL INITRAMFS BUNDLE DISK LOCAL_PORT CONTAINER_PORT [KEY=VALUE]...
+///
+/// Prints what the guest reports. Stops the container cleanly when its input ends.
+namespace run_host
+
+const CONTROL_PORT: u32 = 1024
+const TUNNEL_PORT: u32 = 1025
+const CONTROL_TAG: u32 = 0xFFFFFFFF
+/// Each connection uses two descriptors, and macOS gives a program 256 by default.
+const MAX_CONNECTIONS: u64 = 100
+const BOOT_NS: u64 = 10_000_000_000
+
+@derive(std.Json)
+struct Order { env: Vec<str>, port: u16, now_ns: i64 }
+
+struct Args { kernel: str, initramfs: str, bundle: str, disk: str, local: u16, inner: u16, env: Vec<str> }
+
+fn parse_port(s: str) -> u16 fails { std.Malformed } {
+    let n = std.num.parse_u64(s) catch { std.Overflow { .. } => { fail std.Malformed { at: 0 } }, _ => ? }
+    if n == 0 || n > 65535 { fail std.Malformed { at: 0 } }
+    n.to_u16()
+}
+
+fn parse_args(a: Vec<str>) -> Args fails { std.Malformed } {
+    if a.len() < 6 { fail std.Malformed { at: 0 } }
+    let env: Vec<str> = []
+    for i in 6..a.len() {
+        if !a[i].contains("=") { fail std.Malformed { at: i } }
+        env.push(a[i].clone())
+    }
+    Args {
+        kernel: a[0].clone(), initramfs: a[1].clone(), bundle: a[2].clone(), disk: a[3].clone(),
+        local: parse_port(a[4])?, inner: parse_port(a[5])?, env: move env,
+    }
+}
+
+/// Shows what the VM has written to its console so far.
+fn show_console(fd: i32) needs { Posix, std.sys.Stdio } {
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let n = Posix.read(fd, mut part) catch { std.os.Errno { .. } => 0i64 }
+    if n > 0 {
+        let text = plain(part[0..n.to_u64()])
+        std.sys.Stdio.eprintln(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { move text })
+    }
+}
+
+/// Runs until the guest says it has finished. Returns whether it finished as asked.
+fn run(a: Args) -> bool
+    needs { vz.Vz, Posix, std.os.Libc, std.sys.Clock, std.sys.Stdio, objc.BlockRuntime }
+    fails { vz.Failed, std.os.Errno, std.sys.IoError } {
+    // Before the VM starts, so a port already in use is reported straight away.
+    let listener = listen_local(a.local)?
+    defer { let _ = Posix.close(listener) }
+    let console: Vec<i32> = [0, 0]
+    let _ = Posix.pipe(mut console)?
+    std.os.fcntl_nonblocking(console[0], true)?
+    defer { show_console(console[0]); let _ = Posix.close(console[0]); let _ = Posix.close(console[1]) }
+    let vm = vz.Vm.open(vz.Config {
+        kernel: a.kernel.clone(), initramfs: a.initramfs.clone(), cpus: 2, memory_mb: 1024, console: console[1],
+        disks: [vz.Disk { path: a.bundle.clone(), read_only: true }, vz.Disk { path: a.disk.clone(), read_only: false }],
+    })?
+    defer vz.Vm.close(move vm)
+    let begin = std.perf.now_ns()
+    vz.Vm.start(vm)
+
+    let control: i32 = -1
+    let started = false
+    let input_open = true
+    let said = std.bytes.Bytes.new()
+    let pairs: Vec<Pair> = []
+    let waiting: Map<u32, i32> = Map.new<u32, i32>()
+    let next_tag: u32 = 0
+    let part: Vec<u8> = Vec.filled<u8>(4096, 0)
+
+    while true {
+        let fds: Vec<PollFd> = [
+            PollFd { fd: vz.Vm.events_fd(vm), events: 1, revents: 0 },
+            PollFd { fd: control, events: 1, revents: 0 },
+            PollFd { fd: if started && pairs.len() + waiting.len() < MAX_CONNECTIONS { listener } else { -1 }, events: 1, revents: 0 },
+            PollFd { fd: if started && input_open { 0 } else { -1 }, events: 1, revents: 0 },
+            PollFd { fd: console[0], events: 1, revents: 0 },
+        ]
+        for p in pairs { fds.push(interest(p.out, p.back)); fds.push(interest(p.back, p.out)) }
+        let count = fds.len().to_u32()
+        let _ = Posix.poll(mut fds, count, 1000)?
+
+        if control < 0 && std.perf.now_ns() - begin > BOOT_NS { fail vz.Failed { why: "the VM did not answer" } }
+        if fds[0].revents != 0 {
+            match vz.Vm.next_event(vm)? {
+                .Started => vz.Vm.connect(vm, CONTROL_PORT, CONTROL_TAG)
+                .Connected { tag, fd } => {
+                    if tag == CONTROL_TAG {
+                        control = fd
+                        let order = Order { env: a.env.clone(), port: a.inner, now_ns: std.sys.Clock.wall().ns }
+                        let _ = Posix.write(control, std.bytes.of_str("${std.json.encode(order)}\n"))?
+                    } else if waiting.remove(tag) is .Some(local) {
+                        let _ = try std.os.fcntl_nonblocking(fd, true)
+                        pairs.push(new_pair(local, fd))
+                    }
+                }
+                .Refused { tag } => {
+                    if tag == CONTROL_TAG {
+                        std.time.sleep(std.time.millis(2))
+                        vz.Vm.connect(vm, CONTROL_PORT, CONTROL_TAG)
+                    } else if waiting.remove(tag) is .Some(local) { let _ = Posix.close(local) }
+                }
+                _ => { fail vz.Failed { why: "macOS could not start the VM" } }
+            }
+        }
+        if fds[1].revents != 0 {
+            let n = Posix.read(control, mut part)?.to_u64()
+            if n == 0 { fail vz.Failed { why: "the VM stopped unexpectedly" } }
+            said.push_bytes(part[0..n])
+            while true {
+                let text = std.text.from_utf8_slice(said.view_of()) catch { std.Malformed { .. } => { break } }
+                let end = text.find("\n") catch { NotFound { .. } => { break } }
+                let line = text[0..end].clone()
+                let rest = text[end + 1..text.len()].clone()
+                said.clear()
+                said.push_str(rest)
+                std.sys.Stdio.write_out("${plain(std.bytes.of_str(line))} (${(std.perf.now_ns() - begin) / 1_000_000} ms)\n")?
+                if line == "started" { started = true }
+                if line == "stopped" { return true }
+                if line.starts_with("exited") || line.starts_with("failed") { return false }
+            }
+        }
+        if fds[2].revents != 0 {
+            // One connection going wrong must never take the VM down with it.
+            let local = Posix.accept(listener, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+            if local >= 0 {
+                let _ = try std.os.fcntl_nonblocking(local, true)
+                waiting.insert(next_tag, local)
+                vz.Vm.connect(vm, TUNNEL_PORT, next_tag)
+                next_tag = (next_tag + 1) % CONTROL_TAG
+            }
+        }
+        if fds[3].revents != 0 && Posix.read(0, mut part)? <= 0 {
+            input_open = false
+            let _ = Posix.write(control, b"stop\n")?
+        }
+        if fds[4].revents != 0 { show_console(console[0]) }
+        // Only the pairs that were waited on; new ones have their turn in the next round.
+        let known = (fds.len() - 5) / 2
+        let i = known
+        while i > 0 {
+            i -= 1
+            if fds[5 + i * 2].revents == 0 && fds[6 + i * 2].revents == 0 { continue }
+            let ok = move_bytes(mut pairs[i].out) && move_bytes(mut pairs[i].back)
+            if !ok || finished(pairs[i]) { close_pair(pairs[i]); let _ = try pairs.swap_remove(i) }
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, vz.Vz, Posix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let args = parse_args(std.os.args()) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("usage: run_host KERNEL INITRAMFS BUNDLE DISK LOCAL_PORT CONTAINER_PORT [KEY=VALUE]...")
+                return 2
+            }
+        }
+        // A client that hangs up mid-write is normal, not a reason to die.
+        let _ = Posix.signal(13, 1)
+        let ok = run(args) catch {
+            vz.Failed { why } => { std.sys.Stdio.eprintln("run failed: $why"); return 1 }
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln(if code == 48 { "run failed: port ${args.local} is already in use" } else { "run failed: errno $code" })
+                return 1
+            }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("run failed: could not write to the output"); return 1 }
+        }
+        if ok { 0 } else { 1 }
+    }
+}
