@@ -10,7 +10,7 @@
 | 6 | Memory | **Pass**, with one part estimated |
 | 7 | Window | **Pass**, but it uses more memory than we want |
 | 8 | Processes | **Pass** |
-| 9 | Plumbing | **Pass**, except that Claude Code using the tools by itself still has to be seen |
+| 9 | Plumbing | **Pass** |
 
 ## 1. Boot
 
@@ -178,9 +178,9 @@ How it works:
 | JSON over a private socket | Ten connected clients are all answered. Only your user can open the socket or its folder. |
 | Records in SQLite, written by Blood's own `bsqlite` | The daemon was killed 12 times while saving. Apple's `sqlite3` found the file healthy every time, and none of the programs it had started (50–62 per run) was lost. |
 | MCP server | All 16 checks in `spike/mcp/test.py` pass, and `with_daemon.py` runs it with the real daemon |
-| Claude Code | Connects and lists the five tools. It hasn't used them by itself yet, because the login on the test Mac had expired. |
+| Claude Code | Asked in plain words, it started a server with `run` and confirmed its port with `ports`. After it finished, Pulo stopped the server. |
 
-To finish the last one, sign in with `claude auth login` and run `spike/mcp/with_daemon.py --claude`.
+To see the last one yourself, sign in to Claude Code and run `spike/mcp/with_daemon.py --claude`. It makes one short request with your account.
 
 ### Known gaps
 
