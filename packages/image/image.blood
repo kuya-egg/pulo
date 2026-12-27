@@ -1,0 +1,174 @@
+/// Pulls container images into a store and hands out each as one raw-disk "bundle" file.
+///
+/// A `main` that calls `image.ensure` provides all it needs with:
+///
+///     provide {
+///         std.sys.Host, std.os.Libc, image.Ns, image.Posix, image.Cc,
+///         objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
+///     }
+///
+/// Its package needs `objc` as a dependency of its own, and `allow_ffi` on both.
+///
+/// The store holds `blobs/<hex>`, `bundles/<hex>.bundle`, `refs.json` (reference -> digest)
+/// and `refs.json.lock`. Any number of processes may use it at once.
+namespace image
+
+pub struct Meta {
+    pub image: str
+    pub digest: str
+    pub entrypoint: Vec<str>
+    pub cmd: Vec<str>
+    pub env: Vec<str>
+    pub user: str
+    pub workdir: str
+    pub stop_signal: str
+    pub ports: Vec<u16>
+    pub volumes: Vec<str>
+}
+
+pub struct Ready { pub path: str, pub meta: Meta }
+
+pub struct Failed { pub why: str }
+
+/// Uses what is in `store` when the reference was pulled before, else pulls it. `fresh` always asks the registry.
+pub fn ensure(reference: str, store: str, fresh: bool) -> Ready
+    needs { Ns, Posix, Cc, std.sys.Fs, std.os.Libc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool }
+    fails { Failed } {
+    let want = parse_ref(reference)?
+    let name = want.canonical()
+    if !fresh {
+        if read_refs(store)?.lookup(name) is .Some(digest) {
+            if find_bundle(store, digest)? is .Some(header) { return ready(store, name, move header) }
+        }
+    }
+    let digest = download(want, store)?
+    remember(store, name, digest)?
+    let .Some(header) = find_bundle(store, digest)? else {
+        fail failed("the bundle for $name is damaged; delete ${bundle_path(store, digest)} and try again")
+    }
+    ready(store, name, move header)
+}
+
+fn ready(store: str, name: str, move header: Header) -> Ready {
+    Ready {
+        path: bundle_path(store, header.digest),
+        meta: Meta {
+            // The bundle may have been built under another name for the same image.
+            image: name.clone(),
+            digest: header.digest.clone(),
+            entrypoint: header.entrypoint.clone(),
+            cmd: header.cmd.clone(),
+            env: header.env.clone(),
+            user: header.user.clone(),
+            workdir: header.workdir.clone(),
+            stop_signal: header.stop_signal.clone(),
+            ports: header.ports.clone(),
+            volumes: header.volumes.clone(),
+        },
+    }
+}
+
+fn store_dir(store: str, name: str) -> str { "${store}/${name}" }
+
+/// `digest` must be a checked `sha256:<hex>`.
+fn bundle_path(store: str, digest: str) -> str { "${store}/bundles/${digest[7..71]}.bundle" }
+
+/// The header of the digest's bundle, if the store has a whole one in the current version.
+fn find_bundle(store: str, digest: str) -> Option<Header> needs { std.sys.Fs } fails { Failed } {
+    if !is_sha256(digest) { return .None }
+    let path = bundle_path(store, digest)
+    let found = try std.sys.Fs.lstat(path)
+    let stat = match found {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail io_error("read", e)
+        }
+    }
+    if stat.len < HEADER_LEN { return .None }
+    let fd = open_read(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let block = std.sys.Fs.read_exact_at(fd, 0, HEADER_LEN) catch { e => { fail io_error("read", e) } }
+    let used: u64 = 0
+    while used < block.len() && block[used] != 0 { used = used + 1 }
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(block[0..used])
+    let json = text.to_str() ?? ""
+    let decoded = try std.json.decode<Header>(json)
+    let .Ok(header) = move decoded else { return .None }
+    if header.version != 2 || header.digest != digest { return .None }
+    let end: u64 = HEADER_LEN
+    if header.layers.len() > 0 {
+        let last = header.layers[header.layers.len() - 1]
+        // A cut-off file has lost bytes its own header points at.
+        if last.offset > stat.len || last.size > stat.len { return .None }
+        end = last.offset + last.size + padding(last.size)
+    }
+    if stat.len != end { return .None }
+    .Some(header)
+}
+
+fn read_refs(store: str) -> Map<str, str> needs { std.sys.Fs } fails { Failed } {
+    let path: str = "${store}/refs.json"
+    let found = try std.sys.Fs.read_regular_bounded(path, MAX_DOC)
+    let body = match move found {
+        .Ok(b) => b
+        .Err(e) => {
+            if e.kind is .NotFound { return Map.new<str, str>() }
+            fail io_error("read", e)
+        }
+    }
+    try { decode_refs(body.view_of())? } catch {
+        std.json.Bad { .. } => { fail failed("$path is damaged; delete it and pull again") }
+    }
+}
+
+fn decode_refs(json: [u8]) -> Map<str, str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let out = Map.new<str, str>()
+    for name in keys_of(root)? { out.insert(name.clone(), root.field(name)?.as_str()?) }
+    out
+}
+
+/// Records that `name` is `digest`, keeping what other processes record at the same time.
+fn remember(store: str, name: str, digest: str) needs { std.sys.Fs } fails { Failed } {
+    let path: str = "${store}/refs.json"
+    let lock = std.sys.Fs.lock_path(path) catch { e => { fail io_error("lock", e) } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refs = read_refs(store)?
+    refs.insert(name.clone(), digest.clone())
+    let json = std.json.encode(refs)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(json)) catch { e => { fail io_error("write", e) } }
+}
+
+test "a known reference needs only the store" {
+    provide {
+        std.sys.Host, std.os.Libc, Ns, Posix, Cc, objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime,
+        objc.DarwinAutoreleasePool,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("image-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store: str = dir.path().clone()
+        let hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let digest: str = "sha256:$hex"
+        std.sys.Fs.make_dir_all(store_dir(store, "bundles"))?
+        let block = header_block(Header {
+            version: 2, image: "docker.io/library/other:1", digest: digest.clone(), layers: [],
+            entrypoint: ["e"], cmd: [], env: [], user: "", workdir: "/", stop_signal: "",
+            ports: [80], volumes: ["/data"],
+        })?
+        std.sys.Fs.write(bundle_path(store, digest), block)?
+        remember(store, "docker.io/library/alpine:latest", digest)?
+        remember(store, "ghcr.io/a/b:1", digest)?
+
+        let got = ensure("alpine", store, false)?
+        assert got.path == "$store/bundles/$hex.bundle"
+        assert got.meta.image == "docker.io/library/alpine:latest" && got.meta.digest == digest
+        assert got.meta.ports[0] == 80 && got.meta.volumes[0] == "/data" && got.meta.entrypoint[0] == "e"
+        assert read_refs(store)?.len() == 2
+
+        // A bundle of an old version or with missing bytes is not used.
+        std.sys.Fs.write(bundle_path(store, digest), block[0..100].to_vec())?
+        assert find_bundle(store, digest)?.is_none()
+    }
+}

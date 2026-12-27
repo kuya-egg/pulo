@@ -1,0 +1,122 @@
+/// Gets a box ready from its folder and runs it.
+namespace engine
+
+struct Failed { why: str }
+
+/// Holds the box for one engine. The `pulo` command takes a shared lock for an instant to see
+/// whether an engine is alive, so try again before giving up.
+fn lock(dir: str) -> i32 needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let fd = std.sys.Fs.open("$dir/box.json", .Read)?
+    for _ in 0..50 {
+        match try std.os.flock(fd, .ExclusiveNonBlocking) {
+            .Ok(_) => {
+                // While we waited, the box may have been removed and another made in its place.
+                let ours = fd.fstat() catch { std.os.Errno { .. } => { break } }
+                let now = std.os.lstat("$dir/box.json") catch { std.os.Errno { .. } => { break } }
+                if std.sys.stat_ino(now) != std.sys.stat_ino(ours) { break }
+                return std.os.into_raw(move fd)
+            }
+            .Err(_) => {}
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    std.os.close_quiet(move fd)
+    fail Failed { why: "this box is already running, or was removed" }
+}
+
+/// Everything that can be checked before a VM exists.
+fn prepare(dir: str) -> Box needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let text = std.sys.Fs.read_text("$dir/box.json") catch { std.Malformed { .. } => { fail Failed { why: "box.json is not text" } }, _ => ? }
+    let spec = std.json.decode<Spec>(text) catch { std.json.Bad { .. } => { fail Failed { why: "box.json is damaged; remove the box with 'pulo rm'" } } }
+    let found = disks(spec.services) catch { std.Malformed { .. } => { fail Failed { why: "a box can use at most $MAX_IMAGES images" } } }
+    let _ = lock(dir)? // held until the engine exits
+    allow_descriptors()
+    // A client that hangs up mid-write is normal, not a reason to die.
+    let _ = Posix.signal(13, 1)
+
+    // Before the VM starts, so a port already in use is reported straight away.
+    let listeners: Vec<Listener> = []
+    let logs: Vec<Log> = []
+    for i in 0..spec.services.len() {
+        if !is_name(spec.services[i].name) { fail Failed { why: "box.json has a service name that is not allowed" } }
+        for p in spec.services[i].ports {
+            let fd = listen_local(p.host) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EADDRINUSE { fail Failed { why: "port ${p.host} is already in use; stop the program using it, then 'pulo start ${spec.name}'" } }
+                    fail Failed { why: "could not listen on port ${p.host}: errno $code" }
+                }
+            }
+            listeners.push(Listener { fd: fd, service: i.to_u16(), port: p.container })
+        }
+        let log = Log { path: "$dir/logs/${spec.services[i].name}.log" }
+        log.open()?
+        logs.push(move log)
+    }
+    let console_log = Log { path: "$dir/logs/console.log" }
+    console_log.open()?
+    let _ = try std.sys.Fs.remove("$dir/engine.sock")
+    let socket = std.os.unix_listen_with_mode("$dir/engine.sock", 16, 384) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENAMETOOLONG { fail Failed { why: "the path to PULO_HOME is too long for a socket; use a shorter one" } }
+            fail Failed { why: "could not make engine.sock: errno $code" }
+        }
+    }
+    let status = starting(spec)
+    Box {
+        order_services: move spec, devices: found.devices.clone(), status: move status, socket: std.os.into_raw(move socket),
+        listeners: move listeners, console: -1, console_log: move console_log, console_lines: Lines.new(),
+        logs: move logs, said: Lines.new(), waiting: Map.new<u32, Pending>(),
+    }
+}
+
+/// A pipe for the VM's console: what we read, and what the VM writes.
+fn console_pipe(mut b: Box) -> i32 needs { Posix, std.os.Libc } fails { std.os.Errno } {
+    let ends: Vec<i32> = [0, 0]
+    let _ = Posix.pipe(mut ends)?
+    std.os.fcntl_nonblocking(ends[0], true)?
+    b.console = ends[0]
+    ends[1]
+}
+
+fn vm_config(dir: str, lib: str, b: Box, console: i32) -> vz.Config needs { std.sys.Fs } fails { Failed } {
+    let spec = b.order_services
+    let found = disks(spec.services) catch { std.Malformed { .. } => { fail Failed { why: "too many images" } } }
+    let disk_list: Vec<vz.Disk> = [vz.Disk { path: "$dir/disk", read_only: false }]
+    for digest in found.digests {
+        let .Some(hex) = digest_hex(digest) else { fail Failed { why: "box.json has a damaged image digest" } }
+        // The box folder is `<home>/boxes/<box>`.
+        let bundle = "$dir/../../images/bundles/$hex.bundle"
+        if !(std.sys.Fs.exists(bundle) ?? false) { fail Failed { why: "an image of this box is gone; pull it again with 'pulo pull IMAGE@$digest'" } }
+        disk_list.push(vz.Disk { path: move bundle, read_only: true })
+    }
+    vz.Config {
+        kernel: "$lib/Image", initramfs: "$lib/init.cpio", cpus: spec.cpus, memory_mb: spec.memory_mb, console: console,
+        disks: move disk_list,
+    }
+}
+
+fn boot(dir: str, lib: str) -> bool
+    needs { vz.Vz, Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, objc.BlockRuntime }
+    fails { Failed, vz.Failed, std.sys.IoError, std.os.Errno } {
+    let b = prepare(dir)?
+    defer { let _ = try std.sys.Fs.remove("$dir/engine.sock") }
+    let console = console_pipe(mut b)?
+    let vm = vz.Vm.open(vm_config(dir, lib, b, console)?)?
+    defer vz.Vm.close(move vm)
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) { b.signals = fd.raw_fd() }
+    provide { Virtual(vm) } { serve(mut b) }
+}
+
+/// `pulo engine DIR`: runs the box in `dir` with the kernel and guest found in `lib`, until told to
+/// stop. Returns the exit code; errors go to the output.
+pub fn run(dir: str, lib: str) -> u8 needs { vz.Vz, Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, objc.BlockRuntime } {
+    let ok = boot(dir, lib) catch {
+        Failed { why } => { note("error: $why"); false }
+        vz.Failed { why } => { note("error: $why"); false }
+        std.sys.IoError { path, kind } => { note("error: could not use $path: ${kind.message()}"); false }
+        std.os.Errno { code } => { note("error: the system refused: errno $code"); false }
+    }
+    if ok { 0 } else { 1 }
+}

@@ -1,13 +1,123 @@
+/// `pulo`: runs container images in boxes, without Docker.
 namespace pulo
 
-pub fn greet() -> str {
-    "hello from pulo\n"
+fn images(home: str) -> str { "$home/images" }
+
+fn fetch(reference: str, store: str, fresh: bool) -> image.Ready
+    needs { image.Ns, image.Posix, image.Cc, std.os.Libc, std.sys.Fs, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool }
+    fails { Failed } {
+    image.ensure(reference, store, fresh) catch { image.Failed { why } => { fail failed(why) } }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// `-e KEY` takes its value from our own environment, so a password never shows in the list of
+/// running programs.
+fn fill_in(wanted: Vec<Want>) -> Vec<Want> needs { std.sys.Env } fails { Failed } {
+    let services = wanted.clone()
+    for i in 0..services.len() {
+        for j in 0..services[i].env.len() {
+            let key = services[i].env[j].clone()
+            if key.contains("=") { continue }
+            let .Some(value) = std.sys.Env.var(key) else { fail failed("-e $key has no value: write -e $key=VALUE, or set $key first") }
+            services[i].env[j] = "$key=$value"
+        }
+    }
+    move services
 }
 
-test "greets" {
-    assert greet() == "hello from pulo\n"
+fn run_command(command: Command) -> u8
+    needs {
+        vz.Vz, engine.Posix, Sys, image.Ns, image.Posix, image.Cc, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+        std.sys.Signals, std.sys.Stdio, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool,
+    }
+    fails { Failed, std.sys.IoError, std.os.Errno } {
+    match command {
+        .Help => say(HELP)?
+        .Engine { dir } => { return engine.run(dir, lib_dir()?) }
+        .Pull { image } => {
+            let home = home()?
+            set_up(home)?
+            let got = fetch(image, images(home), true)?
+            say("$image  ${got.meta.digest}\n")?
+        }
+        .Run { name, services, json } => {
+            let lib = lib_dir()?
+            let home = home()?
+            set_up(home)?
+            if box_exists(home, name) { fail failed("a box called $name already exists; pick another name, or 'pulo rm $name'") }
+            let services = fill_in(services)?
+            let ready: Vec<image.Ready> = []
+            for want in services { ready.push(fetch(want.image, images(home), false)?) }
+            let dir = create(home, lib, name, services, ready)?
+            let pid = launch(home, name)?
+            match try wait_ready(name, dir, pid) {
+                .Ok(_) => print_box(home, name, json)?
+                // A script reading JSON still gets the state of the box that was kept.
+                .Err(e) => {
+                    if json { print_box(home, name, json)? }
+                    fail failed(e.why)
+                }
+            }
+        }
+        .Ps { json } => print_boxes(home()?, json)?
+        .Logs { name, service, follow } => print_logs(home()?, name, service, follow)?
+        .Stop { name } => {
+            let home = home()?
+            require_box(home, name)?
+            let dir = box_dir(home, name)
+            if !alive(dir) { say("$name is already stopped\n")?; return 0 }
+            let trouble = stop(name, dir)?
+            if trouble != "" { fail failed("$name was stopped, but $trouble") }
+            say("stopped $name\n")?
+        }
+        .Start { name } => {
+            let home = home()?
+            let spec = read_spec(home, name)?
+            let dir = box_dir(home, name)
+            if !alive(dir) {
+                let _ = lib_dir()?
+                for s in spec.services {
+                    let hex = engine.digest_hex(s.digest) ?? ""
+                    if !(std.sys.Fs.exists("${images(home)}/bundles/$hex.bundle") ?? false) {
+                        fail missing("the image of ${s.name} is gone; get it with 'pulo pull ${s.image.split("@")[0]}@${s.digest}'")
+                    }
+                }
+            }
+            wait_ready(name, dir, launch(home, name)?)?
+            print_box(home, name, false)?
+        }
+        .Rm { name } => {
+            let home = home()?
+            require_box(home, name)?
+            let _ = stop(name, box_dir(home, name))?
+            remove(home, name)?
+            say("removed $name\n")?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
+        objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
+    } {
+        // Output into `head` must not kill us.
+        std.sys.Process.ignore_sigpipe()
+        let command = parse(std.os.args()) catch {
+            Usage { why } => {
+                std.sys.Stdio.eprintln("error: $why. Run 'pulo' for help.")
+                return 2
+            }
+        }
+        run_command(command) catch {
+            Failed { code, why } => { std.sys.Stdio.eprintln("error: $why"); code }
+            std.sys.IoError { path, kind } => {
+                // Whoever we were writing to has stopped listening.
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("error: could not use $path: ${kind.message()}")
+                1
+            }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("error: ${std.os.Errno { code: code }.message()}"); 1 }
+        }
+    }
 }

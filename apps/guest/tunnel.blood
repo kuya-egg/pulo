@@ -1,0 +1,75 @@
+/// Carries connections from the Mac (over vsock) to the services.
+namespace pulo_guest
+
+const AF_VSOCK: i32 = 40
+
+fn vsock_listen(port: u32) -> i32 needs { Lx } fails { std.os.Errno } {
+    let fd = Lx.socket(AF_VSOCK, 1 + 524288, 0)? // SOCK_STREAM | SOCK_CLOEXEC
+    let addr = VsockAddr { family: 40, reserved: 0, port: port, cid: 0xFFFFFFFF, flags: 0, zero_a: 0, zero_b: 0 }
+    let _ = Lx.bind_vsock(fd, addr, 16)?
+    let _ = Lx.listen(fd, 128)?
+    fd
+}
+
+/// Copies one direction until it ends, then tells the other side no more is coming.
+fn copy(from: i32, to: i32) needs { Lx } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let n = Lx.read(from, mut buf) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if n <= 0 { break }
+        write_all(to, buf[0..n.to_u64()])?
+    }
+}
+
+fn call(service: u64, port: u16, wait: bool) -> i32 needs { Lx } fails { std.os.Errno } {
+    let ip = address(service)
+    let addr = InetAddr {
+        family: 2, port_be: port % 256 * 256 + port / 256, zero: 0
+        addr_be: ip[0].to_u32() + ip[1].to_u32() * 256 + ip[2].to_u32() * 65536 + ip[3].to_u32() * 16777216
+    }
+    let fd = Lx.socket(2, 1 + 524288 + if wait { 0 } else { 2048 }, 0)?
+    let _ = Lx.connect(fd, addr, 16) catch { std.os.Errno { code } => { if code != 115 { let _ = Lx.close(fd); fail std.os.Errno { code: code } }; 0i32 } }
+    fd
+}
+
+/// Whether a service accepts connections on `port`. Never waits longer than 20 ms.
+fn answers(service: u64, port: u16) -> bool needs { Lx } {
+    let fd = call(service, port, false) catch { std.os.Errno { .. } => { return false } }
+    let fds: Vec<PollFd> = [PollFd { fd: fd, events: 4, revents: 0 }]
+    let n = Lx.poll(mut fds, 1, 20) catch { std.os.Errno { .. } => 0i32 }
+    let _ = Lx.close(fd)
+    // POLLOUT alone; a refusal also sets POLLERR and POLLHUP.
+    n > 0 && fds[0].revents == 4
+}
+
+/// Each connection starts with the service and port it's for. One process per direction then copies,
+/// so neither can block the other.
+fn carry(conn: i32, count: u64) needs { Lx } fails { std.os.Errno } {
+    let head: Vec<u8> = Vec.filled<u8>(4, 0)
+    if read_full(conn, mut head)? != 4 { return }
+    let service = head[0].to_u64() + head[1].to_u64() * 256
+    if service >= count { return }
+    let inner = call(service, head[2].to_u16() + head[3].to_u16() * 256, true)?
+    let back = Lx.fork()? == 0
+    let (from, to) = if back { (inner, conn) } else { (conn, inner) }
+    let _ = try copy(from, to)
+    let _ = Lx.shutdown(to, 1)
+}
+
+/// Runs forever, in a process of its own.
+fn run_tunnel(listener: i32, count: u64) needs { Lx } fails { std.os.Errno } {
+    let _ = Lx.signal(17, 1) // finished helpers need no waiting for
+    while true {
+        let conn = Lx.accept(listener, .None, .None) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if Lx.fork()? == 0 {
+            let _ = Lx.close(listener)
+            let _ = try carry(conn, count)
+            Lx.exit_now(0)
+        }
+        let _ = Lx.close(conn)
+    }
+}

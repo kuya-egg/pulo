@@ -1,0 +1,27 @@
+/// Pulls container images and stores each as one raw-disk "bundle" file.
+Package {
+    name: "image"
+    caps: [.Clock, .Fs]
+    test_caps: [.Env]
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "NSString", "NSURL", "NSURLSession", "NSURLSessionConfiguration", "NSMutableURLRequest",
+            "NSFileManager", "NSMethodSignature", "NSInvocation", "NSObject",
+            "alloc", "init", "stringWithUTF8String:", "UTF8String", "URLWithString:",
+            "URLWithString:relativeToURL:", "fileURLWithPath:", "absoluteString", "scheme", "host", "port",
+            "integerValue", "ephemeralSessionConfiguration", "setTimeoutIntervalForRequest:",
+            "setTimeoutIntervalForResource:", "sessionWithConfiguration:delegate:delegateQueue:",
+            "requestWithURL:", "setValue:forHTTPHeaderField:", "downloadTaskWithRequest:completionHandler:",
+            "resume", "cancel", "invalidateAndCancel", "countOfBytesReceived", "response", "error", "statusCode",
+            "valueForHTTPHeaderField:", "localizedDescription", "defaultManager",
+            "moveItemAtURL:toURL:error:", "signatureWithObjCTypes:", "invocationWithMethodSignature:",
+            "invokeWithTarget:",
+            "objc_allocateClassPair", "objc_registerClassPair", "objc_getClass", "class_addMethod",
+            "imp_implementationWithBlock", "sel_registerName", "_Block_copy",
+            "CC_SHA256_Init", "CC_SHA256_Update", "CC_SHA256_Final",
+            "pipe", "poll", "read", "write", "close", "getpid", "inet_aton", "inet_pton",
+        ]
+        macos: Link { frameworks: ["Foundation"] }
+    }
+}

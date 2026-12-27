@@ -1,0 +1,95 @@
+/// Text from the VM, and the log files it goes into.
+namespace engine
+
+const LOG_MAX: u64 = 10_485_760
+/// A guest line is at most 8 KiB of text, which JSON can grow six times. Anything far past that is
+/// not a line.
+const LINE_MAX: u64 = 262144
+
+/// Characters that reorder the text around them, and so can make a line read as something else.
+fn reorders(c: u32) -> bool { (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) }
+
+/// Everything in the VM is untrusted: control characters can retitle a terminal, write to the
+/// clipboard or fake our own output. Letters in any language and tabs stay.
+pub fn clean(bytes: [u8]) -> str {
+    let text = std.sys.decode_utf8_lossy(bytes.to_vec())
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        let safe: u32 = if c == 13 { 32 } else if c != 9 && (c < 32 || (c >= 127 && c < 160) || reorders(c)) { 63 } else { c }
+        let _ = out.push_scalar(safe)
+    }
+    out.into_str_lossy()
+}
+
+/// Splits a stream into lines. A line that never ends is cut, so the VM can't use up our memory.
+struct Lines { pending: std.bytes.Bytes }
+
+fn Lines.new() -> Lines { Lines { pending: std.bytes.Bytes.new() } }
+
+fn Lines.push(mut l: Lines, data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for b in data {
+        if b != 10 { l.pending.push_byte(b) }
+        if b == 10 || l.pending.len() == LINE_MAX {
+            out.push(l.pending.view_of().to_vec())
+            l.pending.clear()
+        }
+    }
+    out
+}
+
+/// Whether a log of this size has no room for `add` more bytes.
+fn must_rotate(size: u64, add: u64) -> bool { size > 0 && size + add > LOG_MAX }
+
+/// A file that is only added to. When full it becomes `<path>.1`, replacing the one before.
+struct Log { path: str, fd: i32 = -1, size: u64 = 0 }
+
+fn Log.open(mut log: Log) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(log.path, .Append)?
+    errdefer std.os.close_quiet(move fd)
+    log.size = fd.lseek(0, std.os.SEEK_END)?
+    log.fd = std.os.into_raw(move fd)
+}
+
+/// Adds one line. A full disk must not stop the box, so a failed write is dropped.
+fn Log.line(mut log: Log, text: str) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$text\n")
+    if must_rotate(log.size, bytes.len()) {
+        let _ = Posix.close(log.fd)
+        log.fd = -1
+        // A log that can't be rotated or reopened is lost, not the box.
+        std.os.rename(log.path, "${log.path}.1") catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("could not rotate ${log.path}: errno $code") } }
+        log.open() catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not reopen ${log.path}") }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("could not reopen ${log.path}: errno $code") }
+        }
+    }
+    if log.fd < 0 { return }
+    let n = Posix.write(log.fd, bytes) catch { std.os.Errno { .. } => 0i64 }
+    log.size += n.to_u64()
+}
+
+test "control characters from the VM are not kept" {
+    assert clean(b"ok\tline") == "ok\tline"
+    assert clean([27, 93, 53, 50, 7, 127, 194, 155, 10]) == "?]52????"
+    assert clean(b"a\rb") == "a b"
+    assert clean(std.bytes.of_str("a\u{202E}b\u{2066}")) == "a?b?"
+}
+
+test "letters in other languages are kept, and broken bytes are not" {
+    assert clean(std.bytes.of_str("café 日本 ñ")) == "café 日本 ñ"
+    assert clean([97, 255, 98]) == "a\u{FFFD}b"
+}
+
+test "lines arrive in pieces" {
+    let l = Lines.new()
+    assert l.push(b"ab").is_empty()
+    let got = l.push(b"c\nd\n\ne")
+    assert got.len() == 3 && got[0] == b"abc".to_vec() && got[1] == b"d".to_vec() && got[2].is_empty()
+    let long = l.push(Vec.filled<u8>(LINE_MAX, 120))
+    assert long.len() == 1 && long[0].len() == LINE_MAX
+}
+
+test "a log rotates only when the next line does not fit" {
+    assert !must_rotate(0, LOG_MAX + 1) && !must_rotate(LOG_MAX - 5, 5) && must_rotate(LOG_MAX - 5, 6)
+}

@@ -1,0 +1,297 @@
+/// Unpacks an image's layers from the bundle disk into a folder.
+///
+/// It runs in a process of its own that has `chroot`ed into that folder, so absolute paths, `..` and
+/// symlinks in a layer can only ever lead somewhere inside it. That is also why the tar reader's own
+/// path rules are off: they refuse the absolute symlinks that ordinary images are full of.
+namespace pulo_guest
+
+const HEADER_BYTES: u64 = 65536
+const CHUNK: u64 = 1048576
+
+/// Files belong to user IDs shifted up by this much, so root in a container is nobody outside it.
+const ID_SHIFT: u32 = 100000
+const ID_COUNT: u32 = 65536
+
+@derive(std.Json)
+struct Layer { offset: u64, size: u64 }
+
+/// What Pulo's image library writes at the start of a bundle.
+@derive(std.Json)
+struct Bundle {
+    version: u64
+    image: str
+    digest: str
+    layers: Vec<Layer>
+    entrypoint: Vec<str>
+    cmd: Vec<str>
+    env: Vec<str>
+    user: str
+    workdir: str
+    stop_signal: str
+    ports: Vec<u16>
+    volumes: Vec<str>
+}
+
+fn read_bundle(fd: i32) -> Bundle needs { Lx } fails { std.os.Errno, std.Malformed } {
+    let head: Vec<u8> = Vec.filled<u8>(HEADER_BYTES, 0)
+    let _ = read_full(fd, mut head)?
+    let end: u64 = 0
+    while end < head.len() && head[end] != 0 { end += 1 }
+    head.truncate(end)
+    let text = std.text.from_utf8(head)?
+    let bundle = std.json.decode<Bundle>(text) catch { std.json.Bad { .. } => { fail std.Malformed { at: 0 } } }
+    if bundle.version != 2 { fail std.Malformed { at: 0 } }
+    move bundle
+}
+
+fn id(n: u64) -> u32 fails { std.Malformed } {
+    if n >= ID_COUNT.to_u64() { fail std.Malformed { at: n } }
+    ID_SHIFT + n.to_u32()
+}
+
+/// `dir/leaf` as its two parts; `dir` is empty at the top.
+fn split_path(path: str) -> (str, str) {
+    let cut: u64 = path.len()
+    while cut > 0 && path.byte(cut - 1) != 47 { cut -= 1 }
+    let dir = if cut == 0 { "" } else { path[0..cut - 1].clone() }
+    (move dir, path[cut..path.len()].clone())
+}
+
+/// A layer path without a leading `/` or `./`, or trailing `/`.
+fn tidy(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    loop {
+        if from < to && path.byte(from) == 47 { from += 1; continue }
+        if from + 1 < to && path.byte(from) == 46 && path.byte(from + 1) == 47 { from += 2; continue }
+        break
+    }
+    while to > from && path.byte(to - 1) == 47 { to -= 1 }
+    if to - from == 1 && path.byte(from) == 46 { return "" }
+    path[from..to].clone()
+}
+
+/// Makes the folders above `path`. A file in the way is replaced, as a later layer may turn a file
+/// into a folder; a symlink to a folder is followed, as images rely on (`/lib` to `/usr/lib`).
+fn make_parents(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    for i in 1..path.len() {
+        if path.byte(i) == 47 {
+            let dir = cstr(path[0..i])?
+            // O_PATH | O_DIRECTORY
+            let fd = Lx.open(dir, 2097152 + 16384, 0) catch { std.os.Errno { .. } => -1i32 }
+            if fd >= 0 { let _ = Lx.close(fd); continue }
+            let _ = Lx.unlink(dir) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Lx.mkdir(dir, 493)?
+            let _ = Lx.lchown(dir, ID_SHIFT, ID_SHIFT)?
+        }
+    }
+}
+
+/// Deletes everything in the current folder except its folders, and returns those.
+fn clear_here() -> Vec<str> needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let folders: Vec<str> = []
+    for e in std.sys.Fs.list(".")? {
+        if e.kind is .Dir { folders.push(e.name.clone()) } else { let _ = Lx.unlink(cstr(e.name)?)? }
+    }
+    move folders
+}
+
+/// Deletes `path` and everything under it, never following a symlink. Leaves us in `/`.
+///
+/// It walks folder by folder, without recursion or long paths, because services can nest folders
+/// deeper than either allows.
+fn remove_tree(path: str) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let failed: i32 = 0
+    let p = cstr(path)?
+    let _ = Lx.unlink(p) catch { std.os.Errno { code } => { failed = code; 0i32 } }
+    if failed == 0 || failed == ENOENT { return }
+    let _ = Lx.chdir(cstr(path)?)?
+    let left: Vec<Vec<str>> = [clear_here()?]
+    loop {
+        let depth = left.len() - 1
+        if left[depth].is_empty() {
+            if depth == 0 { break }
+            let _ = try left.pop()
+            let _ = Lx.chdir(c"..")?
+            let done = left[depth - 1].pop() catch { std.NotFound { .. } => { break } }
+            let _ = provide { std.mem.Arena } { Lx.rmdir(cstr(done)?)? }
+        } else {
+            provide { std.mem.Arena } {
+                let _ = Lx.chdir(cstr(left[depth][left[depth].len() - 1])?)?
+                left.push(clear_here()?)
+            }
+        }
+    }
+    let _ = Lx.chdir(c"/")?
+    let _ = Lx.rmdir(cstr(path)?)?
+}
+
+/// An opaque folder hides what lower layers put in it, but not what this layer already added.
+fn clear_lower(dir: str, added: Set<str>) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let entries = std.sys.Fs.list("/$dir") catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        let child = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        if !added.contains(child) {
+            remove_tree("/$child")?
+        } else if e.kind is .Dir {
+            clear_lower(child, added)?
+        }
+    }
+}
+
+/// Creates one entry and returns the open file its contents go to, or -1.
+fn create(h: tar.Header, path: str) -> i32 needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let full = "/$path"
+    make_parents(full)?
+    let p = cstr(full)?
+    let uid = id(h.uid)?
+    let gid = id(h.gid)?
+    if h.kind is .Directory {
+        // Keep a folder that is already there, but replace a file or link of the same name.
+        let exists = false
+        let _ = Lx.mkdir(p, 493) catch {
+            std.os.Errno { code } => { if code != EEXIST { fail std.os.Errno { code: code } }; exists = true; 0i32 }
+        }
+        if exists {
+            let is_file = true
+            let _ = Lx.unlink(p) catch { std.os.Errno { .. } => { is_file = false; 0i32 } }
+            if is_file { let _ = Lx.mkdir(p, 493)? }
+        }
+        let _ = Lx.lchown(p, uid, gid)?
+        let _ = Lx.chmod(p, h.mode % 4096)?
+        return -1
+    }
+    remove_tree(full)?
+    match h.kind {
+        .Symlink => {
+            let _ = Lx.symlink(cstr(h.link)?, p)?
+            let _ = Lx.lchown(p, uid, gid)?
+            -1
+        }
+        .Hardlink => {
+            let _ = Lx.link(cstr("/${tidy(h.link)}")?, p)?
+            -1
+        }
+        _ => {
+            // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+            let fd = Lx.open(p, 1 + 64 + 128 + 32768, 384)?
+            let _ = Lx.lchown(p, uid, gid)?
+            // After the owner, because changing it clears the set-user-ID bit.
+            let _ = Lx.chmod(p, h.mode % 4096)?
+            fd
+        }
+    }
+}
+
+fn octal(digits: [u8]) -> u64 {
+    let n: u64 = 0
+    for d in digits { if d >= 48 && d < 56 { n = n * 8 + (d - 48).to_u64() } }
+    n
+}
+
+/// The tar reader stops at device files and pipes, which some base images have in `/dev`. This turns
+/// them into empty files: every container gets a `/dev` of its own, so nobody sees them.
+///
+/// `skip` is how many 512-byte blocks to pass over before the next header; returns the same for the
+/// next piece of the layer.
+fn tame_devices(mut bytes: [u8], skip: u64) -> u64 {
+    let at: u64 = skip * 512
+    while at + 512 <= bytes.len() {
+        let kind = bytes[at + 156]
+        if kind == 51 || kind == 52 || kind == 54 { // 3 and 4: devices, 6: a pipe
+            bytes[at + 156] = 48
+            // The header holds the sum of its own bytes, as six octal digits.
+            let sum = octal(bytes[at + 148..at + 154]) - (kind - 48).to_u64()
+            for i in 0..6u64 { bytes[at + 153 - i] = 48 + (sum % 8).to_u8(); sum = sum / 8 }
+        }
+        // Links, folders and devices have no contents, whatever their size says.
+        let has_data = kind < 49 || kind > 54
+        let size: u64 = 0
+        if has_data && bytes[at + 124] >= 128 {
+            for i in 128..136u64 { size = size % 72057594037927936 * 256 + bytes[at + i].to_u64() }
+        } else if has_data {
+            size = octal(bytes[at + 124..at + 136])
+        }
+        at += 512 + size / 512 * 512 + if size % 512 == 0 { 0 } else { 512 }
+    }
+    if at > bytes.len() { (at - bytes.len()) / 512 } else { 0 }
+}
+
+fn unpack_layer(bundle_fd: i32, layer: Layer) needs { Lx, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.sys.IoError, tar.Error } {
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    let added: Set<str> = Set.new<str>()
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+    let left = layer.size
+    let blocks: u64 = 0
+    let _ = Lx.lseek(bundle_fd, layer.offset.to_i64(), 0)?
+    let out: i32 = -1
+    while left > 0 {
+        let want = std.num.min(left, CHUNK)
+        if read_full(bundle_fd, mut buf[0..want])? != want { fail std.Malformed { at: layer.offset } }
+        left -= want
+        blocks = tame_devices(mut buf[0..want], blocks)
+        reader.push(buf[0..want])
+        while true {
+            match reader.next()? {
+                .Entry { header } => provide { std.mem.Arena } {
+                    let path = tidy(header.path)
+                    if path.is_empty() { continue }
+                    let (dir, leaf) = split_path(path)
+                    if leaf == ".wh..wh..opq" {
+                        clear_lower(dir, added)?
+                    } else if leaf.starts_with(".wh.") {
+                        let gone = leaf[4..leaf.len()]
+                        if gone == "" || gone == "." || gone == ".." { fail std.Malformed { at: 0 } }
+                        remove_tree(if dir.is_empty() { "/$gone" } else { "/$dir/$gone" })?
+                    } else {
+                        out = create(header, path)?
+                        // The folders above it count too: they may have no entry of their own.
+                        for i in 1..path.len() { if path.byte(i) == 47 { let _ = added.insert(path[0..i].clone()) } }
+                        let _ = added.insert(move path)
+                    }
+                }
+                .Data { at, len } => { if out >= 0 { write_all(out, reader.buffer()[at..at + len])? } }
+                .EntryEnd => { if out >= 0 { let _ = Lx.close(out); out = -1 } }
+                _ => break
+            }
+        }
+    }
+    reader.expect_end()?
+}
+
+/// Unpacks every layer into `/`, which must already be the image's folder.
+fn unpack_all(bundle_fd: i32, layers: Vec<Layer>) needs { Lx, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.sys.IoError, tar.Error } {
+    let _ = Lx.umask(0)
+    for layer in layers { unpack_layer(bundle_fd, layer)? }
+}
+
+test "device files become empty files, wherever the layer is cut" {
+    let w = tar.Writer.new()
+    let layer: Vec<u8> = []
+    w.write_entry(tar.Header.file("big", 1300), Vec.filled<u8>(1300, 51), mut layer)?
+    w.write_entry(tar.Header.file("dev/console", 0), [], mut layer)?
+    w.write_entry(tar.Header.file("after", 1), [65], mut layer)?
+    w.finish(mut layer)?
+    // Make the middle one a device, as Linux's tar writes it.
+    let at: u64 = 512 + 1536
+    layer[at + 156] = 51
+    let sum = octal(layer[at + 148..at + 154]) + 3
+    for i in 0..6u64 { layer[at + 153 - i] = 48 + (sum % 8).to_u8(); sum = sum / 8 }
+    for cut in [512u64, 1024, 2048, 2560, layer.len()] {
+        let copy = layer.clone()
+        let skip = tame_devices(mut copy[0..cut], 0)
+        let _ = tame_devices(mut copy[cut..copy.len()], skip)
+        let reader = tar.Reader.with_options(tar.Options.raw())
+        reader.push(copy)
+        let names: Vec<str> = []
+        loop {
+            match reader.next()? {
+                .Entry { header } => names.push("${header.path} ${header.kind is .Regular} ${header.size}")
+                .Data { .. } => {}
+                .EntryEnd => {}
+                _ => break
+            }
+        }
+        assert names == ["big true 1300", "dev/console true 0", "after true 1"]
+    }
+}

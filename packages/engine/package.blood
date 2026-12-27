@@ -1,0 +1,14 @@
+/// Runs one box: its VM, the control channel to the guest, the tunnel and the logs.
+Package {
+    name: "engine"
+    // The library has no program of its own; this is the stand-in `test.py` builds.
+    entry: "engine.fake.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["accept", "bind", "close", "listen", "pipe", "poll", "read", "setrlimit", "setsockopt", "shutdown", "signal", "socket", "write"]
+    }
+}

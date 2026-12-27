@@ -103,7 +103,7 @@ flowchart TD
 5. The engine process listens on `127.0.0.1:<port>` and forwards connections to the container over vsock.
 6. Stopping a workspace shuts down its VM and returns all of its memory to the Mac.
 
-Each VM gets 2 CPUs and up to 1 GB of memory by default. `vm.cpus` and `vm.memory` in `pulo.yaml` change that.
+Each VM gets 2 CPUs and may use up to 2 GB of memory by default, or more when its services' limits add up to more. It only takes what it uses. `vm.cpus` and `vm.memory` in `pulo.yaml` change that.
 
 ### Images
 
@@ -260,7 +260,7 @@ apps:
 | --- | --- |
 | `name` | `[a-z][a-z0-9-]{0,30}`, the same as workspace names |
 | `repo.copy` | Must stay inside the repo, including through symlinks |
-| `services.<name>.data` | Folder kept when the service restarts; everything else is temporary |
+| `services.<name>.data` | Folder to include in snapshots. The image's own data folders are included without it |
 | `services.<name>.ready` | Command run inside the container; without it, an open port counts |
 | `services.<name>.memory` | Defaults to `512m`, within the VM's limit |
 | `vm.memory`, `vm.cpus` | Limits for each workspace's VM; default to `1g` and `2` |
@@ -452,7 +452,7 @@ Small programs under `spike/`, each with a test. The order puts the riskiest fir
 
 If a check fails, record the exact error, try a small Rust piece behind a Blood interface, and then stop for a decision. Results go in `spike/RESULTS.md`.
 
-### M1: Engine
+### M1: Engine (done)
 
 **Done when** `pulo` can pull, run, stop and remove Postgres, Valkey and Mailpit on a Mac with no Docker, and one VM can't reach another.
 

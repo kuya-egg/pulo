@@ -1,4 +1,4 @@
-/// Runs Linux VMs through Apple's Virtualization framework. Shared by the spike programs.
+/// Runs Linux VMs through Apple's Virtualization framework.
 Package {
     name: "vz"
     caps: []

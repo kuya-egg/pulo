@@ -1,0 +1,66 @@
+/// Test only: the engine with a stand-in for the VM. A "guest" is any program that listens on
+/// FAKE/1024 and FAKE/1025, the unix sockets that play the two vsock ports. `test.py` is one.
+///
+/// Build: blood build engine.fake.main. Run: fake_engine BOXDIR FAKE
+namespace engine.fake
+
+layer FakeVm(at: str, news_in: i32, news_out: i32): engine.Machine needs { engine.Posix, std.os.Libc } {
+    fn events_fd() -> i32 { news_in }
+    fn next_event() -> vz.Event fails { vz.Failed } {
+        let b: Vec<u8> = Vec.filled<u8>(9, 0)
+        let n = engine.Posix.read(news_in, mut b) catch { std.os.Errno { .. } => 0i64 }
+        if n != 9 { fail vz.Failed { why: "fake VM events: cut short" } }
+        let tag = le(b, 1)
+        match b[0] {
+            1 => .Started
+            3 => .Connected { tag: tag, fd: le(b, 5).to_i32() }
+            4 => .Refused { tag: tag }
+            _ => .Stopped
+        }
+    }
+    fn start() { send(news_out, 1, 0, 0) }
+    fn connect(port: u32, tag: u32) {
+        match try std.os.unix_connect("$at/$port") {
+            .Ok(fd) => send(news_out, 3, tag, std.os.into_raw(move fd))
+            .Err(_) => send(news_out, 4, tag, 0)
+        }
+    }
+    fn power_off() { send(news_out, 5, 0, 0) }
+}
+
+fn le(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() + b[at + 1].to_u32() * 256 + b[at + 2].to_u32() * 65536 + b[at + 3].to_u32() * 16777216
+}
+
+fn send(out: i32, kind: u8, tag: u32, fd: i32) needs { engine.Posix } {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(kind)
+    b.push_u32_le(tag)
+    b.push_u32_le(fd.to_u32())
+    let _ = engine.Posix.write(out, b.view_of()) catch { std.os.Errno { .. } => 0i64 }
+}
+
+fn run(dir: str, at: str) -> bool
+    needs { engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { engine.Failed, std.sys.IoError, std.os.Errno } {
+    let b = engine.prepare(dir)?
+    defer { let _ = try std.sys.Fs.remove("$dir/engine.sock") }
+    let console = engine.console_pipe(mut b)?
+    let _ = engine.Posix.write(console, b"fake console: hello\x1b]0;title\x07\n")?
+    let ends: Vec<i32> = [0, 0]
+    let _ = engine.Posix.pipe(mut ends)?
+    provide { FakeVm(at.clone(), ends[0], ends[1]) } { engine.serve(mut b) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, engine.Posix } {
+        let a = std.os.args()
+        if a.len() != 2 { std.sys.Stdio.eprintln("usage: fake_engine BOXDIR FAKE"); return 2 }
+        let ok = run(a[0], a[1]) catch {
+            engine.Failed { why } => { std.sys.Stdio.eprintln("error: $why"); false }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("error: could not use $path"); false }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("error: errno $code"); false }
+        }
+        if ok { 0 } else { 1 }
+    }
+}

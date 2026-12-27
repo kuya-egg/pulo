@@ -1,0 +1,26 @@
+namespace image_tool
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, image.Ns, image.Posix, image.Cc, objc.BlockSys, objc.DarwinBlockRuntime,
+        objc.Runtime, objc.DarwinAutoreleasePool,
+    } {
+        let fresh = false
+        let plain: Vec<str> = []
+        for arg in std.os.args() {
+            if arg == "--fresh" { fresh = true } else { plain.push(arg.clone()) }
+        }
+        if plain.len() != 2 {
+            std.sys.Stdio.eprintln("usage: image_tool REF STORE [--fresh]")
+            return 2
+        }
+        let ready = image.ensure(plain[0], plain[1], fresh) catch {
+            image.Failed { why } => { std.sys.Stdio.eprintln("image_tool: $why"); return 1 }
+        }
+        let line: str = "${ready.path}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("image_tool: cannot write the path; check where the output goes"); return 1 }
+        }
+        0
+    }
+}

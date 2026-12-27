@@ -1,0 +1,438 @@
+/// Boxes on disk, and the engines that run them.
+namespace pulo
+
+const PORTS: u16 = 1000
+const WAIT_NS: u64 = 60_000_000_000
+/// A little more than the guest gets to stop.
+const STOP_WAIT_MS: i32 = 30000
+const TAIL_BYTES: u64 = 65536
+/// The guest takes orders of up to 64 KB, and what we save is a little less than the order.
+const SPEC_MAX: u64 = 48000
+const TAIL_LINES: u64 = 20
+
+/// What ends a command early: the exit code, and what to tell the person.
+struct Failed { code: u8, why: str }
+
+fn failed(why: str) -> Failed { Failed { code: 1, why: why.clone() } }
+/// Something needed isn't there.
+fn missing(why: str) -> Failed { Failed { code: 3, why: why.clone() } }
+
+/// The C library's `struct pollfd`.
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+extern service Sys {
+    fn _NSGetExecutablePath(@ptr mut into: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
+    fn realpath(path: std.ffi.CStr, @ptr mut into: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn getuid() -> u32 = "getuid"
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u64], @ptr mut len: [u64], new: Option<std.ffi.Ptr<u8>>, new_len: u64) -> i32 = "sysctlbyname"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+fn home() -> str needs { std.sys.Env } fails { Failed } {
+    if std.sys.Env.var("PULO_HOME") is .Some(h) && h != "" { return h.clone() }
+    let .Some(h) = std.sys.Env.var("HOME") else { fail missing("HOME isn't set; set it, or set PULO_HOME to a folder for Pulo") }
+    "$h/.pulo"
+}
+
+fn first_port() -> u16 needs { std.sys.Env } fails { Failed } {
+    let .Some(s) = std.sys.Env.var("PULO_FIRST_PORT") else { return 41000 }
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } => { fail failed("PULO_FIRST_PORT isn't a port number") }, std.Overflow { .. } => { fail failed("PULO_FIRST_PORT isn't a port number") } }
+    if n == 0 || n > 64000 { fail failed("PULO_FIRST_PORT must be from 1 to 64000") }
+    n.to_u16()
+}
+
+/// Where this program is, with links followed.
+fn self_path() -> str needs { Sys } fails { Failed } {
+    let lost = failed("can't find where the pulo program is")
+    let raw: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let size: Vec<u32> = [4096]
+    if Sys._NSGetExecutablePath(mut raw, mut size) != 0 { fail lost }
+    let real: Vec<u8> = Vec.filled<u8>(1025, 0)
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(c_text(raw)) catch { std.Malformed { .. } => { fail lost } }
+        if Sys.realpath(c, mut real) is .None { fail lost }
+    }
+    c_text(real)
+}
+
+fn c_text(bytes: [u8]) -> str {
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(bytes[0..end]) ?? ""
+}
+
+/// The folder with the kernel, the guest and the empty disk.
+fn lib_dir() -> str needs { Sys, std.sys.Env, std.sys.Fs } fails { Failed } {
+    let lib = match std.sys.Env.var("PULO_LIB") {
+        .Some(l) => l.clone()
+        .None => {
+            let path = self_path()?
+            let parts = path.split("/")
+            "${path[0..path.len() - parts[parts.len() - 1].len()]}lib"
+        }
+    }
+    for file in ["Image", "init.cpio", "empty.ext4"] {
+        if !(std.sys.Fs.exists("$lib/$file") ?? false) {
+            fail missing("$lib/$file is missing. Put Image, init.cpio and empty.ext4 in $lib, or set PULO_LIB to the folder that has them.")
+        }
+    }
+    lib
+}
+
+/// Makes a folder only we can open, unless it is there already.
+fn folder(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir(path, 448) catch { std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code: code } } } }
+}
+
+fn set_up(home: str) needs { Sys, std.os.Libc } fails { Failed, std.os.Errno } {
+    std.os.mkdir_all(std.path.parent(home) ?? ".")?
+    folder(home)?
+    // Whoever owns the folder could swap what's in it, and boxes can hold passwords.
+    let st = std.os.lstat(home)?
+    if std.sys.stat_mode(st) / 4096 != 4 || std.sys.stat_uid(st) != Sys.getuid() { fail failed("$home must be a folder of your own; set PULO_HOME to another one") }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(home) catch { std.Malformed { .. } => { fail failed("PULO_HOME isn't a path") } }
+        let _ = Sys.chmod(path, 448)?
+    }
+    for dir in ["$home/boxes", "$home/images"] { folder(dir)? }
+}
+
+fn box_dir(home: str, name: str) -> str { "$home/boxes/$name" }
+
+fn box_exists(home: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(box_dir(home, name)) ?? false }
+
+fn require_box(home: str, name: str) needs { std.sys.Fs } fails { Failed } {
+    if !box_exists(home, name) { fail failed("there is no box called $name; 'pulo ps' lists them") }
+}
+
+fn read_spec(home: str, name: str) -> engine.Spec needs { std.sys.Fs } fails { Failed } {
+    require_box(home, name)?
+    let damaged = "${box_dir(home, name)}/box.json can't be read; remove the box with 'pulo rm $name'"
+    let text = std.sys.Fs.read_text("${box_dir(home, name)}/box.json") catch { std.sys.IoError { .. } => { fail failed(damaged) }, std.Malformed { .. } => { fail failed(damaged) } }
+    std.json.decode<engine.Spec>(text) catch { std.json.Bad { .. } => { fail failed(damaged) } }
+}
+
+fn box_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list("$home/boxes") catch { std.sys.IoError { .. } => { return names } }
+    // Names starting with a dot are boxes being made or removed.
+    for e in entries { if engine.is_name(e.name) { names.push(e.name.clone()) } }
+    names
+}
+
+/// Holds `$PULO_HOME/boxes` while ports are picked and folders are made or removed, so two commands
+/// can't pick the same.
+fn lock_boxes(home: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open("$home/boxes/.lock", .ReadWriteCreate)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.flock(fd, .Exclusive)?
+    fd
+}
+
+/// Whether an engine is running this box: it holds a lock on `box.json` for as long as it lives.
+fn alive(dir: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open("$dir/box.json", .Read) catch { std.sys.IoError { .. } => { return false } }
+    defer std.os.close_quiet(move fd)
+    match try std.os.flock(fd, .SharedNonBlocking) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+/// One request to a box's engine. `.None` when there is no engine to answer.
+fn ask(dir: str, what: str, wait_ms: i32) -> Option<engine.Status> needs { engine.Posix, std.os.Libc } {
+    let fd = std.os.unix_connect("$dir/engine.sock") catch { std.os.Errno { .. } => { return .None } }
+    let raw = std.os.into_raw(move fd)
+    defer { let _ = engine.Posix.close(raw) }
+    let _ = engine.Posix.write(raw, std.bytes.of_str("$what\n")) catch { std.os.Errno { .. } => { return .None } }
+    let said = std.bytes.Bytes.new()
+    let part: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let until = std.perf.now_ns() + wait_ms.to_u64() * 1_000_000
+    while std.perf.now_ns() < until {
+        let fds: Vec<engine.PollFd> = [engine.PollFd { fd: raw, events: 1, revents: 0 }]
+        let ready = engine.Posix.poll(mut fds, 1, wait_ms) catch { std.os.Errno { .. } => 0i32 }
+        if ready <= 0 { continue }
+        let n = engine.Posix.read(raw, mut part) catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 { break }
+        said.push_bytes(part[0..n.to_u64()])
+        if part[n.to_u64() - 1] == 10 { break }
+    }
+    let text = std.text.from_utf8_slice(said.view_of()) ?? ""
+    let status = std.json.decode<engine.Status>(text) catch { std.json.Bad { .. } => { return .None } }
+    .Some(move status)
+}
+
+/// Free ports from `first` on: none that another box has, and nothing answering on them.
+fn choose_ports(count: u64, first: u16, taken: [u16], busy: u16 -> bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    let port = first
+    while out.len() < count {
+        if port >= first + PORTS { return .None }
+        if !(taken.any { p => p == port }) && !busy(port) { out.push(port) }
+        port += 1
+    }
+    .Some(move out)
+}
+
+fn mac_memory_mb() -> u64 needs { Sys } {
+    let size: Vec<u64> = [0]
+    let len: Vec<u64> = [8]
+    let _ = Sys.sysctlbyname(c"hw.memsize", mut size, mut len, .None, 0)
+    size[0] / 1048576
+}
+
+/// Deletes what commands that were interrupted left behind. Only while holding `lock_boxes`.
+fn sweep(home: str) needs { std.os.Libc, std.sys.Fs } {
+    let entries = std.sys.Fs.list("$home/boxes") catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.name.starts_with(".new-") || e.name.starts_with(".gone-") { let _ = try std.os.remove_all("$home/boxes/${e.name}") }
+    }
+}
+
+/// Makes the box's folder under a temporary name and renames it, so a box is whole or absent.
+/// Returns where it is. `ready` has one entry for each of `wants`.
+fn create(home: str, lib: str, name: str, wants: [Want], ready: [image.Ready]) -> str
+    needs { engine.Posix, Sys, std.os.Libc, std.sys.Env, std.sys.Fs }
+    fails { Failed, std.sys.IoError, std.os.Errno } {
+    let lock = lock_boxes(home)?
+    defer std.os.close_quiet(move lock)
+    if box_exists(home, name) { fail failed("a box called $name already exists; pick another name, or 'pulo rm $name'") }
+    let taken: Vec<u16> = []
+    for other in box_names(home) {
+        // A damaged box holds no ports.
+        let spec = try read_spec(home, other)
+        if spec is .Ok(s) { for service in s.services { for p in service.ports { taken.push(p.host) } } }
+    }
+    let count: u64 = 0
+    for r in ready { count += r.meta.ports.len() }
+    let first = first_port()?
+    let .Some(ports) = choose_ports(count, first, taken) { port => engine.answers(port) } else {
+        fail failed("no free port from $first on; stop some programs, or remove a box")
+    }
+    let services: Vec<engine.Service> = []
+    let next: u64 = 0
+    let total: u64 = 512
+    for i in 0..wants.len() {
+        let mapped: Vec<engine.Port> = []
+        for container in ready[i].meta.ports {
+            mapped.push(engine.Port { container: container, host: ports[next] })
+            next += 1
+        }
+        total += wants[i].memory_mb
+        services.push(engine.Service {
+            name: wants[i].name.clone(), image: wants[i].image.clone(), digest: ready[i].meta.digest.clone(),
+            env: wants[i].env.clone(), memory_mb: wants[i].memory_mb, command: [], ports: move mapped,
+        })
+    }
+    // Room for every service's limit and Linux itself, and never less than the usual 2 GB.
+    let mac = mac_memory_mb()
+    if total > mac { fail failed("these services may use $total MB with the VM's own share, but this Mac has $mac MB; give them less with -m") }
+    let different: Set<str> = Set.new<str>()
+    for r in ready { let _ = different.insert(r.meta.digest.clone()) }
+    if different.len() > engine.MAX_IMAGES { fail failed("a box can use at most ${engine.MAX_IMAGES} images") }
+    let spec = engine.Spec { name: name.clone(), cpus: 2, memory_mb: std.num.max(total, 2048u64), services: move services }
+
+    let json = std.json.encode(spec)
+    if json.len() > SPEC_MAX { fail failed("the settings given with -e are too long: together they can be about 40 KB") }
+
+    sweep(home)
+    let part = "$home/boxes/.new-$name"
+    folder(part)?
+    errdefer { let _ = try std.os.remove_all(part) }
+    folder("$part/logs")?
+    let empty = std.sys.Fs.open("$lib/empty.ext4", .Read)?
+    defer std.os.close_quiet(move empty)
+    let cloned = std.os.clone_file_fd_to_path(empty, "$part/disk") catch { std.os.Errno { code } => {
+        if code == std.os.EXDEV { fail failed("PULO_HOME and PULO_LIB must be on the same APFS disk, so a new disk can be copied instantly") }
+        fail std.os.Errno { code: code }
+    } }
+    if !cloned { fail failed("PULO_HOME must be on an APFS disk, so a new disk can be copied instantly") }
+    let file = std.sys.Fs.open("$part/box.json", .CreateNew)?
+    defer std.os.close_quiet(move file)
+    // Passwords can be in the variables, so no one else may read this.
+    std.os.fchmod(file.borrow().raw_fd(), 384)?
+    std.sys.Fs.write_all(file, json)?
+    // On the disk before the box gets its name, or a power cut could leave it with no settings.
+    std.sys.Fs.sync(file, .Ordered)?
+    std.os.rename(part, box_dir(home, name))?
+    box_dir(home, name)
+}
+
+/// Starts `pulo engine` in a session of its own, so it outlives this command. Returns its process.
+fn spawn_engine(dir: str) -> i32 needs { Sys, std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(self_path()?)
+    cmd.args.push("engine")
+    cmd.args.push(dir.clone())
+    // Only this run's messages, so a failure never shows an older one.
+    let log = std.sys.Stream.File { path: "$dir/logs/engine.log", append: false }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail failed("could not start the engine") }
+    }
+    let pid = child.pid().to_i32()
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+    pid
+}
+
+/// Starts the box's engine unless it's running. Returns the process to watch, or 0 when it isn't ours.
+///
+/// It returns once the engine holds the box, so no other command can remove it or start it twice.
+fn launch(home: str, name: str) -> i32
+    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { Failed, std.sys.IoError, std.os.Errno } {
+    let lock = lock_boxes(home)?
+    defer std.os.close_quiet(move lock)
+    require_box(home, name)?
+    let dir = box_dir(home, name)
+    if alive(dir) { return 0 }
+    let pid = spawn_engine(dir)?
+    // An engine that ends at once is noticed by `wait_ready`, which shows why.
+    for _ in 0..100 { if alive(dir) { break }; std.time.sleep(std.time.millis(10)) }
+    pid
+}
+
+/// Whether to keep waiting for a box, going by what its engine says.
+enum Verdict {
+    Wait
+    Ready
+    /// The service at this place in the list has exited.
+    Exited { service: u64 }
+    Broken { why: str }
+}
+
+fn verdict(s: engine.Status) -> Verdict {
+    if s.status == "failed" { return .Broken { why: s.error.clone() } }
+    if s.status == "stopping" { return .Broken { why: "the box was stopped while starting" } }
+    for i in 0..s.services.len() { if s.services[i].status == "exited" { return .Exited { service: i } } }
+    if (s.services.all { x => x.status == "ready" }) { .Ready } else { .Wait }
+}
+
+/// The last lines of a log, to show why something failed.
+fn tail(path: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return "" } }
+    defer std.os.close_quiet(move fd)
+    let size = fd.lseek(0, std.os.SEEK_END) ?? 0
+    let from = if size > TAIL_BYTES { size - TAIL_BYTES } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(size - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    last_lines(std.sys.decode_utf8_lossy(buf[0..n].to_vec()), TAIL_LINES)
+}
+
+fn last_lines(text: str, want: u64) -> str {
+    let all = text.lines()
+    let out = std.bytes.Bytes.new()
+    for i in (if all.len() > want { all.len() - want } else { 0 })..all.len() {
+        out.push_str("  ")
+        out.push_str(all[i])
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// The service's limit as saved, or the default when the file can't be read.
+fn memory_of(dir: str, service: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/box.json") catch { std.sys.IoError { .. } => { return DEFAULT_MEMORY_MB }, std.Malformed { .. } => { return DEFAULT_MEMORY_MB } }
+    let spec = std.json.decode<engine.Spec>(text) catch { std.json.Bad { .. } => { return DEFAULT_MEMORY_MB } }
+    for s in spec.services { if s.name == service { return s.memory_mb } }
+    DEFAULT_MEMORY_MB
+}
+
+fn memory_hint(box_name: str, service: str, memory_mb: u64) -> str {
+    "It may have run out of memory: see 'pulo logs $box_name', remove the box with 'pulo rm $box_name', and run it again with more, as in -m $service=${memory_mb * 2}m."
+}
+
+/// Waits until every service is ready or one exits. `pid` is the engine, or 0 when another command started it.
+fn wait_ready(name: str, dir: str, pid: i32) needs { engine.Posix, Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let until = std.perf.now_ns() + WAIT_NS
+    let last: Option<engine.Status> = .None
+    let kept = "The box is kept: see 'pulo logs $name', or remove it with 'pulo rm $name'."
+    let exit_status: Vec<i32> = [0]
+    while std.perf.now_ns() < until {
+        if ask(dir, "status", 1000) is .Some(s) {
+            match verdict(s) {
+                .Ready => { return }
+                .Wait => {}
+                .Exited { service } => {
+                    let x = s.services[service]
+                    let why = if s.error == "" { "" } else { "\n${s.error}" }
+                    // 137 is what Linux's out-of-memory killer leaves behind.
+                    let advice = if x.code == 137 { memory_hint(name, x.name, memory_of(dir, x.name)) } else { kept.clone() }
+                    fail failed("service ${x.name} exited with code ${x.code}$why\n${tail("$dir/logs/${x.name}.log")}$advice")
+                }
+                .Broken { why } => { fail failed("$why\n${tail("$dir/logs/engine.log")}$kept") }
+            }
+            last = .Some(s.clone())
+        }
+        if (pid > 0 && Sys.waitpid(pid, mut exit_status, 1) == pid) || (pid == 0 && !alive(dir)) { fail failed("the engine stopped\n${tail("$dir/logs/engine.log")}$kept") }
+        std.time.sleep(std.time.millis(100))
+    }
+    if last is .Some(s) {
+        for x in s.services {
+            if x.status != "ready" { fail failed("service ${x.name} is not ready after 60 s\n${tail("$dir/logs/${x.name}.log")}$kept") }
+        }
+    }
+    fail failed("the box did not start within 60 s\n${tail("$dir/logs/engine.log")}$kept")
+}
+
+/// Asks the engine to stop, and waits until it has gone. Returns what went wrong with that, if anything.
+fn stop(name: str, dir: str) -> str needs { engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let trouble = ""
+    // An engine that has only just started may not have its socket yet.
+    for _ in 0..50 {
+        if !alive(dir) { return "" }
+        if ask(dir, "stop", STOP_WAIT_MS) is .Some(s) { if s.status == "stopping" { trouble = s.error.clone() }; break }
+        std.time.sleep(std.time.millis(100))
+    }
+    for _ in 0..100 {
+        if !alive(dir) { return trouble }
+        std.time.sleep(std.time.millis(50))
+    }
+    fail failed("$name did not stop; see $dir/logs/engine.log")
+}
+
+/// Removes a box that has stopped.
+fn remove(home: str, name: str) needs { std.os.Libc, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let lock = lock_boxes(home)?
+    defer std.os.close_quiet(move lock)
+    require_box(home, name)?
+    if alive(box_dir(home, name)) { fail failed("$name was started again in the meantime, so it's still there") }
+    sweep(home)
+    let gone = "$home/boxes/.gone-$name"
+    std.os.rename(box_dir(home, name), gone)?
+    std.os.remove_all(gone)?
+}
+
+fn saying(status: str, services: Vec<(str, str)>) -> engine.Status {
+    let list: Vec<engine.ServiceState> = []
+    for (name, s) in services { list.push(engine.ServiceState { name: name.clone(), status: s.clone(), code: 0, ports: [] }) }
+    engine.Status { status: status.clone(), services: move list, error: "why" }
+}
+
+test "waiting ends when all are ready or one exits" {
+    assert verdict(saying("starting", [("a", "ready"), ("b", "starting")])) is .Wait
+    assert verdict(saying("running", [("a", "ready"), ("b", "running")])) is .Wait
+    assert verdict(saying("running", [("a", "ready"), ("b", "ready")])) is .Ready
+    assert verdict(saying("running", [("a", "starting"), ("b", "exited")])) is .Exited { service: 1 }
+    assert verdict(saying("failed", [("a", "ready")])) is .Broken { .. }
+}
+
+test "ports skip the ones taken or in use" {
+    assert choose_ports(3, 42000, [42001]) { p => p == 42002 } == .Some([42000, 42003, 42004])
+    assert choose_ports(0, 42000, []) { _ => true } == .Some([])
+    assert choose_ports(1, 42000, []) { _ => true } == .None
+}
+
+test "the memory advice doubles the limit and shows the option" {
+    assert memory_hint("demo", "db", 1024).contains("-m db=2048m")
+}
+
+test "only the end of a log is shown" {
+    assert last_lines("a\nb\nc\n", 2) == "  b\n  c\n"
+    assert last_lines("", 2) == ""
+}

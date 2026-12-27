@@ -1,0 +1,74 @@
+/// Who a service runs as, worked out from the image's own user list.
+namespace pulo_guest
+
+struct Person { uid: u32, gid: u32, groups: Vec<u32>, home: str }
+
+fn id_number(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s) catch { _ => { return .None } }
+    if n < ID_COUNT.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// `spec` is `user`, `user:group` or empty, each a name or a number, as in an image's `USER`.
+/// `passwd` and `group` are the texts of those files. `.None` when a name isn't in them.
+fn find_person(spec: str, passwd: str, group: str) -> Option<Person> {
+    let parts = spec.split(":")
+    let user = if parts[0].is_empty() { "0" } else { parts[0].clone() }
+    let person = Person { uid: 0, gid: 0, groups: [], home: "/" }
+    let number = id_number(user)
+    let found = false
+    let name = ""
+    for line in passwd.lines() {
+        let f = line.split(":")
+        if f.len() < 6 || found { continue }
+        let .Some(uid) = id_number(f[2]) else { continue }
+        // A name wins over a number, so a user really called "1000" works.
+        if f[0] != user && number != .Some(uid) { continue }
+        person = Person { uid: uid, gid: id_number(f[3]) ?? 0, groups: [], home: if f[5].is_empty() { "/" } else { f[5].clone() } }
+        name = f[0].clone()
+        found = true
+    }
+    if !found {
+        let .Some(uid) = number else { return .None }
+        person.uid = uid
+    }
+    let wanted: Option<str> = if parts.len() > 1 && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+    let settled = wanted is .None
+    for line in group.lines() {
+        let f = line.split(":")
+        if f.len() < 4 { continue }
+        let .Some(gid) = id_number(f[2]) else { continue }
+        if wanted is .Some(w) {
+            if f[0] == w { person.gid = gid; settled = true }
+        } else if !name.is_empty() && f[3].split(",").contains(name) {
+            person.groups.push(gid)
+        }
+    }
+    if !settled {
+        let .Some(gid) = id_number(wanted ?? "") else { return .None }
+        person.gid = gid
+    }
+    .Some(move person)
+}
+
+const PASSWD: str = "root:x:0:0:root:/root:/bin/sh\npostgres:x:70:70::/var/lib/postgresql:/bin/sh\nmq:x:999:998::/var/lib/mq:/sbin/nologin\n"
+const GROUP: str = "root:x:0:root\ndisk:x:6:root,postgres\npostgres:x:70:\nmq:x:998:mq\nssl:x:101:postgres\n"
+
+fn who(spec: str) -> str {
+    match find_person(spec, PASSWD, GROUP) {
+        .Some(p) => "${p.uid}:${p.gid} ${p.groups} ${p.home}"
+        .None => "nobody"
+    }
+}
+
+test "who a service runs as" {
+    assert who("") == "0:0 [0, 6] /root"
+    assert who("postgres") == "70:70 [6, 101] /var/lib/postgresql"
+    assert who("999") == "999:998 [998] /var/lib/mq"
+    assert who("999:0") == "999:0 [] /var/lib/mq"
+    assert who("mq:ssl") == "999:101 [] /var/lib/mq"
+    assert who("1234") == "1234:0 [] /"
+    assert who("1234:5678") == "1234:5678 [] /"
+    assert who("nobody-here") == "nobody"
+    assert who("mq:no-such-group") == "nobody"
+    assert who("70000") == "nobody"
+}

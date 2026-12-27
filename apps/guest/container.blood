@@ -1,0 +1,418 @@
+/// Starts a service in a locked-down container.
+namespace pulo_guest
+
+// mount(2) flags
+const MS_RDONLY: u64 = 1
+const MS_NOSUID: u64 = 2
+const MS_NODEV: u64 = 4
+const MS_NOEXEC: u64 = 8
+const MS_REMOUNT: u64 = 32
+const MS_BIND: u64 = 4096
+const MS_REC: u64 = 16384
+const MS_PRIVATE: u64 = 262144
+
+/// NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET
+const NEW_NAMESPACES: i32 = 0x7E020000
+
+/// The Linux capabilities root in a container keeps: changing file owners and modes, switching
+/// user, signalling its own processes and using low ports. Docker allows five more.
+/// CHOWN 0, DAC_OVERRIDE 1, FOWNER 3, FSETID 4, KILL 5, SETGID 6, SETUID 7, NET_BIND_SERVICE 10
+const KEPT_CAPS: u32 = 0x4FB
+
+/// Room for a big Java or Erlang server, but not for a fork bomb.
+const PIDS_MAX: str = "2048"
+
+/// Everything needed to start one service.
+struct Plan {
+    index: u64
+    name: str
+    /// The image, unpacked. Shared, and never written to.
+    image: str
+    bundle: Bundle
+    env: Vec<str>
+    memory_mb: u64
+    /// `name address` lines for every service in the box.
+    hosts: str
+}
+
+struct Running {
+    /// Our child: it lives outside the container and ends with it.
+    keeper: i32
+    /// The container's first process, as seen from outside.
+    init: i32
+    /// Where its output arrives.
+    output: i32
+}
+
+fn cgroup(p: Plan) -> str { "/sys/fs/cgroup/${p.name}" }
+fn run_dir(p: Plan) -> str { "/data/run/${p.name}" }
+fn volumes_dir(p: Plan) -> str { "/data/volumes/${p.name}" }
+
+fn bind(from: str, to: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let _ = Lx.mount(cstr(from)?, cstr(to)?, .None, MS_BIND, .None)?
+}
+
+fn read_only(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    bind(path, path)?
+    let flags = MS_BIND + MS_REMOUNT + MS_RDONLY + MS_NOSUID + MS_NODEV + MS_NOEXEC
+    let _ = Lx.mount(c"none", cstr(path)?, .None, flags, .None)?
+}
+
+/// A folder name for a volume path: `/var/lib/x` becomes `var%lib%x`.
+fn volume_name(path: str) -> str { path[1..path.len()].clone().replace("%", "%25").replace("/", "%") }
+
+/// Lays the service's own writable layer over the image. It is kept when the box stops, because not
+/// every image declares the folders its data is in.
+fn lay_over(p: Plan) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let dir = run_dir(p)
+    for part in ["upper", "work", "root"] { make_dirs("$dir/$part")? }
+    let _ = Lx.lchown(cstr("$dir/upper")?, ID_SHIFT, ID_SHIFT)?
+    make_dirs(volumes_dir(p))?
+    let _ = Lx.lchown(cstr(volumes_dir(p))?, ID_SHIFT, ID_SHIFT)?
+    let options = "lowerdir=${p.image},upperdir=$dir/upper,workdir=$dir/work"
+    let _ = Lx.mount(c"overlay", cstr("$dir/root")?, .Some(c"overlay"), 0, .Some(cstr(options)?))?
+}
+
+/// Where a service's kept folders are, while its files are being arranged.
+const KEPT: str = "/dev/kept"
+
+/// Gives the container its own /proc, /dev and /sys, then makes `root` the only files it can see.
+fn build_root(p: Plan, mut at: str) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let root = "${run_dir(p)}/root"
+    at = "make mounts private"
+    let _ = Lx.mount(c"none", c"/", .None, MS_REC + MS_PRIVATE, .None)?
+    at = "bind the image folder"
+    let _ = Lx.mount(cstr(root)?, cstr(root)?, .None, MS_BIND + MS_REC, .None)?
+    for dir in ["proc", "sys", "dev"] {
+        // An image could make one of these a symlink, and the mounts below would follow it.
+        // This removes anything except a real folder.
+        let _ = Lx.unlink(cstr("$root/$dir")?) catch { std.os.Errno { .. } => 0i32, _ => ? }
+        make_dirs("$root/$dir")?
+    }
+    at = "mount /proc"
+    let safe = MS_NOSUID + MS_NODEV + MS_NOEXEC
+    let _ = Lx.mount(c"proc", cstr("$root/proc")?, .Some(c"proc"), safe, .None)?
+    at = "mount /sys"
+    let _ = Lx.mount(c"sysfs", cstr("$root/sys")?, .Some(c"sysfs"), safe + MS_RDONLY, .None)?
+    // Where Java and others look up how much memory they may use.
+    let _ = Lx.mount(c"cgroup2", cstr("$root/sys/fs/cgroup")?, .Some(c"cgroup2"), safe + MS_RDONLY, .None)?
+    at = "mount /dev"
+    let _ = Lx.mount(c"tmpfs", cstr("$root/dev")?, .Some(c"tmpfs"), MS_NOSUID + MS_NOEXEC, .Some(c"mode=755,size=65536"))?
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        at = "bind /dev/$name"
+        let target = "$root/dev/$name"
+        let fd = Lx.open(cstr(target)?, 1 + 64, 438)?
+        let _ = Lx.close(fd)
+        bind("/dev/$name", target)?
+    }
+    at = "fill /dev"
+    let _ = Lx.symlink(c"/proc/self/fd", cstr("$root/dev/fd")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/0", cstr("$root/dev/stdin")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/1", cstr("$root/dev/stdout")?)?
+    let _ = Lx.symlink(c"/proc/self/fd/2", cstr("$root/dev/stderr")?)?
+    let _ = Lx.mkdir(cstr("$root/dev/shm")?, 1023)?
+    let _ = Lx.mount(c"shm", cstr("$root/dev/shm")?, .Some(c"tmpfs"), safe, .Some(c"mode=1777,size=134217728"))?
+    let _ = Lx.mkdir(cstr("$root/dev/pts")?, 493)?
+    let _ = Lx.mount(c"devpts", cstr("$root/dev/pts")?, .Some(c"devpts"), MS_NOSUID + MS_NOEXEC, .Some(c"newinstance,ptmxmode=0666,mode=0620"))?
+    let _ = Lx.symlink(c"pts/ptmx", cstr("$root/dev/ptmx")?)?
+    at = "protect /proc"
+    for path in ["sys", "sysrq-trigger", "irq", "bus", "fs"] { read_only_if_there("$root/proc/$path")? }
+    for path in ["kcore", "keys", "timer_list", "sched_debug"] { hide_if_there("$root/proc/$path")? }
+
+    at = "switch root"
+    let _ = Lx.mkdir(cstr("$root$KEPT")?, 448)?
+    bind(volumes_dir(p), "$root$KEPT")?
+    let _ = Lx.mkdir(cstr("$root/dev/outside")?, 448)?
+    let _ = Lx.pivot_root(cstr(root)?, cstr("$root/dev/outside")?)?
+    let _ = Lx.chdir(c"/")?
+    // The image decides where its links lead, so the VM's files must be out of reach before any path
+    // in it is used. After this, the worst a link can do is lead to the service's own files.
+    let _ = Lx.umount(c"/dev/outside", 2)?
+    let _ = Lx.rmdir(c"/dev/outside")?
+    for path in p.bundle.volumes {
+        at = "attach the volume $path"
+        attach_volume(path)?
+    }
+    let _ = Lx.umount(cstr(KEPT)?, 2)?
+    let _ = Lx.rmdir(cstr(KEPT)?)?
+    at = "write /etc/hosts"
+    make_dirs("/etc")?
+    write_new("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n${p.hosts}")?
+    write_new("/etc/hostname", "${p.name}\n")?
+    write_new("/etc/resolv.conf", "")?
+}
+
+/// Leaves a file that is already right alone: on a full disk, writing it again would fail.
+fn write_new(path: str, text: str) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let now = std.sys.Fs.read_text(path) catch { _ => "no such file" }
+    if now != text { put_file(path, text)? }
+}
+
+/// Puts a kept folder at `path`. A new one starts with what the image has there.
+fn attach_volume(path: str) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let kept = "$KEPT/${volume_name(path)}"
+    make_dirs(path)?
+    if !std.sys.Fs.exists(kept)? {
+        // Complete and on the disk before it gets its name, in case the power goes.
+        remove_tree("$kept.part")?
+        // With `/.`, a link to a folder counts as the folder.
+        copy_tree("$path/.", "$kept.part")?
+        Lx.sync()
+        let _ = Lx.rename(cstr("$kept.part")?, cstr(kept)?)?
+    }
+    bind(kept, path)?
+}
+
+/// Copies files, folders and links with their owners and permissions.
+fn copy_tree(from: str, to: str) needs { Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let s = std.sys.CStat { words: [0; 18] }
+    let _ = Lx.lstat(cstr(from)?, mut s)?
+    let mode = std.sys.stat_mode(s).to_u32()
+    let kind = mode / 4096
+    let target = cstr(to)?
+    if kind == 4 {
+        let _ = Lx.mkdir(target, 448)?
+        for e in std.sys.Fs.list(from)? { copy_tree("$from/${e.name}", "$to/${e.name}")? }
+    } else if kind == 10 {
+        let _ = Lx.symlink(cstr(read_link(from)?)?, target)?
+    } else if kind == 8 {
+        let source = Lx.open(cstr(from)?, 32768, 0)?
+        defer { let _ = Lx.close(source) }
+        let out = Lx.open(target, 1 + 64 + 128 + 32768, 384)?
+        defer { let _ = Lx.close(out) }
+        copy(source, out)?
+    } else {
+        return // sockets and pipes mean nothing once copied
+    }
+    let _ = Lx.lchown(target, std.sys.stat_uid(s), std.sys.stat_gid(s))?
+    if kind != 10 { let _ = Lx.chmod(target, mode % 4096)? }
+}
+
+fn read_only_if_there(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    read_only(path) catch {
+        std.os.Errno { code } => { if code != ENOENT { fail std.os.Errno { code: code } } }
+        _ => ?
+    }
+}
+
+fn hide_if_there(path: str) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    bind("/dev/null", path) catch {
+        std.os.Errno { code } => { if code != ENOENT { fail std.os.Errno { code: code } } }
+        _ => ?
+    }
+}
+
+/// The system-call filter: only calls in `ALLOWED`, on arm64 only, with three calls checked further.
+fn filter_code() -> Vec<Insn> {
+    let load: u16 = 0x20
+    let equal: u16 = 0x15
+    let at_least: u16 = 0x35
+    let above: u16 = 0x25
+    let any_bit: u16 = 0x45
+    let done: u16 = 0x06
+    let allow: u32 = 0x7FFF0000
+    let refuse: u32 = 0x00050001 // EPERM
+    let missing: u32 = 0x00050026 // ENOSYS
+    let kill: u32 = 0x80000000
+    let v: Vec<Insn> = [
+        Insn { code: load, yes: 0, no: 0, k: 4 }, // which CPU type the call is for
+        Insn { code: equal, yes: 1, no: 0, k: 0xC00000B7 },
+        Insn { code: done, yes: 0, no: 0, k: kill },
+        Insn { code: load, yes: 0, no: 0, k: 0 }, // the call's number
+        // socket and socketpair: no AF_ALG (38) and no AF_VSOCK (40), which is our private channel to the Mac.
+        Insn { code: equal, yes: 1, no: 0, k: 198 },
+        Insn { code: equal, yes: 0, no: 5, k: 199 },
+        Insn { code: load, yes: 0, no: 0, k: 16 },
+        Insn { code: equal, yes: 2, no: 0, k: 38 },
+        Insn { code: equal, yes: 1, no: 0, k: 40 },
+        Insn { code: done, yes: 0, no: 0, k: allow },
+        Insn { code: done, yes: 0, no: 0, k: refuse },
+        // clone: new processes and threads, but no new namespaces.
+        Insn { code: equal, yes: 0, no: 4, k: 220 },
+        Insn { code: load, yes: 0, no: 0, k: 16 },
+        Insn { code: any_bit, yes: 1, no: 0, k: 0x7E020000 },
+        Insn { code: done, yes: 0, no: 0, k: allow },
+        Insn { code: done, yes: 0, no: 0, k: refuse },
+        // clone3 hides its flags from filters. "Not supported" makes libraries use clone.
+        Insn { code: equal, yes: 0, no: 1, k: 435 },
+        Insn { code: done, yes: 0, no: 0, k: missing },
+    ]
+    for r in ALLOWED {
+        v.push(Insn { code: at_least, yes: 0, no: 2, k: r.0 })
+        v.push(Insn { code: above, yes: 1, no: 0, k: r.1 })
+        v.push(Insn { code: done, yes: 0, no: 0, k: allow })
+    }
+    v.push(Insn { code: done, yes: 0, no: 0, k: refuse })
+    v
+}
+
+/// Gives up every power the program doesn't need. Nothing after this can take them back.
+fn lock_down(mut at: str) needs { Lx } fails { std.os.Errno } {
+    at = "drop capabilities"
+    for cap in 0..41u32 {
+        let kept = cap < 32 && (KEPT_CAPS / (1u32 << cap)) % 2 == 1
+        if !kept { let _ = Lx.prctl(24, cap.to_u64(), 0, 0, 0)? }
+    }
+    let caps = CapData { eff_lo: KEPT_CAPS, perm_lo: KEPT_CAPS, inh_lo: 0, eff_hi: 0, perm_hi: 0, inh_hi: 0 }
+    let _ = Lx.capset(CapHeader { version: 0x20080522, pid: 0 }, caps)?
+    at = "forbid new privileges"
+    let _ = Lx.prctl(38, 1, 0, 0, 0)?
+    at = "install the system-call filter"
+    let code = filter_code()
+    let same: Vec<u8> = []
+    let len = code.len().to_u16()
+    let address = Lx.address_of(mut code, same, 0)
+    let _ = Lx.syscall_filter(277, 1, 0, Filter { len: len, code: address })?
+    // Keeps `code` alive until the kernel has copied it.
+    assert code.len() == len.to_u64()
+}
+
+/// Replaces this process with the image's program. Returns only on failure.
+fn exec(p: Plan, person: Person) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let args: Vec<str> = p.bundle.entrypoint.clone()
+    for a in p.bundle.cmd { args.push(a.clone()) }
+    if args.is_empty() { fail std.Malformed { at: 0 } }
+    let env = p.env.clone()
+    for e in ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=${person.home}", "HOSTNAME=${p.name}"] {
+        let key = e[0..(e.find("=") ?? 0) + 1].clone()
+        if !(env.any { o => o.starts_with(key) }) { env.push(e.clone()) }
+    }
+    let argv: Vec<u64> = []
+    for a in args { argv.push(cstr(a)?.as_ptr()) }
+    argv.push(0)
+    let envp: Vec<u64> = []
+    let path = ""
+    for e in env {
+        envp.push(cstr(e)?.as_ptr())
+        if e.starts_with("PATH=") { path = e[5..e.len()].clone() }
+    }
+    envp.push(0)
+    if args[0].contains("/") { let _ = Lx.execve(cstr(args[0])?, argv, envp)? }
+    for dir in path.split(":") {
+        let _ = Lx.execve(cstr("$dir/${args[0]}")?, argv, envp) catch {
+            std.os.Errno { code } => { if code != ENOENT && code != 20 { fail std.os.Errno { code: code } }; 0i32 }
+            _ => ?
+        }
+    }
+    fail std.os.Errno { code: ENOENT }
+}
+
+/// The container's first process: everything here happens inside its own namespaces.
+fn inside(p: Plan, mut at: str) needs { Lx, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    provide { std.mem.Arena } {
+        at = "start a session"
+        let _ = Lx.setsid()?
+        let _ = Lx.sethostname(std.bytes.of_str(p.name))?
+        at = "join the network"
+        join_network(p.index)?
+        build_root(p, mut at)?
+        at = "find the user \"${p.bundle.user}\" in the image"
+        let passwd = std.sys.Fs.read_text("/etc/passwd") catch { _ => "" }
+        let group = std.sys.Fs.read_text("/etc/group") catch { _ => "" }
+        let .Some(person) = find_person(p.bundle.user, passwd, group) else { fail std.Malformed { at: 0 } }
+        // Programs often reopen /dev/stdout, which only its owner may do.
+        let _ = Lx.fchown(1, person.uid, person.gid)?
+        at = "enter ${p.bundle.workdir}"
+        make_dirs(p.bundle.workdir)?
+        lock_down(mut at)?
+        at = "switch user"
+        let _ = Lx.setgroups(person.groups.len(), person.groups)?
+        let _ = Lx.setresgid(person.gid, person.gid, person.gid)?
+        let _ = Lx.setresuid(person.uid, person.uid, person.uid)?
+        at = "enter ${p.bundle.workdir}"
+        let _ = Lx.chdir(cstr(p.bundle.workdir)?)?
+        at = "open /dev/null"
+        let null = Lx.open(c"/dev/null", 0, 0)?
+        let _ = Lx.dup2(null, 0)?
+        for fd in 3..256i32 { let _ = Lx.close(fd) }
+        let _ = Lx.umask(18)
+        let _ = Lx.signal(13, 0)
+        let _ = Lx.signal(17, 0)
+        at = "run ${if p.bundle.entrypoint.is_empty() { (p.bundle.cmd.get(0) ?? "anything: the image names no program").clone() } else { p.bundle.entrypoint[0].clone() }}"
+        exec(p, person)?
+    }
+}
+
+/// A `waitpid` status as shells report it: the program's own code, or 128 plus the signal that killed it.
+fn exit_code(status: i32) -> i32 { if status % 128 == 0 { status / 256 % 256 } else { 128 + status % 128 } }
+
+fn new_pipe() -> Vec<i32> needs { Lx } fails { std.os.Errno } {
+    let ends: Vec<i32> = [0, 0]
+    let _ = Lx.pipe(mut ends)?
+    ends
+}
+
+fn set_limits(p: Plan) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    make_dirs(cgroup(p))?
+    write_file("${cgroup(p)}/memory.max", "${p.memory_mb * 1048576}")?
+    write_file("${cgroup(p)}/memory.oom.group", "1")?
+    write_file("${cgroup(p)}/pids.max", PIDS_MAX)?
+}
+
+/// Starts the service and returns once its first process exists.
+fn start_service(p: Plan) -> Running needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    provide { std.mem.Arena } { set_limits(p)?; lay_over(p)? }
+    let up = new_pipe()?
+    let down = new_pipe()?
+    let output = new_pipe()?
+    // Opened again so that only our end never waits: the service could read its own output before us.
+    let ours = provide { std.mem.Arena } { Lx.open(cstr("/proc/self/fd/${output[0]}")?, 2048 + 524288, 0)? }
+    let _ = Lx.close(output[0])
+    let _ = Lx.fchown(output[1], ID_SHIFT, ID_SHIFT)?
+    let keeper = Lx.fork()?
+    if keeper == 0 {
+        let _ = try Lx.dup2(output[1], 1)
+        let _ = try Lx.dup2(output[1], 2)
+        let at: str = "create namespaces"
+        keep(p, up[1], down[0], mut at) catch {
+            std.os.Errno { code } => std.sys.Stdio.eprintln("Pulo could not $at (errno $code)")
+            _ => std.sys.Stdio.eprintln("Pulo could not $at")
+        }
+        Lx.exit_now(125)
+    }
+    // Ours are closed at once, so that a keeper that dies ends the reading below.
+    for fd in [up[1], down[0], output[1]] { let _ = Lx.close(fd) }
+    defer { let _ = Lx.close(up[0]); let _ = Lx.close(down[1]) }
+    provide { std.mem.Arena } {
+        // Under its limits before it can do anything.
+        write_file("${cgroup(p)}/cgroup.procs", "$keeper")?
+        write_all(down[1], b"1")?
+        let word: Vec<u8> = [0]
+        if read_full(up[0], mut word)? != 1 { fail std.Malformed { at: 0 } }
+        write_file("/proc/$keeper/uid_map", "0 $ID_SHIFT $ID_COUNT\n")?
+        write_file("/proc/$keeper/gid_map", "0 $ID_SHIFT $ID_COUNT\n")?
+        plug_in(p.index, keeper)?
+        write_all(down[1], b"2")?
+        let pid: Vec<u8> = Vec.filled<u8>(4, 0)
+        if read_full(up[0], mut pid)? != 4 { fail std.Malformed { at: 0 } }
+        let init = pid[0].to_i32() + pid[1].to_i32() * 256 + pid[2].to_i32() * 65536
+        Running { keeper: keeper, init: init, output: ours }
+    }
+}
+
+/// Runs in the keeper: enters the namespaces, starts the first process and waits for it.
+fn keep(p: Plan, up: i32, down: i32, mut at: str) needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let word: Vec<u8> = [0]
+    let _ = read_full(down, mut word)?
+    let _ = Lx.unshare(NEW_NAMESPACES)?
+    write_all(up, b"1")?
+    let _ = read_full(down, mut word)?
+    at = "become the container's root"
+    let none: Vec<u32> = []
+    let _ = Lx.setresgid(0, 0, 0)?
+    let _ = Lx.setresuid(0, 0, 0)?
+    let _ = Lx.setgroups(0, none)?
+    let init = Lx.fork()?
+    if init == 0 { inside(p, mut at)?; return }
+    write_all(up, [(init % 256).to_u8(), (init / 256 % 256).to_u8(), (init / 65536 % 256).to_u8(), 0u8])?
+    // Its output must end when it does, not when we do.
+    for fd in 0..256i32 { let _ = Lx.close(fd) }
+    let status: Vec<i32> = [0]
+    let _ = Lx.waitpid(init, mut status, 0)?
+    Lx.exit_now(exit_code(status[0]))
+}
+
+test "volume folder names" {
+    assert volume_name("/var/lib/x") == "var%lib%x"
+    assert volume_name("/a%b/c") == "a%25b%c"
+}

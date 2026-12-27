@@ -1,0 +1,163 @@
+/// `ps` and `logs`: what a box is doing.
+namespace pulo
+
+const CHUNK: u64 = 1_048_576
+
+@derive(std.Json)
+struct Shown { name: str, status: str, services: Vec<engine.ServiceState>, error: str }
+
+@derive(std.Json)
+struct Listing { boxes: Vec<Shown> }
+
+/// What the engine says, or what the folder shows when there is no engine.
+fn shown(home: str, name: str) -> Shown needs { engine.Posix, std.os.Libc, std.sys.Fs } fails { Failed } {
+    let dir = box_dir(home, name)
+    if ask(dir, "status", 2000) is .Some(s) {
+        return Shown { name: name.clone(), status: s.status.clone(), services: s.services.clone(), error: s.error.clone() }
+    }
+    let status = if alive(dir) { "starting" } else { "stopped" }
+    let services: Vec<engine.ServiceState> = []
+    for s in read_spec(home, name)?.services {
+        let ports: Vec<engine.PortState> = []
+        for p in s.ports { ports.push(engine.PortState { container: p.container, host: p.host, open: false }) }
+        services.push(engine.ServiceState { name: s.name.clone(), status: status.clone(), code: 0, ports: move ports })
+    }
+    Shown { name: name.clone(), status: status.clone(), services: move services, error: "" }
+}
+
+fn status_word(b: Shown, s: engine.ServiceState) -> str {
+    if b.status == "failed" || b.status == "stopping" { return b.status.clone() }
+    if s.status == "exited" { "exited (${s.code})" } else { s.status.clone() }
+}
+
+fn addresses(s: engine.ServiceState) -> str {
+    let out: Vec<str> = []
+    for p in s.ports { out.push("127.0.0.1:${p.host} -> ${p.container}") }
+    if out.is_empty() { "-" } else { std.text.join(out, ", ") }
+}
+
+/// Rows with columns as wide as their longest entry.
+fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], row[i].len())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        for i in 0..row.len() {
+            out.push_str(row[i])
+            if i + 1 < row.len() { for _ in row[i].len()..widths[i] + 2 { out.push_byte(32) } }
+        }
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+fn boxes_table(boxes: Vec<Shown>) -> str {
+    let rows: Vec<Vec<str>> = [["BOX", "SERVICE", "STATUS", "ADDRESS"]]
+    for b in boxes {
+        for s in b.services { rows.push([b.name.clone(), s.name.clone(), status_word(b, s), addresses(s)]) }
+    }
+    table(rows)
+}
+
+/// The end of `run` and `start`: the box's services and where to reach them.
+fn print_box(home: str, name: str, json: bool) needs { engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let b = shown(home, name)?
+    if json { say("${std.json.encode(b)}\n")? } else { say(boxes_table([move b]))? }
+}
+
+fn print_boxes(home: str, json: bool) needs { engine.Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let boxes: Vec<Shown> = []
+    for name in box_names(home) {
+        match try shown(home, name) {
+            .Ok(b) => boxes.push(b.clone())
+            .Err(e) => std.sys.Stdio.eprintln("error: ${e.why}")
+        }
+    }
+    if json { say("${std.json.encode(Listing { boxes: move boxes })}\n")? }
+    else if boxes.is_empty() { say("No boxes. Make one with 'pulo run BOX IMAGE'.\n")? }
+    else { say(boxes_table(boxes))? }
+}
+
+/// Puts `name | ` before every line when several logs are shown together.
+fn prefixed(text: str, prefix: str) -> str {
+    if prefix == "" { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        out.push_str(prefix)
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// A log being read: where it is, and how far we are.
+struct Follow { path: str, prefix: str, at: u64 = 0, inode: u64 = 0 }
+
+/// Prints the whole lines from `from` on, and returns how far it got.
+fn print_from(path: str, prefix: str, from: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return from } }
+    defer std.os.close_quiet(move fd)
+    let at = from
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+    while true {
+        let n = fd.pread(mut buf, at) ?? 0
+        let end = n
+        while end > 0 && buf[end - 1] != 10 { end -= 1 }
+        // A line longer than the whole buffer is printed in pieces.
+        if end == 0 && n == CHUNK { end = n }
+        if end == 0 { break }
+        say(prefixed(std.sys.decode_utf8_lossy(buf[0..end].to_vec()), prefix))?
+        at += end
+    }
+    at
+}
+
+fn print_logs(home: str, name: str, service: str, follow: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let spec = read_spec(home, name)?
+    let dir = box_dir(home, name)
+    let names: Vec<str> = []
+    for s in spec.services { names.push(s.name.clone()) }
+    if service != "" {
+        if !names.contains(service) && service != "console" && service != "engine" {
+            fail failed("$name has no service called $service; it has ${std.text.join(names, ", ")}")
+        }
+        names = [service.clone()]
+    }
+    let logs: Vec<Follow> = []
+    for n in names { logs.push(Follow { path: "$dir/logs/$n.log", prefix: if names.len() > 1 { "$n | " } else { "" } }) }
+    for i in 0..logs.len() {
+        let _ = print_from("${logs[i].path}.1", logs[i].prefix, 0)?
+        match try std.sys.Fs.lstat(logs[i].path) {
+            .Ok(st) => { logs[i].inode = st.inode }
+            .Err(_) => {}
+        }
+        logs[i].at = print_from(logs[i].path, logs[i].prefix, 0)?
+    }
+    while follow && (std.sys.Fs.exists("$dir/box.json") ?? false) {
+        std.time.sleep(std.time.millis(200))
+        for i in 0..logs.len() {
+            let st = std.sys.Fs.lstat(logs[i].path) catch { std.sys.IoError { .. } => { continue } }
+            if st.inode != logs[i].inode {
+                // It was rotated: finish the old file under its new name first.
+                if logs[i].inode != 0 { let _ = print_from("${logs[i].path}.1", logs[i].prefix, logs[i].at)? }
+                logs[i].inode = st.inode
+                logs[i].at = 0
+            }
+            if st.len > logs[i].at { logs[i].at = print_from(logs[i].path, logs[i].prefix, logs[i].at)? }
+        }
+    }
+}
+
+test "columns line up" {
+    assert table([["A", "B"], ["long", "x"]]) == "A     B\nlong  x\n"
+}
+
+test "several logs are told apart" {
+    assert prefixed("a\nb\n", "") == "a\nb\n"
+    assert prefixed("a\nb\n", "db | ") == "db | a\ndb | b\n"
+}

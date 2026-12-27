@@ -1,0 +1,305 @@
+/// The engine's one loop: it waits for the VM, the guest, local connections and `engine.sock` at the
+/// same time, and sleeps when there is nothing to do.
+namespace engine
+
+const CONTROL_PORT: u32 = 1024
+const TUNNEL_PORT: u32 = 1025
+const CONTROL_TAG: u32 = 0xFFFFFFFF
+/// Across the whole box. Each uses two descriptors and two buffers.
+const MAX_CONNECTIONS: u64 = 100
+const MAX_CLIENTS: u64 = 16
+/// `engine.log` is not rotated, so the guest only gets to add this many lines to it.
+const MAX_GUEST_NOTES: u64 = 100
+const BOOT_NS: u64 = 15_000_000_000
+const RETRY_NS: u64 = 2_000_000
+/// How long the guest gets to stop before the power is cut.
+const STOP_NS: u64 = 20_000_000_000
+
+/// A port on the Mac that leads to a port in one service.
+@derive(Copy)
+struct Listener { fd: i32, service: u16, port: u16 }
+
+/// A local connection waiting for its partner in the VM.
+@derive(Copy)
+struct Pending { fd: i32, service: u16, port: u16 }
+
+/// Someone asking on `engine.sock`.
+struct Client { fd: i32, said: std.bytes.Bytes, reply: Vec<u8> = [], sent: u64 = 0, wants_stop: bool = false }
+
+struct Box {
+    order_services: Spec
+    devices: Vec<str>
+    status: Status
+    socket: i32
+    listeners: Vec<Listener>
+    console: i32
+    console_log: Log
+    console_lines: Lines
+    logs: Vec<Log>
+    control: i32 = -1
+    said: Lines
+    pairs: Vec<Pair> = []
+    waiting: Map<u32, Pending>
+    next_tag: u32 = 0
+    clients: Vec<Client> = []
+    boot_by: u64 = 0
+    retry_at: u64 = 0
+    stop_by: u64 = 0
+    done: bool = false
+    failed: bool = false
+    notes: u64 = 0
+    /// Readable when macOS asks us to end, as it does before it shuts down.
+    signals: i32 = -1
+}
+
+/// The engine's own messages go to its output, which is `logs/engine.log`.
+fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn write_all(fd: i32, text: str) needs { Posix } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() { at += Posix.write(fd, bytes[at..bytes.len()])?.to_u64() }
+}
+
+/// The loop must never wait on one connection, so one that can't be made so is dropped.
+fn nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    match try std.os.fcntl_nonblocking(fd, true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+fn begin_stop(mut b: Box) needs { Posix } {
+    if b.stop_by > 0 { return }
+    b.stop_by = std.perf.now_ns() + STOP_NS
+    if !b.failed { b.status.status = "stopping" }
+    // Without a guest to ask, there is nothing to save.
+    if b.control < 0 { b.done = true; return }
+    write_all(b.control, "{\"stop\":true}\n") catch { std.os.Errno { .. } => { b.done = true } }
+}
+
+fn read_console(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let n = Posix.read(b.console, mut part) catch { std.os.Errno { .. } => 0i64 }
+    if n <= 0 { return }
+    for line in b.console_lines.push(part[0..n.to_u64()]) { b.console_log.line(clean(line)) }
+}
+
+fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let n = Posix.read(b.control, mut part) catch { std.os.Errno { .. } => 0i64 }
+    if n <= 0 {
+        if b.stop_by == 0 { fail vz.Failed { why: "the VM stopped unexpectedly; see logs/console.log" } }
+        b.done = true
+        return
+    }
+    for line in b.said.push(part[0..n.to_u64()]) {
+        match apply(mut b.status, line) {
+            .Nothing => {}
+            .Log { service, line } => { b.logs[service].line(line) }
+            .Note { line } => {
+                if b.notes < MAX_GUEST_NOTES { b.notes += 1; note(line) }
+            }
+            .Fatal { why } => {
+                if !b.failed {
+                    note("error: $why")
+                    b.failed = true
+                    b.status.status = "failed"
+                    b.status.error = why.clone()
+                    begin_stop(mut b)
+                }
+            }
+            .Stopped => { b.done = true }
+        }
+    }
+}
+
+fn vm_news(mut b: Box) needs { Posix, std.os.Libc, Machine, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
+    match Machine.next_event()? {
+        .Started => Machine.connect(CONTROL_PORT, CONTROL_TAG)
+        .Connected { tag, fd } => {
+            if tag == CONTROL_TAG {
+                b.control = fd
+                let text = order(b.order_services, b.devices, std.sys.Clock.wall().ns)
+                write_all(fd, "$text\n") catch { std.os.Errno { .. } => { fail vz.Failed { why: "could not send the guest its orders" } } }
+            } else if b.waiting.remove(tag) is .Some(p) {
+                // The guest is told where this connection goes before any of its bytes.
+                let header = std.bytes.Bytes.with_capacity(4)
+                header.push_u16_le(p.service)
+                header.push_u16_le(p.port)
+                let sent = Posix.write(fd, header.view_of()) catch { std.os.Errno { .. } => -1i64 }
+                if sent == 4 && nonblocking(fd) {
+                    b.pairs.push(new_pair(p.fd, fd))
+                } else {
+                    let _ = Posix.close(fd)
+                    let _ = Posix.close(p.fd)
+                }
+            } else {
+                let _ = Posix.close(fd)
+            }
+        }
+        .Refused { tag } => {
+            if tag == CONTROL_TAG { b.retry_at = std.perf.now_ns() + RETRY_NS }
+            else if b.waiting.remove(tag) is .Some(p) { let _ = Posix.close(p.fd) }
+        }
+        .StartFailed => { fail vz.Failed { why: "macOS could not start the VM" } }
+        .Stopped => {
+            // The guest's last words may still be waiting, and they say why.
+            while b.control >= 0 && !b.done && readable(b.control) { read_guest(mut b)? }
+            if !b.done { fail vz.Failed { why: "the VM stopped unexpectedly; see logs/console.log" } }
+        }
+    }
+}
+
+fn readable(fd: i32) -> bool needs { Posix } {
+    let fds: Vec<PollFd> = [PollFd { fd: fd, events: 1, revents: 0 }]
+    (Posix.poll(mut fds, 1, 0) catch { std.os.Errno { .. } => 0i32 }) > 0
+}
+
+/// Takes new connections for one listener. One going wrong must never take the VM down with it.
+fn take_connection(mut b: Box, i: u64) needs { Posix, std.os.Libc, Machine } {
+    if b.pairs.len() + b.waiting.len() >= MAX_CONNECTIONS { return }
+    let fd = Posix.accept(b.listeners[i].fd, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+    if fd < 0 { return }
+    if !nonblocking(fd) { let _ = Posix.close(fd); return }
+    b.waiting.insert(b.next_tag, Pending { fd: fd, service: b.listeners[i].service, port: b.listeners[i].port })
+    Machine.connect(TUNNEL_PORT, b.next_tag)
+    b.next_tag = (b.next_tag + 1) % CONTROL_TAG
+}
+
+fn take_client(mut b: Box) needs { Posix, std.os.Libc } {
+    let fd = Posix.accept(b.socket, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+    if fd < 0 { return }
+    if !nonblocking(fd) { let _ = Posix.close(fd); return }
+    b.clients.push(Client { fd: fd, said: std.bytes.Bytes.new() })
+}
+
+fn answer(mut c: Client, status: Status) {
+    c.reply = std.bytes.of_str("${std.json.encode(status)}\n")
+}
+
+/// Reads a request or sends on an answer. Returns false when the client is done with.
+fn serve_client(mut b: Box, i: u64) -> bool needs { Posix } {
+    if !b.clients[i].reply.is_empty() {
+        let at = b.clients[i].sent
+        let n = Posix.write(b.clients[i].fd, b.clients[i].reply[at..b.clients[i].reply.len()]) catch {
+            std.os.Errno { code } => { return code == EAGAIN }
+        }
+        b.clients[i].sent += n.to_u64()
+        return b.clients[i].sent < b.clients[i].reply.len()
+    }
+    let part: Vec<u8> = Vec.filled<u8>(64, 0)
+    let n = Posix.read(b.clients[i].fd, mut part) catch {
+        std.os.Errno { code } => { return code == EAGAIN }
+    }
+    // A client waiting for the stop has nothing more to say; anything now means it has gone.
+    if n <= 0 || b.clients[i].wants_stop { return false }
+    b.clients[i].said.push_bytes(part[0..n.to_u64()])
+    let said = std.text.from_utf8_slice(b.clients[i].said.view_of()) ?? ""
+    if said == "status\n" { answer(mut b.clients[i], b.status); return true }
+    if said == "stop\n" {
+        b.clients[i].wants_stop = true
+        begin_stop(mut b)
+        return true
+    }
+    !said.contains("\n") && b.clients[i].said.len() < 64
+}
+
+fn poll_timeout(b: Box, now: u64) -> i32 {
+    let next: u64 = 0
+    for at in [if b.control < 0 { b.boot_by } else { 0 }, b.retry_at, b.stop_by] {
+        if at > 0 && (next == 0 || at < next) { next = at }
+    }
+    if next == 0 { return -1 }
+    if next <= now { return 0 }
+    ((next - now) / 1_000_000 + 1).to_i32()
+}
+
+/// Waits for one round of news and deals with it.
+fn turn(mut b: Box) needs { Posix, std.os.Libc, Machine, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
+    let room = b.pairs.len() + b.waiting.len() < MAX_CONNECTIONS
+    let fds: Vec<PollFd> = [
+        PollFd { fd: Machine.events_fd(), events: 1, revents: 0 },
+        PollFd { fd: b.control, events: 1, revents: 0 },
+        PollFd { fd: b.console, events: 1, revents: 0 },
+        PollFd { fd: if b.clients.len() < MAX_CLIENTS { b.socket } else { -1 }, events: 1, revents: 0 },
+    ]
+    for i in 0..b.listeners.len() {
+        // Connections wait in the backlog until the service they are for has started.
+        let started = b.status.services[b.listeners[i].service.to_u64()].status != "starting"
+        fds.push(PollFd { fd: if started && room && b.stop_by == 0 { b.listeners[i].fd } else { -1 }, events: 1, revents: 0 })
+    }
+    for c in b.clients { fds.push(PollFd { fd: c.fd, events: if c.reply.is_empty() { 1 } else { 4 }, revents: 0 }) }
+    for p in b.pairs { fds.push(interest(p.out, p.back)); fds.push(interest(p.back, p.out)) }
+    fds.push(PollFd { fd: b.signals, events: 1, revents: 0 })
+    let listeners = b.listeners.len()
+    let clients = b.clients.len()
+    let pairs = b.pairs.len()
+    let count = fds.len().to_u32()
+    let _ = Posix.poll(mut fds, count, poll_timeout(b, std.perf.now_ns())) catch {
+        std.os.Errno { code } => { if code != std.os.EINTR { fail vz.Failed { why: "poll: errno $code" } }; 0i32 }
+    }
+
+    if fds[1].revents != 0 { read_guest(mut b)? }
+    if fds[0].revents != 0 { vm_news(mut b)? }
+    if fds[fds.len() - 1].revents != 0 { b.signals = -1; begin_stop(mut b) }
+    if fds[2].revents != 0 { read_console(mut b) }
+    for i in 0..listeners { if fds[4 + i].revents != 0 { take_connection(mut b, i) } }
+    // Backwards, and only the ones waited on, so removing one leaves the rest in place.
+    let i = pairs
+    while i > 0 {
+        i -= 1
+        let at = 4 + listeners + clients + i * 2
+        if fds[at].revents == 0 && fds[at + 1].revents == 0 { continue }
+        let ok = move_bytes(mut b.pairs[i].out) && move_bytes(mut b.pairs[i].back)
+        if !ok || finished(b.pairs[i]) { close_pair(b.pairs[i]); let _ = try b.pairs.swap_remove(i) }
+    }
+    let j = clients
+    while j > 0 {
+        j -= 1
+        if fds[4 + listeners + j].revents == 0 { continue }
+        if !serve_client(mut b, j) { let _ = Posix.close(b.clients[j].fd); let _ = try b.clients.swap_remove(j) }
+    }
+    if fds[3].revents != 0 { take_client(mut b) }
+
+    let now = std.perf.now_ns()
+    if b.control < 0 && b.stop_by == 0 && now >= b.boot_by { fail vz.Failed { why: "the VM did not answer; see logs/console.log" } }
+    if b.retry_at > 0 && now >= b.retry_at {
+        b.retry_at = 0
+        Machine.connect(CONTROL_PORT, CONTROL_TAG)
+    }
+    if b.stop_by > 0 && now >= b.stop_by {
+        note("the guest did not stop in time; cutting the power")
+        if !b.failed { b.status.error = "it did not finish within 20 s, so its power was cut: its last changes may be lost" }
+        b.done = true
+    }
+}
+
+/// Runs the box until it is told to stop. Returns whether it ended as asked.
+fn serve(mut b: Box) -> bool needs { Posix, std.os.Libc, Machine, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    b.boot_by = std.perf.now_ns() + BOOT_NS
+    Machine.start()
+    let ok = try {
+        while !b.done { turn(mut b)? }
+        !b.failed
+    } catch {
+        vz.Failed { why } => {
+            note("error: $why")
+            false
+        }
+    }
+    read_console(mut b)
+    Machine.power_off()
+    // Wait for the power to be off before saying the box has stopped.
+    let fds: Vec<PollFd> = [PollFd { fd: Machine.events_fd(), events: 1, revents: 0 }]
+    let _ = Posix.poll(mut fds, 1, 2000) catch { std.os.Errno { .. } => 0i32 }
+    for i in 0..b.clients.len() {
+        if !b.clients[i].wants_stop { continue }
+        answer(mut b.clients[i], b.status)
+        let text = std.text.from_utf8_slice(b.clients[i].reply) ?? ""
+        // This is the last thing we do, so the answer may now wait for its reader.
+        std.os.fcntl_nonblocking(b.clients[i].fd, false) catch { std.os.Errno { code } => { note("could not answer a stop request: errno $code") } }
+        write_all(b.clients[i].fd, text) catch { std.os.Errno { code } => { note("could not answer a stop request: errno $code") } }
+    }
+    ok
+}

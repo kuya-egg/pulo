@@ -1,0 +1,21 @@
+/// The little the engine needs from a VM, so that `fake.blood` can stand in for one in tests.
+namespace engine
+
+service Machine {
+    /// Becomes readable when `next_event` has something to return.
+    fn events_fd() -> i32
+    fn next_event() -> vz.Event fails { vz.Failed }
+    fn start()
+    /// `Connected` or `Refused` follows with `tag`.
+    fn connect(port: u32, tag: u32)
+    /// `Stopped` follows.
+    fn power_off()
+}
+
+layer Virtual(vm: view vz.Vm): Machine needs { vz.Vz, std.sys.Stdio, objc.BlockRuntime } {
+    fn events_fd() -> i32 { vz.Vm.events_fd(vm) }
+    fn next_event() -> vz.Event fails { vz.Failed } { vz.Vm.next_event(vm)? }
+    fn start() { vz.Vm.start(vm) }
+    fn connect(port: u32, tag: u32) { vz.Vm.connect(vm, port, tag) }
+    fn power_off() { vz.Vm.power_off(vm) }
+}

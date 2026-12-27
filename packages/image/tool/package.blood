@@ -1,0 +1,8 @@
+/// `image_tool REF STORE [--fresh]`: pulls into a store and prints the bundle's path. For tests.
+Package {
+    name: "image_tool"
+    entry: "image_tool.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "image", source: .Path { path: ".." }, caps: [.Clock, .Fs], allow_ffi: true }, Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {}
+}

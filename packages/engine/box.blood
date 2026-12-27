@@ -1,0 +1,96 @@
+/// A box as it is saved in `box.json`, and as it is reported on `engine.sock`. The `pulo` command
+/// reads and writes the same types.
+namespace engine
+
+/// The contract allows this many bundle disks: `vdb` to `vdu`.
+pub const MAX_IMAGES: u64 = 20
+
+@derive(Copy, std.Json)
+pub struct Port { pub container: u16, pub host: u16 }
+
+@derive(std.Json)
+pub struct Service {
+    pub name: str
+    pub image: str
+    pub digest: str
+    pub env: Vec<str>
+    pub memory_mb: u64
+    pub command: Vec<str>
+    pub ports: Vec<Port>
+}
+
+@derive(std.Json)
+pub struct Spec { pub name: str, pub cpus: u64, pub memory_mb: u64, pub services: Vec<Service> }
+
+@derive(Copy, std.Json)
+pub struct PortState { pub container: u16, pub host: u16, pub open: bool }
+
+@derive(std.Json)
+pub struct ServiceState { pub name: str, pub status: str, pub code: i64, pub ports: Vec<PortState> }
+
+@derive(std.Json)
+pub struct Status { pub status: str, pub services: Vec<ServiceState>, pub error: str }
+
+/// `[a-z][a-z0-9-]{0,30}`
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 31 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = b >= 97 && b <= 122
+        if !letter && (i == 0 || !((b >= 48 && b <= 57) || b == 45)) { return false }
+    }
+    true
+}
+
+/// The hex part of `sha256:<hex>`. It names a file, so nothing else may get through.
+pub fn digest_hex(digest: str) -> Option<str> {
+    if !digest.starts_with("sha256:") || digest.len() != 71 { return .None }
+    for i in 7..digest.len() {
+        let b = digest.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return .None }
+    }
+    .Some(digest[7..digest.len()].clone())
+}
+
+/// The VM's disks after the data disk: one for each different image, and each service's name of it.
+struct Disks { digests: Vec<str>, devices: Vec<str> }
+
+fn disks(services: [Service]) -> Disks fails { std.Malformed } {
+    let out = Disks { digests: [], devices: [] }
+    for i in 0..services.len() {
+        let at: u64 = 0
+        while at < out.digests.len() && out.digests[at] != services[i].digest { at += 1 }
+        if at == out.digests.len() {
+            if at == MAX_IMAGES { fail std.Malformed { at: i } }
+            out.digests.push(services[i].digest.clone())
+        }
+        let letter = std.bytes.Bytes.new()
+        letter.push_str("vd")
+        letter.push_byte(98 + at.to_u8())
+        out.devices.push(letter.into_str_lossy())
+    }
+    out
+}
+
+test "box and service names" {
+    for good in ["a", "agent-1", "abcdefghijklmnopqrstuvwxyz-0123"] { assert is_name(good) }
+    for bad in ["", "1a", "-a", "A", "a b", "a/b", "..", "a.b", "abcdefghijklmnopqrstuvwxyz-01234", "é"] { assert !is_name(bad) }
+}
+
+test "only a sha256 digest names a bundle" {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert digest_hex("sha256:$hex") == .Some(hex.clone())
+    for bad in ["", "sha256:abc", "md5:$hex", "sha256:../../0123456789abcdef0123456789abcdef0123456789abcdef0123456789"] {
+        assert digest_hex(bad) == .None
+    }
+}
+
+priv fn with_image(digest: str) -> Service {
+    Service { name: "a", image: "", digest: digest.clone(), env: [], memory_mb: 1, command: [], ports: [] }
+}
+
+test "services with the same image share a disk" {
+    let d = disks([with_image("x"), with_image("y"), with_image("x")])?
+    assert d.devices == ["vdb", "vdc", "vdb"]
+    assert d.digests == ["x", "y"]
+}

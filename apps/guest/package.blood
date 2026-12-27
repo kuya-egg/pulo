@@ -1,0 +1,16 @@
+/// The first program in every box: unpacks images, runs them as services and carries connections.
+Package {
+    name: "pulo_guest"
+    entry: "pulo_guest.main"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [Dep { name: "tar", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "accept", "bind", "capset", "chdir", "chmod", "chroot", "clock_settime", "close", "connect", "execve", "fchown", "fork", "getpid",
+            "if_nametoindex", "kill", "lchown", "link", "listen", "lseek", "lstat", "memmove", "mkdir", "mount", "open", "pipe", "pivot_root", "poll", "prctl",
+            "read", "readlink", "reboot", "recv", "rename", "rmdir", "sendto", "sethostname", "setresgid", "setrlimit", "setresuid", "setgroups", "setsid",
+            "shutdown", "signal", "socket", "symlink", "sync", "syscall", "umount2", "unlink", "unshare", "waitpid",
+            "write", "_exit", "dup2", "umask",
+        ]
+    }
+}

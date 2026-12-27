@@ -1,0 +1,363 @@
+/// The first program in the VM. It starts the box's services and tells the Mac how they are doing.
+///
+/// Everything is one JSON object per line, on vsock port 1024: the Mac sends an `Order`, and later
+/// `{"stop":true}`; the guest sends `Event`s. Port 1025 carries connections, see `tunnel.blood`.
+namespace pulo_guest
+
+const CONTROL_PORT: u32 = 1024
+const TUNNEL_PORT: u32 = 1025
+const DATA_DISK: str = "/dev/vda"
+/// How long services get to stop before they are killed.
+const STOP_NS: u64 = 10_000_000_000
+const UNPACK_CGROUP: str = "/sys/fs/cgroup/pulo.unpack"
+const LINE_MAX: u64 = 8192
+const EAGAIN: i32 = 11
+/// How many of a service's ports are watched, so an image that lists thousands can't keep us busy.
+const PORTS_MAX: u64 = 32
+
+@derive(std.Json)
+struct Wanted { name: str, device: str, env: Vec<str>, memory_mb: u64, command: Vec<str> }
+
+/// `now_ns` is the Mac's clock: a new VM would otherwise think it is 1970.
+@derive(std.Json)
+struct Order { version: u64, now_ns: i64, services: Vec<Wanted> }
+
+@derive(std.Json)
+struct Event { event: str, service: str, value: i64, text: str }
+
+struct Service {
+    index: u64
+    name: str
+    running: Running
+    alive: bool
+    stop_signal: i32
+    /// Ports that don't accept connections yet.
+    waiting: Vec<u16>
+    /// The start of a line whose end hasn't arrived.
+    line: std.bytes.Bytes
+}
+
+fn say(conn: i32, event: str, service: str, value: i64, text: str) needs { Lx } {
+    let e = Event { event: event.clone(), service: service.clone(), value: value, text: text.clone() }
+    let _ = try write_all(conn, std.bytes.of_str("${std.json.encode(e)}\n"))
+}
+
+/// Mounts what Linux programs expect, and moves off the boot filesystem so containers can `pivot_root`.
+fn prepare(mut at: str) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        at = "mount the base folders"
+        let _ = Lx.mkdir(c"/new", 493)?
+        let _ = Lx.mount(c"tmpfs", c"/new", .Some(c"tmpfs"), 0, .Some(c"mode=755,size=1m"))?
+        for dir in ["proc", "sys", "dev", "data"] { let _ = Lx.mkdir(cstr("/new/$dir")?, 493)? }
+        let _ = Lx.mount(c"proc", c"/new/proc", .Some(c"proc"), 14, .None)?
+        let _ = Lx.mount(c"sysfs", c"/new/sys", .Some(c"sysfs"), 14, .None)?
+        let _ = Lx.mount(c"devtmpfs", c"/new/dev", .Some(c"devtmpfs"), 2, .None)?
+        let _ = Lx.mount(c"cgroup2", c"/new/sys/fs/cgroup", .Some(c"cgroup2"), 14, .None)?
+        write_file("/new/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids")?
+        at = "mount the data disk"
+        // Services' writes reach the disk as root's, so its reserve must belong to nobody. We can still
+        // use it, which lets a box start after a service has filled the disk.
+        let _ = Lx.mount(cstr("/new$DATA_DISK")?, c"/new/data", .Some(c"ext4"), 6, .Some(c"resuid=65534"))?
+        at = "switch to the new root"
+        let _ = Lx.chdir(c"/new")?
+        let _ = Lx.mount(c".", c"/", .None, 8192, .None)?
+        let _ = Lx.chroot(c".")?
+        let _ = Lx.chdir(c"/")?
+        for dir in ["images", "volumes", "run"] { make_dirs("/data/$dir")? }
+        at = "set the limits databases ask for"
+        write_file("/proc/sys/vm/overcommit_memory", "1")?
+        write_file("/proc/sys/vm/max_map_count", "1048576")?
+        write_file("/proc/sys/net/core/somaxconn", "4096")?
+        let _ = Lx.setrlimit(7, Limit { soft: 65536, hard: 524288 })? // open files, inherited by every service
+        // Services are probed before their network is up. Ask again at once instead of after a second.
+        write_file("/proc/sys/net/ipv4/neigh/default/retrans_time_ms", "20")?
+        write_file("/proc/sys/net/ipv4/neigh/default/mcast_solicit", "50")?
+        at = "make the box's network"
+        make_bridge()?
+    }
+}
+
+/// An image on one of the bundle disks, and the process unpacking it, if it wasn't unpacked before.
+struct Source { device: str, bundle: Bundle, dir: str, worker: i32, ms: u64 }
+
+/// Unpacks every image that isn't on the data disk yet, all at once.
+fn unpack_images(wanted: Vec<Wanted>, mut at: str) -> Vec<Source>
+    needs { Lx, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let begin = std.perf.now_ns()
+    let sources: Vec<Source> = []
+    let go = new_pipe()?
+    defer { let _ = Lx.close(go[0]); let _ = Lx.close(go[1]) }
+    provide { std.mem.Arena } {
+        // The Mac can't take back memory a VM has used once, and Linux would use all of it to cache
+        // the files as they're unpacked.
+        make_dirs(UNPACK_CGROUP)?
+        write_file("$UNPACK_CGROUP/memory.high", "100663296")?
+        for w in wanted {
+            if (sources.any { s => s.device == w.device }) { continue }
+            at = "read the image of ${w.name}"
+            let fd = Lx.open(cstr("/dev/${w.device}")?, 524288, 0)?
+            defer { let _ = Lx.close(fd) }
+            let bundle = read_bundle(fd)?
+            let dir = "/data/images/${bundle.digest.replace(":", "-")}"
+            let worker: i32 = 0
+            // Two disks could hold the same image.
+            if !std.sys.Fs.exists(dir)? && !(sources.any { s => s.dir == dir }) {
+                at = "unpack the image of ${w.name}"
+                let part = "$dir.part"
+                remove_tree(part)?
+                let _ = Lx.mkdir(cstr(part)?, 493)?
+                let _ = Lx.lchown(cstr(part)?, ID_SHIFT, ID_SHIFT)?
+                worker = Lx.fork()?
+                if worker == 0 {
+                    let word: Vec<u8> = [0]
+                    let _ = try read_full(go[0], mut word)
+                    unpack_into(part, fd, bundle)
+                    Lx.exit_now(1)
+                }
+                write_file("$UNPACK_CGROUP/cgroup.procs", "$worker")?
+            }
+            sources.push(Source { device: w.device.clone(), bundle: move bundle, dir: move dir, worker: worker, ms: 0 })
+        }
+        write_all(go[1], Vec.filled<u8>(sources.len(), 1))?
+        let status: Vec<i32> = [0]
+        let bad = false
+        for i in 0..sources.len() {
+            if sources[i].worker == 0 { continue }
+            let _ = Lx.waitpid(sources[i].worker, mut status, 0)?
+            sources[i].ms = (std.perf.now_ns() - begin) / 1_000_000
+            if status[0] != 0 { bad = true }
+        }
+        if bad { fail std.Malformed { at: 0 } }
+        if (sources.any { s => s.worker != 0 }) {
+            // Everything reaches the disk before the finished names appear.
+            Lx.sync()
+            for s in sources { if s.worker != 0 { let _ = Lx.rename(cstr("${s.dir}.part")?, cstr(s.dir)?)? } }
+            Lx.sync()
+        }
+    }
+    move sources
+}
+
+/// Runs in a process of its own, and ends it when all went well.
+fn unpack_into(dir: str, bundle_fd: i32, bundle: Bundle) needs { Lx, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    try {
+        let _ = Lx.chroot(cstr(dir)?)?
+        let _ = Lx.chdir(c"/")?
+        unpack_all(bundle_fd, bundle.layers)?
+        Lx.exit_now(0)
+    } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("unpack: errno $code")
+        std.Malformed { at } => std.sys.Stdio.eprintln("unpack: bad data at $at")
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("unpack: could not list a folder")
+        e => std.sys.Stdio.eprintln("unpack: a layer is not a valid tar file: $e")
+    }
+}
+
+fn signal_number(name: str) -> i32 {
+    match name {
+        "SIGINT" | "2" => 2
+        "SIGQUIT" | "3" => 3
+        "SIGHUP" | "1" => 1
+        _ => 15
+    }
+}
+
+/// Reads one line; `.None` when the Mac has hung up.
+fn read_line(fd: i32) -> Option<str> needs { Lx } fails { std.os.Errno, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    let one: Vec<u8> = [0]
+    while line.len() < 65536 {
+        if read_full(fd, mut one)? == 0 { return .None }
+        if one[0] == 10 { return .Some(line.to_str()?) }
+        line.push_byte(one[0])
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// The order's variables, then the image's. Programs use the first value they find, so the order's
+/// must replace the image's, not follow it.
+fn merge_env(mine: Vec<str>, image: Vec<str>) -> Vec<str> {
+    let all = mine.clone()
+    for e in image {
+        let key = e[0..(e.find("=") ?? e.len())].clone()
+        if !(mine.any { m => m.starts_with("$key=") }) { all.push(e.clone()) }
+    }
+    move all
+}
+
+/// Passes on the complete lines in `text`, and long ones in pieces. What's left waits for its end.
+fn pass_on(conn: i32, name: str, mut line: std.bytes.Bytes, text: [u8]) needs { Lx } {
+    for b in text {
+        if b != 10 { line.push_byte(b) }
+        if b == 10 || line.len() >= LINE_MAX {
+            say(conn, "log", name, 0, std.text.from_utf8_lossy(line.view_of()))
+            line.clear()
+        }
+    }
+}
+
+/// Passes on what a service wrote. False when there is nothing (more) right now.
+fn read_output(conn: i32, mut s: Service, mut buf: Vec<u8>) -> bool needs { Lx } {
+    let n = Lx.read(s.running.output, mut buf) catch {
+        std.os.Errno { code } => { if code == EINTR { return true }; if code == EAGAIN { return false }; 0i64 }
+    }
+    if n > 0 { pass_on(conn, s.name, mut s.line, buf[0..n.to_u64()]); return true }
+    end_output(conn, mut s)
+    false
+}
+
+fn end_output(conn: i32, mut s: Service) needs { Lx } {
+    if s.line.len() > 0 { pass_on(conn, s.name, mut s.line, b"\n") }
+    let _ = Lx.close(s.running.output)
+    s.running.output = -1
+}
+
+fn serve(conn: i32, mut at: str) needs { Lx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    at = "read the order"
+    let .Some(text) = read_line(conn)? else { return }
+    let order = std.json.decode<Order>(text) catch { std.json.Bad { .. } => { fail std.Malformed { at: 0 } } }
+    if order.version != 1 { fail std.Malformed { at: 0 } }
+    at = "set the clock"
+    let _ = Lx.clock_settime(0, TimeSpec { sec: order.now_ns / 1_000_000_000, nsec: order.now_ns % 1_000_000_000 })?
+
+    at = "listen for connections"
+    let listener = vsock_listen(TUNNEL_PORT)?
+    let tunnel = Lx.fork()?
+    if tunnel == 0 {
+        let _ = Lx.close(conn)
+        let _ended: Option<()> = try run_tunnel(listener, order.services.len())
+        Lx.exit_now(1)
+    }
+    let _ = Lx.close(listener)
+
+    let sources = unpack_images(order.services, mut at)?
+    let hosts = ""
+    for i in 0..order.services.len() { hosts = "$hosts${address_text(i)} ${order.services[i].name}\n" }
+    let services: Vec<Service> = []
+    for i in 0..order.services.len() {
+        let w = order.services[i].clone()
+        let .Some(source) = sources.find { s => s.device == w.device } else { continue }
+        say(conn, "unpacked", w.name, source.ms.to_i64(), "")
+        let bundle = source.bundle.clone()
+        if !w.command.is_empty() { bundle.cmd = w.command.clone() }
+        let ports = bundle.ports.clone()
+        ports.truncate(PORTS_MAX)
+        let stop_signal = signal_number(bundle.stop_signal)
+        let env = merge_env(w.env, bundle.env)
+        let plan = Plan { index: i, name: w.name.clone(), image: source.dir.clone(), bundle: move bundle, env: move env, memory_mb: w.memory_mb, hosts: hosts.clone() }
+        at = "start ${w.name}"
+        let running = start_service(plan)?
+        services.push(Service { index: i, name: w.name.clone(), running: move running, alive: true, stop_signal: stop_signal, waiting: move ports, line: std.bytes.Bytes.new() })
+        say(conn, "started", w.name, 0, "")
+    }
+    watch(conn, mut services)?
+    let _ = try Lx.kill(tunnel, 9)
+}
+
+/// Follows the services until the Mac says stop, or is gone, and they have all ended.
+fn watch(conn: i32, mut services: Vec<Service>) needs { Lx } fails { std.os.Errno, std.Malformed } {
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let status: Vec<i32> = [0]
+    let begin = std.perf.now_ns()
+    let probed: u64 = 0
+    let deadline: u64 = 0
+    loop {
+        // As the first process, the guest inherits every orphan and has to collect them.
+        loop {
+            let pid = Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 }
+            if pid <= 0 { break }
+            for i in 0..services.len() {
+                if services[i].running.keeper != pid { continue }
+                // All its processes are gone, so its output has an end: pass on the last words first.
+                while services[i].running.output >= 0 && read_output(conn, mut services[i], mut buf) {}
+                if services[i].running.output >= 0 { end_output(conn, mut services[i]) }
+                services[i].alive = false
+                say(conn, "exited", services[i].name, exit_code(status[0]).to_i64(), "")
+            }
+        }
+        let now = std.perf.now_ns()
+        if deadline != 0 {
+            if !(services.any { s => s.alive }) { return }
+            if now > deadline { for s in services { if s.alive { let _ = try Lx.kill(s.running.init, 9) } } }
+        }
+        let waiting = deadline == 0 && (services.any { s => s.alive && !s.waiting.is_empty() })
+        // Eager at first, then only now and then: some ports of an image are never used.
+        let pause: u64 = if now - begin < 60_000_000_000 { 50 } else { 1000 }
+        if waiting && now - probed >= pause * 1_000_000 {
+            for i in 0..services.len() {
+                if !services[i].alive { continue }
+                let left: Vec<u16> = []
+                for port in services[i].waiting {
+                    if answers(services[i].index, port) { say(conn, "ready", services[i].name, port.to_i64(), "") } else { left.push(port) }
+                }
+                services[i].waiting = left
+            }
+            probed = std.perf.now_ns()
+        }
+        // The Mac comes first in the list; -1 is skipped by Linux.
+        let fds: Vec<PollFd> = [PollFd { fd: if deadline == 0 { conn } else { -1 }, events: 1, revents: 0 }]
+        for s in services { fds.push(PollFd { fd: s.running.output, events: 1, revents: 0 }) }
+        let ms: i32 = if waiting || deadline != 0 { 50 } else { 250 }
+        let count = fds.len()
+        let ready = Lx.poll(mut fds, count, ms) catch { std.os.Errno { .. } => 0i32 }
+        if ready <= 0 { continue }
+        for i in 0..services.len() {
+            if fds[i + 1].revents != 0 { let _ = read_output(conn, mut services[i], mut buf) }
+        }
+        if fds[0].revents != 0 {
+            // `stop`, or the Mac is gone: either way, finish cleanly.
+            let _ = read_line(conn)?
+            for s in services { if s.alive { let _ = try Lx.kill(s.running.init, s.stop_signal) } }
+            deadline = std.perf.now_ns() + STOP_NS
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, Lx } {
+        let at: str = ""
+        let conn: i32 = -1
+        let why: str = ""
+        // Writing to something that has ended must be an error, not the end of us.
+        let _ = Lx.signal(13, 1)
+        try {
+            prepare(mut at)?
+            at = "listen for the Mac"
+            let listener = vsock_listen(CONTROL_PORT)?
+            conn = Lx.accept(listener, .None, .None)?
+            let _ = Lx.close(listener)
+            serve(conn, mut at)?
+        } catch {
+            std.os.Errno { code } => { why = "$at: errno $code" }
+            std.Malformed { .. } => { why = "$at: not valid" }
+            std.sys.IoError { .. } => { why = "$at: file error" }
+        }
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("pulo_guest: $why")
+            if conn >= 0 { say(conn, "failed", "", 0, why) }
+        }
+        // Everything still running is killed, and the disk is written out, before the power goes.
+        let _ = try Lx.kill(-1, 9)
+        let status: Vec<i32> = [0]
+        while (Lx.waitpid(-1, mut status, 0) catch { std.os.Errno { .. } => -1i32 }) > 0 {}
+        provide { std.mem.Arena } {
+            // The services' layers sit on the data disk, so they have to go first.
+            let runs = std.sys.Fs.list("/data/run") catch { _ => [] }
+            for e in runs { let _ = try Lx.umount(cstr("/data/run/${e.name}/root") catch { _ => c"/none" }, 0) }
+        }
+        let _ = Lx.umount(c"/data", 0) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("pulo_guest: unmount: errno $code"); 0i32 } }
+        Lx.sync()
+        if conn >= 0 {
+            say(conn, "stopped", "", 0, "")
+            // Wait for the Mac to have read the last line.
+            let _ = Lx.shutdown(conn, 1)
+            let last: Vec<u8> = [0]
+            let _ = try Lx.read(conn, mut last)
+        }
+        let _ = try Lx.reboot(0x4321FEDC)
+    }
+}
+
+test "the order's variables win" {
+    assert merge_env(["A=1", "NEW=x"], ["A=0", "B=2", "AB=3"]) == ["A=1", "NEW=x", "B=2", "AB=3"]
+}

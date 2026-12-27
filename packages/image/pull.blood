@@ -1,0 +1,704 @@
+/// Downloading: HTTPS through NSURLSession, hashing through CommonCrypto.
+namespace image
+
+const CHUNK: u64 = 65536
+const STEP: u64 = 262144
+/// Longest one request may take, in seconds; 30 s without data also ends it.
+const REQUEST_LIMIT_S: f64 = 1800.0
+
+/// An Apple object. Everything made here lives until the autorelease pool around it ends,
+/// or for the whole run (the session and the delegate).
+@derive(Copy)
+@repr(transparent)
+struct Obj { priv raw: u64 }
+
+pub extern service Ns {
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_class() -> objc.ObjcClass
+    @objc_class("NSURLSession") fn session_class() -> objc.ObjcClass
+    @objc_class("NSURLSessionConfiguration") fn setup_class() -> objc.ObjcClass
+    @objc_class("NSMutableURLRequest") fn request_class() -> objc.ObjcClass
+    @objc_class("NSFileManager") fn files_class() -> objc.ObjcClass
+    @objc_class("NSMethodSignature") fn signature_class() -> objc.ObjcClass
+    @objc_class("NSInvocation") fn invocation_class() -> objc.ObjcClass
+    @objc_class("NSObject") fn object_class() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(cls: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+
+    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, text: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
+    @objc("URLWithString:") fn url(cls: objc.ObjcClass, text: Obj) -> Option<Obj>
+    @objc("URLWithString:relativeToURL:") fn url_from(cls: objc.ObjcClass, text: Obj, base: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url(cls: objc.ObjcClass, path: Obj) -> Obj
+    @objc("absoluteString") fn absolute(url: Obj) -> Obj
+    @objc("scheme") fn scheme(url: Obj) -> Option<Obj>
+    @objc("host") fn host(url: Obj) -> Option<Obj>
+    @objc("port") fn port(url: Obj) -> Option<Obj>
+    @objc("integerValue") fn number(n: Obj) -> i64
+
+    @objc("ephemeralSessionConfiguration") fn ephemeral(cls: objc.ObjcClass) -> Obj
+    @objc("setTimeoutIntervalForRequest:") fn set_idle_limit(setup: Obj, seconds: f64)
+    @objc("setTimeoutIntervalForResource:") fn set_total_limit(setup: Obj, seconds: f64)
+    @objc("sessionWithConfiguration:delegate:delegateQueue:")
+    fn session(cls: objc.ObjcClass, setup: Obj, delegate: Obj, queue: Option<Obj>) -> Obj
+    @objc("requestWithURL:") fn request(cls: objc.ObjcClass, url: Obj) -> Obj
+    @objc("setValue:forHTTPHeaderField:") fn set_header(request: Obj, value: Obj, name: Obj)
+    @objc("downloadTaskWithRequest:completionHandler:")
+    fn download(session: Obj, request: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>, Option<Obj>) -> ()>) -> Obj
+    @objc("resume") fn resume(task: Obj)
+    @objc("cancel") fn cancel(task: Obj)
+    @objc("invalidateAndCancel") fn invalidate(session: Obj)
+    @objc("countOfBytesReceived") fn received(task: Obj) -> i64
+    @objc("response") fn response(task: Obj) -> Option<Obj>
+    @objc("error") fn error(task: Obj) -> Option<Obj>
+    @objc("statusCode") fn status(response: Obj) -> i64
+    @objc("valueForHTTPHeaderField:") fn header(response: Obj, name: Obj) -> Option<Obj>
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+
+    @objc("defaultManager") fn files(cls: objc.ObjcClass) -> Obj
+    @objc("moveItemAtURL:toURL:error:") fn move_item(files: Obj, source: Obj, to: Obj, error: Option<std.ffi.Ptr<u8>>) -> bool
+
+    @objc("signatureWithObjCTypes:") fn signature(cls: objc.ObjcClass, types: std.ffi.CStr) -> Obj
+    @objc("invocationWithMethodSignature:") fn invocation(cls: objc.ObjcClass, signature: Obj) -> Obj
+    @objc("invokeWithTarget:") fn invoke(invocation: Obj, target: Obj)
+
+    fn new_class(parent: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<objc.ObjcClass> = "objc_allocateClassPair"
+    fn find_class(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    fn add_method(cls: objc.ObjcClass, name: objc.ObjcSel, code: Obj, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register_class(cls: objc.ObjcClass) = "objc_registerClassPair"
+    fn block_code(block: objc.ObjcBlock<fn(Obj, Obj, Obj, Obj, Obj, Obj) -> ()>) -> Obj = "imp_implementationWithBlock"
+
+    @objc_block("repeatable")
+    fn on_done(f: (Option<Obj>, Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("repeatable")
+    fn on_redirect(f: (Obj, Obj, Obj, Obj, Obj, Obj) -> ()) -> objc.ObjcBlock<fn(Obj, Obj, Obj, Obj, Obj, Obj) -> ()>
+}
+
+/// The C library's `struct pollfd`.
+@repr(C)
+@derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+pub extern service Posix {
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn poll(mut fds: PollFd, count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn pid() -> i32 = "getpid"
+    /// These parse every way of writing an address that the system would connect to.
+    fn inet_aton(text: std.ffi.CStr, @ptr mut address: [u8]) -> i32 = "inet_aton"
+    fn inet_pton(family: i32, text: std.ffi.CStr, @ptr mut address: [u8]) -> i32 = "inet_pton"
+}
+
+/// CommonCrypto. `ctx` is `CC_SHA256_CTX`: 26 `u32`s.
+pub extern service Cc {
+    fn start(@ptr mut ctx: [u32]) -> i32 = "CC_SHA256_Init"
+    fn update(@ptr mut ctx: [u32], @ptr data: [u8], len: u32) -> i32 = "CC_SHA256_Update"
+    fn finish(@ptr mut digest: [u8], @ptr mut ctx: [u32]) -> i32 = "CC_SHA256_Final"
+}
+
+// ---- hashing ----
+
+struct Sha { ctx: Vec<u32> }
+
+fn Sha.new() -> Sha needs { Cc } {
+    let ctx: Vec<u32> = Vec.filled<u32>(26, 0)
+    let _ = Cc.start(mut ctx)
+    Sha { ctx }
+}
+
+/// `data` must be shorter than 4 GiB.
+fn Sha.add(mut s: Sha, data: [u8]) needs { Cc } {
+    if data.len() > 0 { let _ = Cc.update(mut s.ctx, data, data.len().to_u32()) }
+}
+
+/// `sha256:<hex>`
+fn Sha.digest(mut s: Sha) -> str needs { Cc } {
+    let raw: Vec<u8> = Vec.filled<u8>(32, 0)
+    let _ = Cc.finish(mut raw, mut s.ctx)
+    let digits: str = "0123456789abcdef"
+    let hex = std.bytes.Bytes.new()
+    for i in 0..32u64 {
+        hex.push_byte(digits.byte((raw[i] / 16).to_u64()))
+        hex.push_byte(digits.byte((raw[i] % 16).to_u64()))
+    }
+    let out: str = "sha256:"
+    out.push(hex.to_str() ?? "")
+    out
+}
+
+fn digest_of(data: [u8]) -> str needs { Cc } {
+    let sha = Sha.new()
+    sha.add(data)
+    sha.digest()
+}
+
+// ---- files ----
+
+fn io_error(what: str, e: std.sys.IoError) -> Failed {
+    let why: str = "cannot $what ${e.path}: ${std.sys.IoKind.message(e.kind)}"
+    Failed { why }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+fn open_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => { fail io_error("open", e) } }
+}
+
+fn read_chunk(fd: std.os.Fd, mut into: [u8]) -> u64 needs { std.os.Libc } fails { Failed } {
+    fd.read(mut into) catch { std.os.Errno { code } => { fail failed("cannot read a file (errno $code)") } }
+}
+
+/// A whole manifest or config.
+fn read_doc(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read_regular_bounded(path, MAX_DOC) catch { e => { fail io_error("read", e) } }
+}
+
+/// Whether the file at `path` is exactly the blob `want`.
+fn is_blob(path: str, want: Descriptor) -> bool needs { Cc, std.sys.Fs, std.os.Libc } fails { Failed } {
+    let found = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)
+    let .Ok(fd) = move found else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sha = Sha.new()
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+    let total: u64 = 0
+    while total <= want.size {
+        let n = read_chunk(fd, mut buf)?
+        if n == 0 { break }
+        total = total + n
+        sha.add(buf[0..n])
+    }
+    total == want.size && sha.digest() == want.digest
+}
+
+// ---- HTTPS ----
+
+/// One session, and the pipe its completion handler reports to.
+@derive(Copy)
+struct Net { session: Obj, files: Obj, done_in: i32, done_out: i32 }
+
+fn ns(text: str) -> Obj needs { Ns } fails { Failed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => { fail failed("text contains a NUL byte") } }
+        Ns.string(Ns.string_class(), c)
+    }
+}
+
+fn utf(text: Obj) -> str needs { Ns } {
+    Ns.utf8(text) ?? ""
+}
+
+/// Makes a delegate that answers every redirect with `nil`, so NSURLSession never follows one:
+/// the 3xx response comes back to us and `follow` decides what to send where.
+fn redirect_refusing_delegate() -> Obj
+    needs { Ns, objc.Runtime, objc.BlockRuntime } fails { Failed } {
+    // The class can only be made once, and a program may pull many images.
+    if Ns.find_class(c"PuloNoRedirect") is .Some(made) { return Ns.init(Ns.alloc(made)) }
+    let cls_new = Ns.new_class(Ns.object_class(), c"PuloNoRedirect", 0)
+    let .Some(cls) = cls_new else { fail failed("cannot create the URL session delegate") }
+    let block = Ns.on_redirect() { _self, _session, _task, _response, _request, handler =>
+        // handler(nil): NSInvocation's arguments start as zero.
+        let sig = Ns.signature(Ns.signature_class(), c"v@?@")
+        Ns.invoke(Ns.invocation(Ns.invocation_class(), sig), handler)
+    }
+    defer objc.block_release(move block)
+    let code = Ns.block_code(block)
+    let sel = objc.Runtime.sel_register(c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")
+    if !Ns.add_method(cls, sel, code, c"v@:@@@@@?") { fail failed("cannot set up the URL session delegate") }
+    Ns.register_class(cls)
+    Ns.init(Ns.alloc(cls))
+}
+
+fn open_net() -> Net needs { Ns, Posix, objc.Runtime, objc.BlockRuntime } fails { Failed } {
+    let ends: Vec<i32> = Vec.filled<i32>(2, 0)
+    let _ = Posix.pipe(mut ends) catch { std.os.Errno { code } => { fail failed("pipe failed (errno $code)") } }
+    let setup = Ns.ephemeral(Ns.setup_class())
+    Ns.set_idle_limit(setup, 30.0)
+    Ns.set_total_limit(setup, REQUEST_LIMIT_S)
+    let delegate = redirect_refusing_delegate()?
+    let session = Ns.session(Ns.session_class(), setup, delegate, .None)
+    Net { session, files: Ns.files(Ns.files_class()), done_in: ends[0], done_out: ends[1] }
+}
+
+fn close_net(net: Net) needs { Ns, Posix } {
+    Ns.invalidate(net.session)
+    let _ = Posix.close(net.done_in)
+    let _ = Posix.close(net.done_out)
+}
+
+/// Whether `host` names this computer or a private network. A registry, or a redirect it
+/// sends, must not be able to make us talk to those.
+fn private_host(host: str) -> bool needs { Posix } fails { Failed } {
+    let lowered = std.bytes.Bytes.new()
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        // Other scripts have digits and letters that resolve like the ASCII ones.
+        if c >= 128 { return true }
+        if c == 37 { break }
+        lowered.push_byte(lower(c))
+    }
+    let name: str = lowered.to_str() ?? ""
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == 46 { end = end - 1 }
+    let bare: str = name[0..end].clone()
+    if bare == "localhost" || bare.ends_with(".localhost") { return true }
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(bare) catch { std.Malformed { .. } => { fail failed("host name contains a NUL byte") } }
+        let v4: Vec<u8> = Vec.filled<u8>(4, 0)
+        let v6: Vec<u8> = Vec.filled<u8>(16, 0)
+        if Posix.inet_aton(text, mut v4) == 1 { private_v4(v4) }
+        else if Posix.inet_pton(AF_INET6, text, mut v6) == 1 { private_v6(v6) }
+        else { false }
+    }
+}
+
+/// Parses an https URL; anything else is refused before a byte is sent.
+fn https_url(text: str) -> Obj needs { Ns, Posix } fails { Failed } {
+    let .Some(url) = Ns.url(Ns.url_class(), ns(text)?) else { fail failed("invalid URL: $text") }
+    let scheme: str = match Ns.scheme(url) { .Some(s) => utf(s), .None => "" }
+    if scheme != "https" { fail failed("refusing non-https URL: $text") }
+    let .Some(host) = Ns.host(url) else { fail failed("URL has no host: $text") }
+    if private_host(utf(host))? {
+        fail failed("refusing $text: it points at this computer or a private network; use a public registry")
+    }
+    url
+}
+
+/// `host:port`, to tell whether the token may go there.
+fn origin_of(url: Obj) -> str needs { Ns } {
+    let host: str = match Ns.host(url) { .Some(h) => utf(h), .None => "" }
+    let port: i64 = match Ns.port(url) { .Some(p) => Ns.number(p), .None => 443 }
+    let lowered = std.bytes.Bytes.new()
+    for i in 0..host.len() { lowered.push_byte(lower(host.byte(i))) }
+    let name: str = lowered.to_str() ?? host.clone()
+    "${name}:${port}"
+}
+
+struct Reply { status: i64, location: str, challenge: str }
+
+fn response_header(response: Obj, name: str) -> str needs { Ns } fails { Failed } {
+    match Ns.header(response, ns(name)?) { .Some(v) => utf(v), .None => "" }
+}
+
+/// One request, no redirects. The body lands in the file `dest`, which must not exist.
+fn get_once(net: Net, url: str, auth: str, accept: str, dest: str, limit: u64) -> Reply
+    needs { Ns, Posix, objc.BlockRuntime } fails { Failed } {
+    let target = https_url(url)?
+    let host = origin_of(target)
+    let request = Ns.request(Ns.request_class(), target)
+    // NSURLSession would otherwise ask for gzip and unpack it, changing the bytes we hash.
+    Ns.set_header(request, ns("identity")?, ns("Accept-Encoding")?)
+    Ns.set_header(request, ns("pulo/0.1")?, ns("User-Agent")?)
+    if accept.len() > 0 { Ns.set_header(request, ns(accept)?, ns("Accept")?) }
+    if auth.len() > 0 { Ns.set_header(request, ns(auth)?, ns("Authorization")?) }
+
+    let to = Ns.file_url(Ns.url_class(), ns(dest)?)
+    let files = net.files
+    let signal = net.done_out
+    let done = Ns.on_done() { body, _response, _error =>
+        // The body is deleted when this returns, so move it now.
+        let kept: u8 = match body {
+            .Some(from) => if Ns.move_item(files, from, to, .None) { 1 } else { 0 }
+            .None => 0
+        }
+        let _ = try Posix.write(signal, [kept])
+    }
+    defer objc.block_release(move done)
+
+    let task = Ns.download(net.session, request, done)
+    Ns.resume(task)
+    let too_big = false
+    let kept: Vec<u8> = Vec.filled<u8>(1, 0)
+    while true {
+        let waiting = PollFd { fd: net.done_in, events: 1, revents: 0 }
+        let ready = Posix.poll(mut waiting, 1, 50) catch { std.os.Errno { .. } => 0 }
+        if ready > 0 {
+            let _ = Posix.read(net.done_in, mut kept) catch { std.os.Errno { code } => { fail failed("pipe read failed (errno $code)") } }
+            break
+        }
+        if !too_big && Ns.received(task) > limit.to_i64() {
+            too_big = true
+            Ns.cancel(task)
+        }
+    }
+    if too_big { fail failed("$host sent more than $limit bytes") }
+    if Ns.error(task) is .Some(e) { fail failed("request to $host failed: ${utf(Ns.describe(e))} Check the network and try again.") }
+    let .Some(response) = Ns.response(task) else { fail failed("no response from $host") }
+    if kept[0] != 1 { fail failed("cannot save the response from $host to $dest") }
+    Reply {
+        status: Ns.status(response),
+        location: response_header(response, "Location")?,
+        challenge: response_header(response, "Www-Authenticate")?,
+    }
+}
+
+/// GETs `url`, following up to 5 redirects by hand. `auth` is sent only to `trusted`.
+fn follow(net: Net, url: str, trusted: str, auth: str, accept: str, dest: str, limit: u64) -> Reply
+    needs { Ns, Posix, std.sys.Fs, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let next: str = url.clone()
+    for _hop in 0..6 {
+        let (reply, after) = objc.with_autorelease_pool() {
+            let send: str = if origin_of(https_url(next)?) == trusted { auth.clone() } else { "" }
+            remove_quiet(dest)
+            let reply = get_once(net, next, send, accept, dest, limit)?
+            let after: str = ""
+            let s = reply.status
+            if (s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && reply.location.len() > 0 {
+                let base = https_url(next)?
+                let .Some(joined) = Ns.url_from(Ns.url_class(), ns(reply.location)?, base) else {
+                    fail failed("registry sent an invalid redirect")
+                }
+                after = utf(Ns.absolute(joined))
+                let _ = https_url(after)?
+            }
+            (reply, after)
+        }
+        if after.len() == 0 { return reply }
+        next = after
+    }
+    fail failed("too many redirects")
+}
+
+struct Registry { net: Net, origin: str, base: str, auth: str, store: str }
+
+/// A name no other process or call is using.
+fn temp_path(store: str) -> str needs { Posix } {
+    "${store}/.tmp-${Posix.pid()}-${std.perf.now_ns()}"
+}
+
+fn read_token(json: [u8]) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let token = text_of(root, "token")?
+    if token.len() > 0 { return token }
+    text_of(root, "access_token")?
+}
+
+/// The anonymous token flow: ask the realm named in the 401 for a token.
+fn log_in(reg: Registry, header: str) -> str
+    needs { Ns, Posix, std.sys.Fs, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let challenge = parse_challenge(header)?
+    let tmp = temp_path(reg.store)
+    defer remove_quiet(tmp)
+    let reply = follow(reg.net, token_url(challenge), "", "", "", tmp, MAX_DOC)?
+    if reply.status != 200 { fail failed("token server answered HTTP ${reply.status}") }
+    let body = read_doc(tmp)?
+    let token = read_token(body.view_of()) catch { std.json.Bad { .. } => { fail failed("token server sent malformed JSON") } }
+    if token.len() == 0 { fail failed("token server sent no token") }
+    let auth: str = "Bearer "
+    auth.push(token)
+    auth
+}
+
+/// Downloads `/v2/<repo>/<tail>` into `dest`, logging in when asked to.
+fn fetch(mut reg: Registry, tail: str, accept: str, dest: str, limit: u64)
+    needs { Ns, Posix, std.sys.Fs, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let url: str = "${reg.base}${tail}"
+    let reply = follow(reg.net, url, reg.origin, reg.auth, accept, dest, limit)?
+    if reply.status == 401 {
+        reg.auth = log_in(reg, reply.challenge)?
+        reply = follow(reg.net, url, reg.origin, reg.auth, accept, dest, limit)?
+    }
+    let s = reply.status
+    if s == 401 || s == 403 || s == 404 { fail failed("image not found, or it needs a login (HTTP ${s} for $url); check the name, only public images work") }
+    if s != 200 { fail failed("HTTP ${s} for $url") }
+}
+
+// ---- pulling ----
+
+/// A manifest or index, checked against `want` when we know its digest.
+fn manifest(mut reg: Registry, name: str, want_digest: str, want_size: Option<u64>) -> (std.bytes.Bytes, str)
+    needs { Ns, Posix, Cc, std.sys.Fs, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let tmp = temp_path(reg.store)
+    defer remove_quiet(tmp)
+    let accept: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+    fetch(mut reg, "manifests/${name}", accept, tmp, MAX_DOC)?
+    let body = read_doc(tmp)?
+    let digest = digest_of(body.view_of())
+    if want_digest.len() > 0 && digest != want_digest { fail failed("manifest digest mismatch: wanted $want_digest, got $digest") }
+    if want_size is .Some(size) {
+        if body.len() != size { fail failed("manifest size does not match its descriptor") }
+    }
+    (body, digest)
+}
+
+/// The path of the verified blob in the store, downloading it if needed.
+fn blob(mut reg: Registry, want: Descriptor) -> str
+    needs { Ns, Posix, Cc, std.sys.Fs, std.os.Libc, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let path: str = "${reg.store}/blobs/${want.digest[7..71]}"
+    if is_blob(path, want)? { return path }
+    let tmp = temp_path(reg.store)
+    defer remove_quiet(tmp)
+    fetch(mut reg, "blobs/${want.digest}", "", tmp, want.size)?
+    if !is_blob(tmp, want)? { fail failed("downloaded blob ${want.digest} does not match its digest or size") }
+    std.sys.Fs.rename(tmp, path) catch { e => { fail io_error("rename", e) } }
+    path
+}
+
+fn put(out: std.sys.AtomicFile, bytes: [u8]) needs { std.sys.Fs } fails { Failed } {
+    out.write_all(bytes) catch { e => { fail io_error("write", e) } }
+}
+
+/// The uncompressed side of one layer.
+struct Sink { sha: Sha, size: u64, limit: u64 }
+
+fn Sink.take(mut s: Sink, out: std.sys.AtomicFile, data: [u8]) needs { Cc, std.sys.Fs } fails { Failed } {
+    s.size = s.size + data.len()
+    if s.size > s.limit { fail failed("image is more than 8 GiB uncompressed") }
+    s.sha.add(data)
+    put(out, data)?
+}
+
+fn unpack_gzip(fd: std.os.Fd, out: std.sys.AtomicFile, mut sink: Sink)
+    needs { Cc, std.sys.Fs, std.os.Libc } fails { Failed, std.compress.gzip.Error } {
+    let options = std.compress.gzip.Options.standard()
+    options.max_out = sink.limit
+    let decoder = std.compress.gzip.Decoder.with_options(options)
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+    let data: Vec<u8> = []
+    let empty: Vec<u8> = []
+    while true {
+        let n = read_chunk(fd, mut buf)?
+        if n == 0 { break }
+        let (_, made) = decoder.push_bounded(buf[0..n], STEP, mut data)?
+        sink.take(out, data)?
+        data.clear()
+        while made > 0 {
+            let (_, more) = decoder.push_bounded(empty, STEP, mut data)?
+            made = more
+            sink.take(out, data)?
+            data.clear()
+        }
+    }
+    while !decoder.is_finished() {
+        let made = decoder.finish_bounded(STEP, mut data)?
+        sink.take(out, data)?
+        data.clear()
+        if made == 0 && !decoder.is_finished() { fail failed("gzip layer is truncated") }
+    }
+}
+
+fn unpack_zstd(fd: std.os.Fd, out: std.sys.AtomicFile, mut sink: Sink)
+    needs { Cc, std.sys.Fs, std.os.Libc } fails { Failed, std.compress.zstd.Error } {
+    let decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(sink.limit, 134_217_728))
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+    let data: Vec<u8> = []
+    while true {
+        let n = read_chunk(fd, mut buf)?
+        if n == 0 { break }
+        let at: u64 = 0
+        while true {
+            let (took, made) = decoder.push_bounded(buf[at..n], STEP, mut data)?
+            at = at + took
+            sink.take(out, data)?
+            data.clear()
+            if at == n && made == 0 { break }
+            if took == 0 && made == 0 { fail failed("zstd layer is corrupt") }
+        }
+    }
+    let _ = decoder.finish_reuse(mut data)?
+    sink.take(out, data)?
+    data.clear()
+}
+
+/// Appends the layer in `path` to `out` as a plain tar, checks it, and returns its size.
+fn unpack(path: str, packing: Packing, diff_id: str, out: std.sys.AtomicFile, limit: u64) -> u64
+    needs { Cc, std.sys.Fs, std.os.Libc } fails { Failed } {
+    let fd = open_read(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sink = Sink { sha: Sha.new(), size: 0, limit: limit }
+    match packing {
+        .Plain => {
+            let buf: Vec<u8> = Vec.filled<u8>(CHUNK, 0)
+            while true {
+                let n = read_chunk(fd, mut buf)?
+                if n == 0 { break }
+                sink.take(out, buf[0..n])?
+            }
+        }
+        .Gzip => {
+            try { unpack_gzip(fd, out, mut sink)? } catch {
+                Failed { why } => { fail Failed { why } }
+                e => { fail failed("cannot decompress gzip layer: $e") }
+            }
+        }
+        .Zstd => {
+            try { unpack_zstd(fd, out, mut sink)? } catch {
+                Failed { why } => { fail Failed { why } }
+                e => { fail failed("cannot decompress zstd layer: $e") }
+            }
+        }
+    }
+    if sink.sha.digest() != diff_id { fail failed("uncompressed layer does not match its diff_id $diff_id") }
+    sink.size
+}
+
+/// The linux/arm64 manifest the reference points to, and its digest.
+fn resolve(mut reg: Registry, want: Ref) -> (Document, str)
+    needs { Ns, Posix, Cc, std.sys.Fs, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let name: str = if want.digest.len() > 0 { want.digest.clone() } else { want.tag.clone() }
+    let (body, digest) = manifest(mut reg, name, want.digest, .None)?
+    let doc = parse_document(body.view_of())?
+    if doc is .Index { chosen } {
+        if chosen.size > MAX_DOC { fail failed("manifest is larger than 4 MiB") }
+        let (inner, inner_digest) = manifest(mut reg, chosen.digest, chosen.digest, .Some(chosen.size))?
+        digest = inner_digest
+        doc = parse_document(inner.view_of())?
+    }
+    (doc, digest)
+}
+
+/// Fills `out`: zeros for the header, the layers, then the header itself.
+fn write_bundle(mut reg: Registry, want: Ref, move doc: Document, digest: str, out: std.sys.AtomicFile)
+    needs { Ns, Posix, Cc, std.sys.Fs, std.os.Libc, objc.BlockRuntime, objc.AutoreleasePool } fails { Failed } {
+    let .Manifest { config, layers } = move doc else { fail failed("index points to another index") }
+
+    if config.size > MAX_DOC { fail failed("image config is larger than 4 MiB") }
+    let config_body = read_doc(blob(mut reg, config)?)?
+    let settings = parse_config(config_body.view_of())?
+    if settings.diff_ids.len() != layers.len() { fail failed("layer count does not match the config's diff_ids") }
+    let compressed: u64 = 0
+    for layer in layers {
+        let _ = packing_of(layer.media_type)?
+        if layer.size > MAX_BLOB { fail failed("a layer is larger than 2 GiB") }
+        compressed = compressed + layer.size
+        if compressed > MAX_TOTAL { fail failed("image is more than 8 GiB compressed") }
+    }
+
+    let zeros: Vec<u8> = Vec.filled<u8>(HEADER_LEN, 0)
+    put(out, zeros)?
+    let offset: u64 = HEADER_LEN
+    let total: u64 = 0
+    let placed: Vec<LayerAt> = []
+    for i in 0..layers.len() {
+        let path = blob(mut reg, layers[i])?
+        let size = unpack(path, packing_of(layers[i].media_type)?, settings.diff_ids[i], out, MAX_TOTAL - total)?
+        total = total + size
+        let pad = padding(size)
+        put(out, zeros[0..pad])?
+        placed.push(LayerAt { offset, size })
+        offset = offset + size + pad
+    }
+
+    let block = header_block(Header {
+        version: 2,
+        image: want.canonical(),
+        digest: digest.clone(),
+        layers: placed,
+        entrypoint: settings.entrypoint.clone(),
+        cmd: settings.cmd.clone(),
+        env: settings.env.clone(),
+        user: settings.user.clone(),
+        workdir: settings.workdir.clone(),
+        stop_signal: settings.stop_signal.clone(),
+        ports: settings.ports.clone(),
+        volumes: settings.volumes.clone(),
+    })?
+    let at: u64 = 0
+    while at < HEADER_LEN {
+        let wrote = out.borrow_fd().pwrite(block[at..HEADER_LEN], at) catch {
+            std.os.Errno { code } => { fail failed("cannot write the bundle header (errno $code)") }
+        }
+        if wrote == 0 { fail failed("cannot write the bundle header") }
+        at = at + wrote
+    }
+}
+
+/// Downloads what the store lacks and returns the digest of the image's bundle.
+fn download(want: Ref, store: str) -> str
+    needs { Ns, Posix, Cc, std.sys.Fs, std.os.Libc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool }
+    fails { Failed } {
+    let base: str = "https://${want.api_host()}/v2/${want.repo}/"
+    let origin = objc.with_autorelease_pool() { origin_of(https_url(base)?) }
+    for dir in [store_dir(store, "blobs"), store_dir(store, "bundles")] {
+        std.sys.Fs.make_dir_all(dir) catch { e => { fail io_error("create", e) } }
+    }
+    let net = objc.with_autorelease_pool() { open_net()? }
+    defer close_net(net)
+    let reg = Registry { net, origin, base, auth: "", store: store.clone() }
+
+    let (doc, digest) = resolve(mut reg, want)?
+    if find_bundle(store, digest)?.is_none() {
+        let path = bundle_path(store, digest)
+        let out = std.sys.AtomicFile.create(path, 420) catch { e => { fail io_error("create", e) } }
+        let written = try write_bundle(mut reg, want, move doc, digest, out)
+        match written {
+            .Ok(_) => { out.commit_durable(std.os.SyncMode.Ordered) catch { e => { fail io_error("write", e) } } }
+            .Err(e) => {
+                out.abort()
+                fail e
+            }
+        }
+    }
+    digest
+}
+
+test "sha256 through CommonCrypto" {
+    provide { Cc } {
+        assert digest_of(std.bytes.of_str("abc")) == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "gzip, zstd and plain layers unpack to the same tar" {
+    provide { std.sys.Host, std.os.Libc, Cc } {
+        let dir = std.r#test.TempDir.with_prefix("image-pull")?
+        defer std.r#test.TempDir.close(move dir)?
+        let tar: Vec<u8> = Vec.filled<u8>(700_000, 0)
+        for i in 0..tar.len() { tar[i] = (i % 251).to_u8() }
+        let want: str = digest_of(tar)
+        let gz = std.compress.gzip.compress(tar)
+        let zs = std.compress.zstd.compress(tar)
+        let kinds: Vec<Packing> = [Packing.Plain, Packing.Gzip, Packing.Zstd]
+        for kind in move kinds {
+            let source: str = std.path.join(dir.path(), "layer")
+            match kind {
+                .Plain => std.sys.Fs.write(source, tar)?
+                .Gzip => std.sys.Fs.write(source, gz)?
+                .Zstd => std.sys.Fs.write(source, zs)?
+            }
+            let target: str = std.path.join(dir.path(), "out")
+            let out = std.sys.AtomicFile.create(target, 420)?
+            let size = try unpack(source, kind, want, out, 700_000)
+            let small = try unpack(source, kind, want, out, 699_999)
+            out.abort()
+            assert size.ok().unwrap_or(0) == 700_000
+            assert small.is_err()
+        }
+    }
+}
+
+test "no address on this computer or a private network" {
+    provide { Ns, Posix, objc.Runtime } {
+        let blocked: Vec<str> = [
+            "localhost", "LocalHost.", "a.localhost", "127.0.0.1", "127.1", "2130706433", "0x7f.0.0.1", "0.0.0.0",
+            "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.169.254", "127.0.0.1.", "::1", "::",
+            "fe80::1%en0", "fd00::1", "fc00::1", "::ffff:127.0.0.1", "::ffff:a00:1", "１２７.0.0.1",
+        ]
+        for host in blocked { assert private_host(host)? }
+        let open: Vec<str> = [
+            "registry-1.docker.io", "ghcr.io", "8.8.8.8", "172.32.0.1", "172.15.0.1", "192.169.0.1", "2606:4700::1111",
+            "10.example.com", "localhost.example.com",
+        ]
+        for host in open { assert !private_host(host)? }
+        // The same check guards registries, token realms and redirects.
+        for url in ["https://127.0.0.1/v2/", "https://[::1]:5000/token", "https://localhost/x", "https://%31%32%37.0.0.1/", "http://ghcr.io/"] {
+            let got = try https_url(url)
+            assert got.is_err()
+        }
+        assert (try https_url("https://ghcr.io/v2/")).is_ok()
+    }
+}
+
+test "a second pull in one process can set up its connection" {
+    provide { Ns, Posix, objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool } {
+        for _ in 0..2 {
+            let net = objc.with_autorelease_pool() { open_net()? }
+            close_net(net)
+        }
+        assert Ns.find_class(c"PuloNoRedirect").is_some()
+    }
+}
