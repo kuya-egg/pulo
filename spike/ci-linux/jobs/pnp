@@ -1,0 +1,3 @@
+# The kernel got the address itself (ip=dhcp); no DHCP program ran.
+ip -4 -o addr show eth0 | awk '{ print "address", $4 }'
+grep -E '^(nameserver|bootserver)' /proc/net/pnp

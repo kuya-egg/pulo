@@ -1,0 +1,54 @@
+# Unpacks the arm64 and amd64 images from the first disk and times the same work in both.
+rosetta || { echo "FAIL rosetta share"; return; }
+mkdir /tmp/images && cd /tmp/images && tar xf /dev/vda
+for d in *; do
+  mkdir -p "/tmp/root/$d"
+  for i in $(ls "$d" | sort -n); do tar xzf "$d/$i" -C "/tmp/root/$d" || echo "FAIL unpack $d"; done
+  mount -t proc proc "/tmp/root/$d/proc"
+  mount -o bind /dev "/tmp/root/$d/dev"
+done
+rm -rf /tmp/images
+cd /
+inside() { chroot "/tmp/root/$1" /usr/bin/env -i PATH=/usr/local/go/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root GOTOOLCHAIN=local sh -c "$2"; }
+for arch in arm64 amd64; do
+  echo "machine $arch: $(inside alpine-$arch 'uname -m; grep PRETTY /etc/os-release' | tr '\n' ' ')"
+  echo "versions $arch: $(inside golang-$arch 'go version') node $(inside node-$arch 'node -v; node -p process.arch' | tr '\n' ' ')"
+  # Ubuntu, as GitHub's runners are, has glibc where Alpine has musl.
+  echo "glibc $arch: $(inside ubuntu-$arch 'uname -m; ldd --version | head -1; apt-get --version | head -1' | tr '\n' ' ')"
+done
+# once NAME LABEL ROOT COMMAND
+once() {
+  start=$(uptime_now)
+  inside "$3" "$4" >/tmp/bench.log 2>&1 || { echo "FAIL $1 $2: $(tail -3 /tmp/bench.log)"; return; }
+  echo "time $1 $2 $(since "$start")"
+}
+# bench NAME IMAGE TIMES COMMAND. The arches take turns, so a busy Mac slows both.
+bench() {
+  if [ -z "$cached" ]; then
+    for i in $(seq 1 "$3"); do for arch in arm64 amd64; do once "$1" $arch "$2-$arch" "$4"; done; done
+  else
+    inside "$2-amd64" "$4" >/dev/null 2>&1 # fills the cache
+    for i in $(seq 1 "$3"); do once "$1" amd64+cache "$2-amd64" "$4"; done
+  fi
+}
+benches() {
+bench sha256 alpine 3 'dd if=/dev/zero bs=1M count=1024 2>/dev/null | sha256sum'
+bench gzip alpine 3 'seq 1 8000000 | gzip -9 >/dev/null'
+bench spawn-3000 alpine 3 'i=0; while [ $i -lt 3000 ]; do /bin/true; i=$((i+1)); done'
+bench node-loop node 3 'node -e "let t=0; for (let i=0;i<30000;i++) { const a=[]; for (let j=0;j<300;j++) a.push({k:j,v:String(j*i)}); t+=JSON.parse(JSON.stringify(a)).length } console.log(t)"'
+bench node-start node 3 'for i in 1 2 3 4 5 6 7 8 9 10; do node -e 0; done'
+bench go-build-std golang 1 'GOCACHE=$(mktemp -d) go build -a std'
+}
+cached=
+benches
+# The same again with Rosetta's translation cache.
+# The daemon listens in CACHE/uds; Rosetta looks in /run/rosettad.
+mkdir -p /run/rosettad /var/cache/rosettad
+/mnt/rosetta/rosettad daemon /var/cache/rosettad >/var/log/rosettad.log 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /var/cache/rosettad/uds/rosetta.sock ] && break; sleep 0.5; done
+[ -S /var/cache/rosettad/uds/rosetta.sock ] || { echo "FAIL rosettad: $(cat /var/log/rosettad.log)"; return; }
+mount -o bind /var/cache/rosettad/uds /run/rosettad
+for d in /tmp/root/*-amd64; do mkdir -p "$d/run/rosettad" && mount -o bind /run/rosettad "$d/run/rosettad"; done
+cached=1
+benches
+echo "cache $(du -sm /var/cache/rosettad | cut -f1) MB"

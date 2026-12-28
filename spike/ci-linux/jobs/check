@@ -1,0 +1,6 @@
+# What K3s and Docker say about this kernel. Only what's missing or failed is shown.
+show() { grep -E 'missing|\(fail\)|STATUS|bad'; }
+k3s check-config 2>/dev/null | show
+echo "## Docker's check-config.sh"
+gzip -c "/boot/config-$(uname -r)" > /tmp/config.gz
+sh /usr/local/bin/check-config.sh /tmp/config.gz 2>/dev/null | show

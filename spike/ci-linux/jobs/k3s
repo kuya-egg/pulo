@@ -1,0 +1,46 @@
+# Starts K3s and runs a pod, then an amd64 pod.
+network || { echo "FAIL dhcp"; return; }
+rosetta || echo "FAIL rosetta share"
+mkdir -p /var/lib/rancher && mount -t ext4 /dev/vda /var/lib/rancher || { echo "FAIL disk"; return; }
+# Cgroups can only be handed down from a group without processes in it.
+mkdir /sys/fs/cgroup/init
+for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null; done
+for c in $(cat /sys/fs/cgroup/cgroup.controllers); do echo "+$c" > /sys/fs/cgroup/cgroup.subtree_control; done
+echo "idle $(used_mb) MB"
+start=$(uptime_now)
+k3s server --disable=traefik,servicelb,metrics-server --write-kubeconfig-mode=600 >/var/log/k3s.log 2>&1 &
+k() { k3s kubectl "$@"; }
+wait_for() { # wait_for SECONDS COMMAND...
+  end=$(($(date +%s) + $1)); shift
+  until "$@" >/dev/null 2>&1; do
+    [ "$(date +%s)" -lt "$end" ] || { echo "FAIL $*"; tail -30 /var/log/k3s.log; return 1; }
+    sleep 1
+  done
+}
+node_ready() { k get nodes | grep -q ' Ready'; }
+wait_for 180 node_ready || return
+echo "k3s node ready in $(since "$start") s"
+wait_for 60 k get serviceaccount default
+k run one --image=busybox:1.37 --restart=Never -- sleep 3600
+wait_for 180 k wait --for=condition=Ready pod/one --timeout=1s || { k describe pod one | tail; return; }
+echo "pod ready $(since "$start") s after starting k3s"
+echo "pod says: $(k exec one -- uname -sm)"
+wait_for 120 k -n kube-system rollout status deployment/coredns --timeout=1s
+# Service rules can lag behind "available" by a few seconds, so ask until it answers.
+wait_for 60 k exec one -- nslookup kubernetes.default.svc.cluster.local &&
+  echo "a pod resolves a service name $(since "$start") s after starting k3s"
+# Kubernetes only pulls images made for the node's own platform. containerd can be told otherwise.
+k run amd --image=amd64/busybox:1.37 --restart=Never -- uname -m
+sleep 15
+echo "an amd64-only image as a pod: $(k get pod amd --no-headers | awk '{ print $3 }')"
+k delete pod amd --wait=false
+k3s ctr -n k8s.io images pull --platform linux/amd64 docker.io/amd64/busybox:1.37 >/dev/null 2>&1 || echo "FAIL amd64 pull"
+echo "the same image run by containerd: $(k3s ctr -n k8s.io run --rm --platform linux/amd64 docker.io/amd64/busybox:1.37 amd uname -m 2>&1 | tail -1)"
+k run two --image=busybox:1.37 --restart=Never -- wget -qO /dev/null https://github.com
+wait_for 120 sh -c 'k3s kubectl get pod two | grep -Eq "Completed|Error"'
+echo "a pod's TLS download: $(k get pod two --no-headers | awk '{ print $3 }')"
+sleep 45
+k get pods -A
+echo "with k3s and a pod $(used_mb) MB"
+echo "##measure"
+sleep 8

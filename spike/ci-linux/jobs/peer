@@ -1,0 +1,5 @@
+# Another job, listening, so the net job can try to reach it.
+network || { echo "FAIL dhcp"; return; }
+echo "##peer $(ip -4 -o addr show eth0 | awk '{ sub("/.*", "", $4); print $4 }')"
+nc -lk -p 47320 -e echo hello &
+sleep 90

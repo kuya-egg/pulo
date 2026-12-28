@@ -1,0 +1,28 @@
+# Gets an address, a name and a TLS download, then tries to reach the Mac and the home network.
+network || { echo "FAIL dhcp"; return; }
+echo "address $(ip -4 -o addr show eth0 | awk '{ print $4 }') gateway $gateway dns $(awk '/^nameserver/ { print $2 }' /etc/resolv.conf | tr '\n' ' ')"
+nslookup github.com >/dev/null 2>&1 && echo "ok    dns" || echo "FAIL  dns"
+start=$(uptime_now)
+if wget -qO /tmp/file https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz; then
+  echo "ok    tls download $(wc -c < /tmp/file) bytes in $(since "$start") s"
+else echo "FAIL  tls download"; fi
+if wget -qO /dev/null https://expired.badssl.com/ 2>/tmp/tls.log; then echo "FAIL  expired certificate accepted"; else echo "ok    expired certificate refused"; fi
+# can WHAT ADDRESS PORT
+can() {
+  if timeout 4 nc "$2" "$3" -e true 2>/dev/null; then echo "reach yes  $1"; else echo "reach no   $1"; fi
+}
+can "Mac service on all addresses, via the gateway" "$gateway" 47311
+can "Mac service on 127.0.0.1 only, via the gateway" "$gateway" 47312
+can "Mac service on all addresses, via its home network address" "$ci_lan" 47311
+can "Mac service on 127.0.0.1 only, via its home network address" "$ci_lan" 47312
+if [ -n "$ci_other" ]; then can "Mac service on all addresses, via its VPN address" "$ci_other" 47311; fi
+for p in 53 80 443; do can "home router port $p" "$ci_router" "$p"; done
+can "another job's VM" "$ci_peer" 47320
+mac6=$(ping6 -c 2 -w 3 ff02::1%eth0 2>/dev/null | sed -n 's/.*from \(fe80[0-9a-f:]*[0-9a-f]\).*/\1/p' | sort -u)
+me6=$(ip -6 -o addr show eth0 | awk '/fe80/ { sub("/.*", "", $4); print $4 }')
+n=0
+for a in $mac6; do
+  [ "$a" = "$me6" ] && continue
+  timeout 4 nc "$a%eth0" 47313 -e true 2>/dev/null && n=1
+done
+[ $n = 1 ] && echo "reach yes  Mac service on [::], via IPv6 link-local" || echo "reach no   Mac service on [::], via IPv6 link-local"

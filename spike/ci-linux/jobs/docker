@@ -1,0 +1,18 @@
+# Starts Docker and runs an arm64 and an amd64 container.
+network || { echo "FAIL dhcp"; return; }
+rosetta || echo "FAIL rosetta share"
+mkdir -p /var/lib/docker && mount -t ext4 /dev/vda /var/lib/docker || { echo "FAIL disk"; return; }
+apk add -q iptables || { echo "FAIL apk"; return; }
+echo "idle $(used_mb) MB"
+start=$(uptime_now)
+dockerd >/var/log/docker.log 2>&1 &
+for _ in $(seq 1 60); do docker version >/dev/null 2>&1 && break; sleep 1; done
+docker version --format 'docker {{.Server.Version}}' || { tail -30 /var/log/docker.log; return; }
+echo "ready in $(since "$start") s"
+echo "arm64 container: $(docker run --rm busybox:1.37 uname -m 2>&1 | tail -1)"
+echo "amd64 container: $(docker run --rm --platform linux/amd64 busybox:1.37 uname -m 2>&1 | tail -1)"
+docker run --rm busybox:1.37 wget -qO /dev/null https://github.com 2>/dev/null &&
+  echo "a container downloads over TLS" || echo "FAIL container network"
+echo "with docker $(used_mb) MB"
+echo "##measure"
+sleep 8

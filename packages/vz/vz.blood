@@ -27,6 +27,11 @@ pub extern service Vz {
     @objc_class("VZDiskImageStorageDeviceAttachment") fn disk_class() -> objc.ObjcClass
     @objc_class("VZVirtioBlockDeviceConfiguration") fn block_class() -> objc.ObjcClass
     @objc_class("VZVirtioEntropyDeviceConfiguration") fn entropy_class() -> objc.ObjcClass
+    @objc_class("VZVirtioNetworkDeviceConfiguration") fn network_class() -> objc.ObjcClass
+    @objc_class("VZNATNetworkDeviceAttachment") fn nat_class() -> objc.ObjcClass
+    @objc_class("VZLinuxRosettaDirectoryShare") fn rosetta_class() -> objc.ObjcClass
+    @objc_class("VZVirtioFileSystemDeviceConfiguration") fn share_class() -> objc.ObjcClass
+    @objc_class("VZLinuxRosettaUnixSocketCachingOptions") fn caching_class() -> objc.ObjcClass
 
     @objc("alloc") priv fn alloc(cls: objc.ObjcClass) -> Obj
     @objc("init") priv fn init(o: Obj) -> Obj
@@ -50,6 +55,12 @@ pub extern service Vz {
     @objc("setSocketDevices:") priv fn set_sockets(config: Obj, list: Obj)
     @objc("setStorageDevices:") priv fn set_disks(config: Obj, list: Obj)
     @objc("setEntropyDevices:") priv fn set_entropy(config: Obj, list: Obj)
+    @objc("setNetworkDevices:") priv fn set_networks(config: Obj, list: Obj)
+    @objc("setDirectorySharingDevices:") priv fn set_shares(config: Obj, list: Obj)
+    @objc("initWithError:") priv fn init_rosetta(o: Obj, error: Option<std.ffi.Ptr<u8>>) -> Option<Obj>
+    @objc("initWithTag:") priv fn init_share(o: Obj, tag: Obj) -> Obj
+    @objc("setShare:") priv fn set_share(device: Obj, share: Obj)
+    @objc("setOptions:") priv fn set_options(share: Obj, options: Obj)
     @objc("validateWithError:") priv fn validate(config: Obj, error: Option<std.ffi.Ptr<u8>>) -> bool
 
     @objc("initWithConfiguration:queue:") priv fn init_vm(o: Obj, config: Obj, queue: Queue) -> Obj
@@ -89,6 +100,13 @@ pub struct Config {
     pub memory_mb: u64 = 256
     /// Where the Linux console goes: a file descriptor such as 2 for stderr.
     pub console: i32 = 2
+    /// More words for the kernel's command line.
+    pub command_line: str = ""
+    /// A network card behind macOS's NAT. The guest can then reach the internet, the local network
+    /// and whatever the Mac offers to them.
+    pub nat: bool = false
+    /// Shares Apple's Rosetta with the guest as the virtiofs tag `rosetta`, to run amd64 programs.
+    pub rosetta: bool = false
 }
 
 @derive(Copy, Eq)
@@ -142,7 +160,7 @@ fn boot_loader(c: Config) -> Obj needs { Vz } fails { Failed } {
     defer Vz.release(kernel)
     let ramdisk = file_url(c.initramfs)?
     defer Vz.release(ramdisk)
-    let line = text("console=hvc0 quiet panic=-1")?
+    let line = text("console=hvc0 quiet panic=-1 ${c.command_line}")?
     defer Vz.release(line)
     let loader = Vz.init_loader(Vz.alloc(Vz.loader_class()), kernel)
     Vz.set_ramdisk(loader, ramdisk)
@@ -158,6 +176,31 @@ fn block_device(d: Disk) -> Obj needs { Vz } fails { Failed } {
     }
     defer Vz.release(image)
     Vz.init_block(Vz.alloc(Vz.block_class()), image)
+}
+
+fn nat_card() -> Obj needs { Vz } {
+    let attachment = Vz.init(Vz.alloc(Vz.nat_class()))
+    defer Vz.release(attachment)
+    let card = Vz.init(Vz.alloc(Vz.network_class()))
+    Vz.set_attachment(card, attachment)
+    card
+}
+
+fn rosetta_device() -> Obj needs { Vz } fails { Failed } {
+    let .Some(share) = Vz.init_rosetta(Vz.alloc(Vz.rosetta_class()), .None) else {
+        fail Failed { why: "Rosetta for Linux isn't installed" }
+    }
+    defer Vz.release(share)
+    // Where Rosetta looks for `rosettad`, which keeps translations: /run/rosettad/rosetta.sock in
+    // the guest. Without the daemon, every start of an amd64 program translates it again.
+    let caching = Vz.init(Vz.alloc(Vz.caching_class()))
+    defer Vz.release(caching)
+    Vz.set_options(share, caching)
+    let tag = text("rosetta")?
+    defer Vz.release(tag)
+    let device = Vz.init_share(Vz.alloc(Vz.share_class()), tag)
+    Vz.set_share(device, share)
+    device
 }
 
 fn configuration(c: Config) -> Obj needs { Vz } fails { Failed } {
@@ -184,6 +227,18 @@ fn configuration(c: Config) -> Obj needs { Vz } fails { Failed } {
     defer Vz.release(disks)
     for d in c.disks { give(disks, block_device(d)?) }
     Vz.set_disks(config, disks)
+    if c.nat {
+        let cards = new_array()
+        defer Vz.release(cards)
+        give(cards, nat_card())
+        Vz.set_networks(config, cards)
+    }
+    if c.rosetta {
+        let shares = new_array()
+        defer Vz.release(shares)
+        give(shares, rosetta_device()?)
+        Vz.set_shares(config, shares)
+    }
     if !Vz.validate(config, .None) {
         fail Failed { why: "macOS refused the VM settings; is the program signed with the virtualization entitlement?" }
     }

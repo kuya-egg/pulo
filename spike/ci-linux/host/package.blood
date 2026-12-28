@@ -1,0 +1,11 @@
+/// Boots a VM for one job and shows its console until the job says it's done.
+Package {
+    name: "ci_host"
+    entry: "ci_host.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["poll", "read", "pipe", "close"] }
+}

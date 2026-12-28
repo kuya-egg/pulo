@@ -1,0 +1,28 @@
+#!/bin/sh
+# The first program in the job's VM. Words like name=value on the kernel's command line arrive as
+# variables. It leaves the boot filesystem, so containers can pivot_root, and runs /job.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+if [ ! -f /.moved ]; then
+  mkdir /newroot && mount -t tmpfs -o size=90%,mode=755 tmpfs /newroot
+  cp -a /bin /etc /lib /sbin /usr /var /boot /init /job /lib.sh /newroot/
+  cd /newroot && mkdir -p proc sys dev tmp run mnt root && touch .moved
+  exec switch_root /newroot /init
+fi
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs shm /dev/shm
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+ln -s /proc/self/fd /dev/fd
+ifconfig lo up
+hostname ci
+[ -z "$ci_time" ] || date -s "@$ci_time" >/dev/null
+echo "##up"
+. /lib.sh
+. /job
+sync
+printf '\n##done\n'
+sleep 30
+poweroff -f

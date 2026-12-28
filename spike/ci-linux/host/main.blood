@@ -1,0 +1,96 @@
+/// `ci_host KERNEL INITRAMFS [options]` boots a VM and copies its console to stdout until the job
+/// prints `##done`, then turns the power off. `##up` is timed from the start of the VM.
+namespace ci_host
+
+/// The C library's `struct pollfd`.
+@repr(C)
+@derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+priv extern service Posix {
+    fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+struct TooLong {}
+
+fn run(c: vz.Config, console: i32, seconds: u64)
+    needs { vz.Vz, Posix, std.sys.Clock, std.sys.Stdio, objc.BlockRuntime }
+    fails { vz.Failed, std.os.Errno, std.sys.IoError, TooLong } {
+    let vm = vz.Vm.open(c)?
+    defer vz.Vm.close(move vm)
+    let begin = std.perf.now_ns()
+    let deadline = begin + seconds * 1_000_000_000
+    vz.Vm.start(vm)
+    let fds: Vec<PollFd> = [PollFd { fd: vz.Vm.events_fd(vm), events: 1, revents: 0 }, PollFd { fd: console, events: 1, revents: 0 }]
+    let part: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let line = std.bytes.Bytes.new()
+    loop {
+        if std.perf.now_ns() >= deadline { vz.Vm.power_off(vm); fail TooLong {} }
+        if Posix.poll(mut fds, 2, 200)? == 0 { continue }
+        if fds[0].revents != 0 {
+            match vz.Vm.next_event(vm)? {
+                .Started => {}
+                _ => { fail vz.Failed { why: "macOS could not start the VM" } }
+            }
+        }
+        if fds[1].revents == 0 { continue }
+        let n = Posix.read(console, mut part)?.to_u64()
+        for b in part[0..n] {
+            if b == 13 { continue }
+            line.push_byte(b)
+            if b != 10 { continue }
+            let said = std.text.from_utf8_lossy(line.view_of())
+            std.sys.Stdio.write_out(line.view_of())?
+            line.clear()
+            if said.starts_with("##up") {
+                std.sys.Stdio.eprintln("up ${(std.perf.now_ns() - begin) / 1_000_000} ms after start")
+            }
+            if said.starts_with("##done") { vz.Vm.power_off(vm); return }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, vz.Vz, Posix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: ci_host KERNEL INITRAMFS [--nat] [--rosetta] [--cpus N] [--memory MB] [--disk PATH]... [--append WORDS] [--seconds N]")
+            return 2
+        }
+        let c = vz.Config { kernel: args[0].clone(), initramfs: args[1].clone(), cpus: 4, memory_mb: 4096 }
+        let seconds: u64 = 120
+        let i: u64 = 2
+        while i < args.len() {
+            let option = args[i].clone()
+            i += 1
+            if option == "--nat" { c.nat = true; continue }
+            if option == "--rosetta" { c.rosetta = true; continue }
+            if i >= args.len() { std.sys.Stdio.eprintln("$option needs a value"); return 2 }
+            let value = args[i].clone()
+            i += 1
+            if option == "--disk" { c.disks.push(vz.Disk { path: value, read_only: false }); continue }
+            if option == "--append" { c.command_line = value; continue }
+            let n = std.num.parse_u64(value) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("$option needs a number"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("$option is too big"); return 2 }
+            }
+            if option == "--cpus" { c.cpus = n }
+            else if option == "--memory" { c.memory_mb = n }
+            else if option == "--seconds" { seconds = n }
+            else { std.sys.Stdio.eprintln("unknown option $option"); return 2 }
+        }
+        let ends: Vec<i32> = [0, 0]
+        let _ = Posix.pipe(mut ends) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("pipe: errno $code"); return 1 } }
+        c.console = ends[1]
+        run(c, ends[0], seconds) catch {
+            vz.Failed { why } => { std.sys.Stdio.eprintln("failed: $why"); return 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("failed: errno $code"); return 1 }
+            std.sys.IoError { .. } => { return 1 }
+            TooLong { .. } => { std.sys.Stdio.eprintln("failed: the job didn't finish in time"); return 1 }
+        }
+        0
+    }
+}

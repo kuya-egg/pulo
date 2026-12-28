@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Repeats the CI-job VM experiments: run [boot|check|rosetta|net|k3s|docker ...].
+
+Needs spike/ci-linux/kernel.sh, guest/kernel/build.sh, tools/empty-disk.sh and
+tools/guest-toolchain.sh first. Downloads go to ~/.cache/pulo/ci-linux/. Uses no PULO_HOME and no
+daemon; VMs run one or two at a time and are powered off when their job ends."""
+import gzip, hashlib, io, json, os, pathlib, re, shutil, socket, statistics, subprocess
+import sys, tarfile, tempfile, threading, time, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+CACHE = pathlib.Path(os.environ.get("PULO_CACHE") or pathlib.Path.home() / ".cache/pulo")
+BASE_KERNEL = CACHE / "kernel/Image"
+KERNEL = CACHE / "ci-linux/kernel/Image"
+DOWNLOADS = CACHE / "ci-linux/downloads"
+K3S = "v1.37.4+k3s1"
+DOCKER = "29.10.2"
+IMAGES = {"alpine": "3.23", "ubuntu": "24.04", "golang": "1.25-alpine", "node": "24-alpine"}
+
+
+def fetch(url, name, headers=None, sha256=None):
+    path = DOWNLOADS / name
+    if not path.exists():
+        DOWNLOADS.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {})) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
+        part.rename(path)
+    if sha256:
+        got = hashlib.file_digest(open(path, "rb"), "sha256").hexdigest()
+        if got != sha256:
+            sys.exit(f"wrong SHA-256 for {path}: {got}")
+    return path
+
+
+def image(name, arch):
+    """The layer files of library/NAME for one architecture, each checked."""
+    tag = IMAGES[name]
+    record = DOWNLOADS / f"{name}-{arch}.json"
+    if not record.exists():
+        token = json.load(urllib.request.urlopen(
+            f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/{name}:pull"))["token"]
+        head = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.oci.image.index.v1+json, "
+                "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, "
+                "application/vnd.docker.distribution.manifest.v2+json"}
+        api = f"https://registry-1.docker.io/v2/library/{name}"
+        get = lambda what: json.load(urllib.request.urlopen(urllib.request.Request(f"{api}/{what}", headers=head)))
+        index = get(f"manifests/{tag}")
+        one = next(m for m in index["manifests"] if m["platform"]["architecture"] == arch and m["platform"]["os"] == "linux")
+        layers = [l["digest"].split(":")[1] for l in get(f"manifests/{one['digest']}")["layers"]]
+        for digest in layers:
+            fetch(f"{api}/blobs/sha256:{digest}", digest, head, digest)
+        record.write_text(json.dumps(layers))
+    return [DOWNLOADS / d for d in json.loads(record.read_text())]
+
+
+def k3s():
+    base = f"https://github.com/k3s-io/k3s/releases/download/{K3S.replace('+', '%2B')}"
+    sums = fetch(f"{base}/sha256sum-arm64.txt", f"k3s-{K3S}.sha256").read_text()
+    want = next(l.split()[0] for l in sums.splitlines() if l.split()[1] == "k3s-arm64")
+    return fetch(f"{base}/k3s-arm64", f"k3s-{K3S}", sha256=want)
+
+
+def cpio(out, entries):
+    """Writes an initramfs: entries are name -> (mode, content)."""
+    def one(name, mode, data, inode):
+        name = name.encode() + b"\0"
+        fields = [inode, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0]
+        head = b"070701" + b"".join(b"%08X" % f for f in fields)
+        out.write(head + name + b"\0" * (-(len(head) + len(name)) % 4))
+        out.write(data + b"\0" * (-len(data) % 4))
+    for i, (name, (mode, data)) in enumerate(sorted(entries.items()), 1):
+        one(name, mode, data, i)
+    one("TRAILER!!!", 0, b"", 0)
+
+
+def initramfs(work, job, extra=()):
+    """Alpine's arm64 userland, our init, one job, and whatever `extra` adds."""
+    files = {}
+    for layer in image("alpine", "arm64"):
+        with tarfile.open(layer) as tar:
+            for m in tar:
+                name = m.name.removeprefix("./").rstrip("/")
+                if not name or name == ".":
+                    continue
+                if m.isdir():
+                    files[name] = (0o040000 | m.mode, b"")
+                elif m.issym():
+                    files[name] = (0o120777, m.linkname.encode())
+                elif m.isreg() or m.islnk():
+                    files[name] = (0o100000 | m.mode, tar.extractfile(m).read())
+    files["init"] = (0o100755, (HERE / "jobs/init").read_bytes())
+    files["job"] = (0o100644, (HERE / "jobs" / job).read_bytes())
+    files["lib.sh"] = (0o100644, (HERE / "jobs/lib.sh").read_bytes())
+    files.setdefault("boot", (0o040755, b""))
+    for name, data in extra:
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            files.setdefault("/".join(parts[:i]), (0o040755, b""))
+        files[name] = (0o100755, data)
+    path = work / f"{job}.cpio"
+    with open(path, "wb") as f:
+        cpio(f, files)
+    return path
+
+
+def bundle(work):
+    """One raw disk holding every image's layers, as a tar file."""
+    path = work / "images.disk"
+    with tarfile.open(path, "w") as tar:
+        for name in IMAGES:
+            for arch in ("arm64", "amd64"):
+                for i, layer in enumerate(image(name, arch)):
+                    tar.add(layer, f"{name}-{arch}/{i}")
+    os.truncate(path, -(-path.stat().st_size // 512) * 512)
+    return path
+
+
+def build_host(work):
+    host = work / "ci_host"
+    subprocess.run(["blood", "build", "ci_host.main", "--release", "-o", host], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", HERE / "host/entitlements.plist", host],
+                   check=True, capture_output=True)
+    return host
+
+
+class VM:
+    """One running job. `lines` collects its console; `seen(word)` waits for a line starting with it."""
+    def __init__(self, host, kernel, ramfs, *options, words="", seconds=120, quiet=False, on_line=None):
+        words = f"ci_time={int(time.time())} {words}"
+        self.lines, self.quiet, self.on_line = [], quiet, on_line
+        self.begin = time.time()
+        self.p = subprocess.Popen([host, kernel, ramfs, "--seconds", str(seconds), "--append", words, *options],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        self.reader = threading.Thread(target=self.read)
+        self.reader.start()
+
+    def read(self):
+        for line in self.p.stdout:
+            line = line.rstrip("\n")
+            self.lines.append(line)
+            if not self.quiet:
+                print("   ", line, flush=True)
+            if self.on_line:
+                self.on_line(line)
+
+    def seen(self, word, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            for line in self.lines:
+                if line.startswith(word):
+                    return line[len(word):].strip()
+            if self.p.poll() is not None:
+                break
+            time.sleep(0.05)
+        sys.exit(f"the VM never said {word}: {self.p.stderr.read() if self.p.poll() is not None else ''}")
+
+    def finish(self):
+        err = self.p.stderr.read()
+        self.p.wait()
+        self.reader.join()
+        print("   ", err.strip().replace("\n", "\n    "))
+        if self.p.returncode:
+            sys.exit("the job failed")
+        return err
+
+    def stop(self):
+        self.p.kill()
+        self.p.wait()
+        self.reader.join()
+
+
+def measure(disk):
+    """Memory macOS charges to the VM that has `disk` open."""
+    def on_line(line):
+        if line == "##measure":
+            for pid in subprocess.run(["lsof", "-t", disk], capture_output=True, text=True).stdout.split():
+                out = subprocess.run(["footprint", "-p", pid], capture_output=True, text=True).stdout
+                for l in out.splitlines():
+                    if re.search(r"Footprint:", l):
+                        print("    on the Mac:", l.split("Footprint:")[1].strip())
+    return on_line
+
+
+def disk(work, name):
+    path = work / name
+    subprocess.run(["cp", "-c", CACHE / "empty.ext4", path], check=True)
+    return path
+
+
+def boot(work, host):
+    """The M0 boot test's program pair, 20 boots on each kernel."""
+    toolchain = subprocess.run(["tools/guest-toolchain.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    subprocess.run(["sh", "-ec", f"{toolchain}\nblood build boot_guest.main --release "
+                    f"--target aarch64-unknown-linux-musl -o {work}/init"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["blood", "build", "boot_host.main", "--release", "-o", work / "boot_host"], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", HERE / "host/entitlements.plist",
+                    work / "boot_host"], check=True, capture_output=True)
+    subprocess.run("echo init | cpio -o -H newc --quiet > boot.cpio", shell=True, cwd=work, check=True)
+    times = {BASE_KERNEL: [], KERNEL: []}
+    for _ in range(21):  # alternating, so both see the same Mac; the first round only warms up
+        for kernel in times:
+            out = subprocess.run([work / "boot_host", kernel, work / "boot.cpio"], capture_output=True, text=True, check=True)
+            times[kernel].append(int(re.search(r"\((\d+) ms", out.stdout)[1]))
+    for kernel, ms in times.items():
+        ms = ms[1:]
+        print(f"    {'base' if kernel == BASE_KERNEL else 'ci  '} kernel {kernel.stat().st_size} bytes, "
+              f"boot median {statistics.median(ms)} ms (min {min(ms)}, max {max(ms)})")
+
+
+def check(work, host):
+    extra = [("usr/local/bin/k3s", k3s().read_bytes()),
+             ("usr/local/bin/check-config.sh", fetch(
+                 "https://raw.githubusercontent.com/moby/moby/v28.5.2/contrib/check-config.sh", "check-config.sh",
+                 sha256="6256f4de8f02798a8d35db16c7a41b2e582eef3ee521153451af112fd11b4e66").read_bytes())]
+    for kernel, config in ((BASE_KERNEL, CACHE / "kernel/full.config"), (KERNEL, CACHE / "ci-linux/kernel/full.config")):
+        version = re.search(r"Linux/arm64 (\S+)", config.read_text())[1]
+        ramfs = initramfs(work, "check", extra + [(f"boot/config-{version}", config.read_bytes())])
+        print(f"  {'base' if kernel == BASE_KERNEL else 'ci'} kernel")
+        VM(host, kernel, ramfs).finish()
+
+
+def rosetta(work, host):
+    ramfs, images = initramfs(work, "rosetta"), bundle(work)
+    vm = VM(host, KERNEL, ramfs, "--rosetta", "--disk", images, "--memory", "8192", "--cpus", "4", seconds=900)
+    vm.finish()
+    times = {}
+    for line in vm.lines:
+        if line.startswith("time "):
+            _, name, arch, s = line.split()
+            times.setdefault(name, {}).setdefault(arch, []).append(float(s))
+    print(f"    load average of the Mac: {os.getloadavg()[0]:.0f} at the end, on {os.cpu_count()} CPUs")
+    print("    median seconds      arm64   amd64  amd64+cache")
+    for name, t in times.items():
+        m = [f"{statistics.median(t[a]):7.2f}" if a in t else "      -" for a in ("arm64", "amd64", "amd64+cache")]
+        print(f"    {name:16} {m[0]} {m[1]}      {m[2]}")
+
+
+def serve(family, address, port):
+    s = socket.socket(family)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind((address, port))
+    s.listen()
+    def loop():
+        while True:
+            try:
+                c, _ = s.accept()
+                c.sendall(b"hello\n")
+                c.close()
+            except OSError:
+                return
+    threading.Thread(target=loop, daemon=True).start()
+    return s
+
+
+def net(work, host):
+    def output(*command):
+        return subprocess.run(command, capture_output=True, text=True).stdout
+    route = output("route", "-n", "get", "default")
+    router, card = re.search(r"gateway: (\S+)", route)[1], re.search(r"interface: (\S+)", route)[1]
+    lan = output("ipconfig", "getifaddr", card).strip()
+    mine = re.findall(r"inet (100\.\S+)", output("ifconfig"))  # a VPN such as Tailscale
+    listening = set(re.findall(r"\*:(\d+) \(LISTEN\)", output("lsof", "-nP", "-iTCP", "-sTCP:LISTEN")))
+    print(f"    your programs on this Mac have {len(listening)} TCP ports listening on all addresses (before this test)")
+    servers = [serve(socket.AF_INET, "0.0.0.0", 47311), serve(socket.AF_INET, "127.0.0.1", 47312),
+               serve(socket.AF_INET6, "::", 47313)]
+    peer = VM(host, KERNEL, initramfs(work, "peer"), "--nat", "--memory", "1024", "--cpus", "1", quiet=True)
+    try:
+        address = peer.seen("##peer ")
+        socket.create_connection((address, 47320), 5).close()  # it really is listening
+        print(f"    the other job's VM accepts a connection from the Mac on {address}:47320")
+        words = f"ci_lan={lan} ci_router={router} ci_peer={address}"
+        if mine:
+            words += f" ci_other={mine[0]}"
+        vm = VM(host, KERNEL, initramfs(work, "net"), "--nat", words=words)
+        vm.finish()
+    finally:
+        peer.stop()
+        for s in servers:
+            s.close()
+    print("  the kernel's own DHCP (ip=dhcp)")
+    VM(host, KERNEL, initramfs(work, "pnp"), "--nat", words="ip=dhcp").finish()
+
+
+def engine_job(work, host, job, extra):
+    data = disk(work, f"{job}.disk")
+    VM(host, KERNEL, initramfs(work, job, extra), "--nat", "--rosetta", "--disk", data,
+       "--memory", "4096", seconds=600, on_line=measure(data)).finish()
+
+
+def run_k3s(work, host):
+    version = re.search(r"Linux/arm64 (\S+)", (CACHE / "ci-linux/kernel/full.config").read_text())[1]
+    engine_job(work, host, "k3s", [("usr/local/bin/k3s", k3s().read_bytes()),
+                                   (f"boot/config-{version}", (CACHE / "ci-linux/kernel/full.config").read_bytes())])
+
+
+def docker(work, host):
+    tgz = fetch(f"https://download.docker.com/linux/static/stable/aarch64/docker-{DOCKER}.tgz", f"docker-{DOCKER}.tgz",
+                sha256="99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f")
+    with tarfile.open(tgz) as tar:
+        extra = [(f"usr/local/bin/{m.name.split('/')[1]}", tar.extractfile(m).read()) for m in tar if m.isreg()]
+    engine_job(work, host, "docker", extra)
+
+
+def main():
+    all_jobs = {"boot": boot, "check": check, "rosetta": rosetta, "net": net, "k3s": run_k3s, "docker": docker}
+    jobs = sys.argv[1:] or list(all_jobs)
+    if not set(jobs) <= set(all_jobs):
+        sys.exit(__doc__)
+    if not KERNEL.exists():
+        sys.exit("no kernel; run spike/ci-linux/kernel.sh")
+    with tempfile.TemporaryDirectory(prefix="pulo-ci-") as tmp:
+        work = pathlib.Path(tmp)
+        host = build_host(work)
+        for job in jobs:
+            print(f"== {job}", flush=True)
+            all_jobs[job](work, host)
+
+
+if __name__ == "__main__":
+    main()
