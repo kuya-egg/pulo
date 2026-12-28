@@ -65,6 +65,7 @@ Two AI reviews of this code found 20 problems. All but one are fixed; the last i
 - Services that exit aren't started again.
 - Only public images, and only their arm64 version. Only TCP ports.
 - Services have no internet access, so one that downloads something when it starts won't work.
+- A box carries up to 100 connections at once over all its services; more wait their turn. A VM was seen to freeze with about 250 open, so this isn't a setting.
 - With far too little memory, some programs get very slow instead of being stopped.
 - Stopping gives services 10 seconds, then they are killed.
 - Nothing starts boxes again after the Mac restarts.
