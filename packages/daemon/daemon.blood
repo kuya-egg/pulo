@@ -36,9 +36,10 @@ fn spawn_worker(home: str, lib: str, op: i64) needs { Sys, boxes.Sys, engine.Pos
 }
 
 /// Deals with operations whose worker is gone: create and start are cleaned up and marked failed by
-/// a new worker; reset, stop and destroy are run again.
-fn check_operations(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
-    for o in running_ops(home)? {
+/// a new worker; reset, stop and destroy are run again. Returns those that were running.
+fn check_operations(home: str, lib: str) -> Vec<Op> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let running = running_ops(home)?
+    for o in running {
         if look(o.pid) is .Some(s) && s.started == o.started { continue }
         // What the worker was running, such as a setup command, goes with it.
         if !group_members(o.pid, o.started).is_empty() {
@@ -54,6 +55,7 @@ fn check_operations(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, s
         let _ = change(home, "UPDATE operations SET tries = tries + 1, pid = 0, started = 0, abandon = ? WHERE id = ?", [num(if abandon { 1 } else { 0 }), num(o.id)])?
         spawn_worker(home, lib, o.id)?
     }
+    running
 }
 
 /// Gives up on an operation whose worker keeps dying.
@@ -66,12 +68,23 @@ fn drop_operation(home: str, o: Op) needs { std.sys.Clock, std.sys.Fs } fails { 
     let _ = change(home, "UPDATE operations SET status = 'failed', steps = ?, error = ? WHERE id = ?", [txt(std.json.encode(steps)), txt(problem), num(o.id)])?
 }
 
-/// Stops the workspaces whose agents have been gone long enough.
-fn check_idle(home: str, lib: str, grace: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+/// Stops the workspaces whose agents have been gone long enough: as long as the person set, unless
+/// `fixed` milliseconds are given, which tests do.
+fn check_idle(home: str, lib: str, fixed: Option<i64>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     for w in workspaces(home)? {
-        if w.kept || w.agents > 0 || w.idle_since == 0 || now_ms() - w.idle_since < grace { continue }
+        if w.kept || w.agents > 0 || w.idle_since == 0 { continue }
+        // Asked only now: this runs many times a second, and mostly nothing is waiting.
+        let grace = match fixed {
+            .Some(ms) => ms
+            .None => {
+                let minutes = settings(home)?.idle_minutes
+                if minutes == 0 { continue }
+                minutes * 60_000
+            }
+        }
+        if now_ms() - w.idle_since < grace { continue }
         if latest_op(home, w.id)? is .Some(o) && o.status == "running" { continue }
-        let id = add_op(home, w.id, "stop", true, fresh_steps("stop"))?
+        let id = add_op(home, w.id, "stop", true, fresh_steps("stop"), 0)?
         let _ = change(home, "UPDATE workspaces SET idle_since = 0 WHERE id = ?", [num(w.id)])?
         spawn_worker(home, lib, id)?
     }
@@ -151,7 +164,7 @@ fn prepare_home(home: str) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.L
 pub fn serve(home: str, lib: str) -> u8
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
-    let grace = std.num.parse_i64(std.sys.Env.var("PULO_GRACE_MS") ?? "600000") ?? 600_000
+    let grace: Option<i64> = try std.num.parse_i64(std.sys.Env.var("PULO_GRACE_MS") ?? "")
     run(home, lib, grace) catch {
         Oops { message, .. } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
         std.os.Errno { code } => {
@@ -163,7 +176,7 @@ pub fn serve(home: str, lib: str) -> u8
     0
 }
 
-fn run(home: str, lib: str, grace: i64)
+fn run(home: str, lib: str, grace: Option<i64>)
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { Oops, http.RouteConflict, std.Malformed, std.os.Errno, std.sys.IoError } {
     let at = prepare_home(home)?
@@ -179,12 +192,16 @@ fn run(home: str, lib: str, grace: i64)
     // Agents from before are only here again once they reconnect; until then their time is running.
     let _ = change(at, "UPDATE workspaces SET agents = 0, idle_since = ? WHERE agents > 0", [num(now_ms())])?
     // What happened while no daemon was looking is dealt with before the first request.
-    check_programs(at)?
-    check_operations(at, lib)?
+    let running = check_programs(at)?
+    let operations = check_operations(at, lib)?
+    // What the logs hold already was written at a time nobody knows.
+    let watched: Vec<Watched> = []
+    note_log_times(at, running, operations, mut watched, true)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     std.sys.Stdio.eprintln("ready")
     let agents: Vec<Agent> = []
+    let idle_looked: u64 = 0
     let door = presence.borrow().raw_fd()
     let kept_at = at.clone()
     provide { DirsAt(kept_at, lib.clone()) } {
@@ -192,9 +209,15 @@ fn run(home: str, lib: str, grace: i64)
             http.serve_on_signals(api, signals, http.ServeOptions { tick_ms: .Some(50) }, { _ =>
                 try {
                     check_agents(at, door, mut agents)?
-                    check_programs(at)?
-                    check_operations(at, lib)?
-                    check_idle(at, lib, grace)?
+                    let programs = check_programs(at)?
+                    let operations = check_operations(at, lib)?
+                    note_log_times(at, programs, operations, mut watched, false)
+                    // Minutes pass before anything is idle enough, so once a second will do; a test's
+                    // few milliseconds are looked at every time.
+                    if grace is .Some(_) || std.perf.now_ns() - idle_looked >= 1_000_000_000 {
+                        idle_looked = std.perf.now_ns()
+                        check_idle(at, lib, grace)?
+                    }
                 } catch {
                     Oops { message, .. } => std.sys.Stdio.eprintln("$message Trying again.")
                 }

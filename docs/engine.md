@@ -12,6 +12,10 @@ How containers run in Pulo, both in workspaces and with `pulo box`; what that ha
 
 `apps/cli` is the command, `packages/boxes` makes and removes boxes, `packages/engine` runs one, `packages/image` downloads images, `packages/vz` talks to Apple's Virtualization framework, and `apps/guest` runs inside the VM.
 
+## What a box uses
+
+The engine answers `stats` on `engine.sock` by asking the guest, which reads each service's control group: CPU time, and memory without the file cache Linux would give up first. The daemon adds what the VM costs the Mac, which is the physical footprint of the process macOS runs it in. See [the daemon's API](api.md#stats).
+
 ## Tested images
 
 Each one starts, answers a real request, stops, and starts again. Times are from `pulo box run` until the answer, with three images running at a time on one Mac.

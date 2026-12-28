@@ -31,7 +31,7 @@ pub linear struct Request {
 /// Connects; `advance` does the rest.
 pub fn Request.begin(socket: str, method: str, target: str, body: str) -> Request needs { std.os.Libc } {
     let out = "$method $target HTTP/1.1\r\nHost: pulo\r\nConnection: close\r\n"
-    if method == "POST" { out.push("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n") }
+    if method == "POST" || method == "PUT" { out.push("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n") }
     out.push("\r\n")
     out.push(body)
     let deadline_ns = std.perf.now_ns() + REPLY_NS

@@ -1,0 +1,42 @@
+/// What each service is using, read from its control group when the Mac asks.
+namespace pulo_guest
+
+/// -1 is for what couldn't be read.
+@derive(std.Json)
+struct Usage { name: str, cpu_ms: i64, memory: i64 }
+
+fn read_small(path: str) -> str needs { Lx } {
+    provide { std.mem.Arena } {
+        let name = cstr(path) catch { std.Malformed { .. } => { return "" } }
+        let fd = Lx.open(name, 524288, 0) catch { std.os.Errno { .. } => { return "" } }
+        defer { let _ = Lx.close(fd) }
+        let into: Vec<u8> = Vec.filled<u8>(8192, 0)
+        let n = read_full(fd, mut into) catch { std.os.Errno { .. } => 0u64 }
+        std.text.from_utf8_slice(into[0..n]) ?? ""
+    }
+}
+
+/// The number after `key` on its own line, as in `usage_usec 12`; with no key, the file's only one.
+fn number_in(text: str, key: str) -> i64 {
+    for line in text.lines() {
+        if key == "" { return std.num.parse_i64(line.trim()) catch { _ => -1 } }
+        if line.starts_with("$key ") { return std.num.parse_i64(line[key.len() + 1..line.len()].trim()) catch { _ => -1 } }
+    }
+    -1
+}
+
+/// Memory as `docker stats` counts it: without the file cache Linux would give up first.
+fn usage_of(name: str) -> Usage needs { Lx } {
+    let dir = "/sys/fs/cgroup/$name"
+    let cpu = number_in(read_small("$dir/cpu.stat"), "usage_usec")
+    let held = number_in(read_small("$dir/memory.current"), "")
+    let cache = std.num.max(number_in(read_small("$dir/memory.stat"), "inactive_file"), 0i64)
+    Usage { name: name.clone(), cpu_ms: if cpu < 0 { -1 } else { cpu / 1000 }, memory: if held < 0 { -1 } else { std.num.max(held - cache, 0i64) } }
+}
+
+test "cgroup files are read by line" {
+    assert number_in("usage_usec 1500\nuser_usec 2\n", "usage_usec") == 1500
+    assert number_in("4096\n", "") == 4096
+    assert number_in("inactive_anon 1\ninactive_file 7\n", "inactive_file") == 7
+    assert number_in("", "usage_usec") == -1
+}

@@ -50,6 +50,12 @@ class Fake:
         self.vanish_after = None    # operation reads before the daemon goes away
         self.ports = []
         self.logs = {}              # name -> (lines, path)
+        self.started = time.monotonic()
+        self.cpus = 12
+        self.mac_memory = 24 << 30
+        self.settings = {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10}
+        self.usual = dict(self.settings)
+        self.stream = []            # (source, text), every log as one
         self.lock = threading.RLock()
         self.server = None
         self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
@@ -118,7 +124,7 @@ class Fake:
                 self.wfile.write(data)
                 self.close_connection = True
 
-            do_GET = do_POST = answer
+            do_GET = do_POST = do_PUT = answer
 
         class Server(socketserver.ThreadingUnixStreamServer):
             daemon_threads = True
@@ -197,6 +203,12 @@ class Fake:
             project = {"id": 1, "name": self.name, "root": self.root, "trusted": self.trusted, "commands": self.commands}
             workspaces = [self.show(w) for w in list(self.workspaces.values())]
             return 200, {"projects": [project], "workspaces": workspaces}
+        if (method, path) == ("GET", "/v1/stats"):
+            return 200, self.stats()
+        if path == "/v1/settings" and method == "GET":
+            return 200, self.kept()
+        if path == "/v1/settings" and method == "PUT":
+            return 200, self.change(body)
         if (method, path) == ("GET", "/v1/disk"):
             return 200, {"bytes": 7340032000, "free": 48318382080}
         if (method, path) == ("GET", "/v1/ports"):
@@ -235,6 +247,47 @@ class Fake:
             return self.workspace(method, w, m[2] or "", query, body)
         raise Refused("not_found", "There is nothing at this address.")
 
+    def most(self):
+        return {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus}
+
+    def stats(self):
+        """Counters that grow with time, a VM and parts for what runs, none for what doesn't."""
+        ms = int((time.monotonic() - self.started) * 1000)
+        used, reserved = [], 0
+        for w in self.workspaces.values():
+            if w["status"] not in ("ready", "degraded"):
+                used.append({"id": w["id"], "cpu_ms": 0, "memory": 0, "parts": []})
+                continue
+            vm = {"cpus": self.settings["cpus"], "memory": (500 + 40 * w["id"]) << 20, "memory_limit": 2 << 30}
+            reserved += vm["memory_limit"]
+            parts = [{"name": s["name"], "kind": "service", "cpu_ms": ms // 50, "memory": 87 << 20, "memory_limit": 512 << 20}
+                     for s in w["services"]]
+            parts += [{"name": a["name"], "kind": "app", "cpu_ms": ms // 20, "memory": 79 << 20, "memory_limit": 0}
+                      for a in w["apps"] if a["status"] != "stopped"]
+            parts += [{"name": "run-%d" % p["id"], "kind": "program", "cpu_ms": ms // 100, "memory": 4 << 20, "memory_limit": 0}
+                      for p in w["programs"] if p["status"] == "running"]
+            used.append({"id": w["id"], "cpu_ms": sum(p["cpu_ms"] for p in parts),
+                         "memory": vm["memory"] + sum(p["memory"] for p in parts if p["kind"] != "service"),
+                         "vm": vm, "parts": parts})
+        return {"at_ms": int(time.time() * 1000), "mac": {"cpus": self.cpus, "memory": self.mac_memory},
+                "limit": {"memory": self.settings["memory_mb"] << 20, "reserved": reserved}, "workspaces": used}
+
+    def kept(self):
+        running = [w["name"] for w in self.workspaces.values() if w["status"] in ("ready", "degraded")]
+        over = running if 2048 * len(running) > self.settings["memory_mb"] else []
+        return dict(self.settings, usual=self.usual, most=self.most(), running_over=over)
+
+    def change(self, body):
+        least = {"memory_mb": 1024, "cpus": 1, "keep_free_mb": 0, "idle_minutes": 0}
+        most = {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus, "keep_free_mb": 1 << 30, "idle_minutes": 1 << 20}
+        if not isinstance(body, dict) or not body or set(body) - set(least) or any(type(v) is not int for v in body.values()):
+            raise Refused("invalid_request", "The request isn't what was expected: %r" % body)
+        for name, value in body.items():
+            if not least[name] <= value <= most[name]:
+                raise Refused("invalid_request", "%s must be from %d to %d." % (name, least[name], most[name]))
+        self.settings.update(body)
+        return self.kept()
+
     def want(self, body, **fields):
         if not isinstance(body, dict) or set(body) != set(fields) or any(type(body[k]) is not t for k, t in fields.items()):
             raise Refused("invalid_request", "The request isn't what was expected: %r" % body)
@@ -270,6 +323,12 @@ class Fake:
                 return 200, self.show(w)
             if rest == "/changes":
                 return 200, {"changes": ["file-%d" % i for i in range(w["changes"])]}
+            if rest == "/logs":
+                count = int(query.get("lines", ["100"])[0])
+                start = int(query["after"][0]) if "after" in query else max(0, len(self.stream) - count)
+                part = self.stream[start:start + count]
+                return 200, {"lines": [{"source": s, "at_ms": 0, "text": t} for s, t in part],
+                             "next": str(start + len(part)), "sources": sorted({s for s, _ in self.stream})}
             if rest == "/env":
                 return 200, {"env": self.env(w)}
             m = re.fullmatch(r"/logs/([A-Za-z0-9._-]+)", rest)

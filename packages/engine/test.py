@@ -85,6 +85,7 @@ def lifecycle(g, binary):
     g.until(lambda s: s["services"][0]["status"] == "ready")
     assert os.stat(os.path.join(g.box, "engine.sock")).st_mode & 0o777 == 0o600
 
+    began = int(time.time() * 1000)
     g.say("log", text="héllo \u001b]0;x\u0007 日本\ttab")
     g.conn.sendall(b"junk\n")
 
@@ -129,6 +130,10 @@ def lifecycle(g, binary):
     out, _ = g.engine.communicate(timeout=10)
     assert g.engine.returncode == 0, out
     assert "héllo ?]0;x? 日本\ttab\n" == g.log("db.log"), repr(g.log("db.log"))
+    # When it was written is noted beside the log.
+    inode, start, end, ms = map(int, g.log("db.log.times").split())
+    assert inode == os.stat(os.path.join(g.box, "logs", "db.log")).st_ino and (start, end) == (0, os.path.getsize(os.path.join(g.box, "logs", "db.log")))
+    assert began <= ms <= time.time() * 1000
     assert g.log("console.log").startswith("fake console: hello?]0;title?\n"), repr(g.log("console.log"))
     assert not os.path.exists(os.path.join(g.box, "engine.sock"))
 
@@ -231,8 +236,24 @@ def guest_hangs(g, binary):
     assert "did not stop in time" in out, out
 
 
+def stats(g, binary):
+    g.boot(binary)
+    # Nobody is asked while the box starts.
+    assert g.ask("stats") == {"services": []}
+    g.say("started")
+    g.until(lambda s: s["status"] == "running")
+    got = {}
+    asker = threading.Thread(target=lambda: got.update(g.ask("stats")))
+    asker.start()
+    assert json.loads(g.lines.readline()) == {"stats": True}
+    used = [{"name": "db", "cpu_ms": 12, "memory": 4096}, {"name": "nobody", "cpu_ms": 1, "memory": 1}]
+    g.say("usage", service="", text=json.dumps(used))
+    asker.join()
+    assert got == {"services": used[:1]}, got
+
+
 CASES = {lifecycle: [44000], crowd: [44010, 44011], two_engines: [44020], port_taken: [44030],
-         box_failed: [44040], checked_then_cut: [44080], vm_gone: [44050], rotation: [44060], guest_hangs: [44070]}
+         box_failed: [44040], checked_then_cut: [44080], stats: [44090], vm_gone: [44050], rotation: [44060], guest_hangs: [44070]}
 
 
 def main():

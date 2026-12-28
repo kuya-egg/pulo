@@ -1,0 +1,161 @@
+/// The room running VMs take, and whether another fits in what the person allows. Nothing is counted
+/// up and down: it is looked at each time, from the operations under way and the boxes that run, so a
+/// killed daemon or worker can neither leak room nor lose it.
+namespace daemon
+
+/// Held from looking until the operation that takes the room is written down, so two starts can't
+/// both take the last of it.
+fn lock_room(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.lock_path("$home/room.lock") catch { std.sys.IoError { .. } => { fail internal("The lock for starting workspaces could not be taken.") } }
+}
+
+/// One VM's share: a workspace's, a seed being built or a `pulo box`. `workspace` is 0 for the last two.
+struct Holder { workspace: i64, project: i64, name: str, mb: i64 }
+
+/// What the running box may use in MB, or 0.
+fn running_mb(home: str, id: str) -> i64 needs { std.os.Libc, std.sys.Fs } {
+    if !boxes.running(home, id) { return 0 }
+    if (try boxes.spec(home, id)) is .Ok(spec) && !spec.services.is_empty() { spec.memory_mb.to_i64() } else { 0 }
+}
+
+/// Every VM that runs or is about to.
+fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    // Operations first: one that finishes while we look has its box running by then.
+    let rows = query(home, "SELECT o.workspace, o.kind, h.mb FROM operations o JOIN holds h ON h.op = o.id WHERE o.status = 'running'", [])?
+    let out: Vec<Holder> = []
+    let counted: Vec<str> = []
+    // Projects whose new workspace holds room already, which is also the room its seed is built in.
+    let building: Vec<i64> = []
+    for w in workspaces(home)? {
+        let id = box_id(w.id)
+        counted.push(id.clone())
+        let mb = running_mb(home, id)
+        for i in 0..rows.len() {
+            if int_at(rows, i, 0) != w.id { continue }
+            mb = std.num.max(mb, int_at(rows, i, 2))
+            if text_at(rows, i, 1) == "create" { building.push(w.project) }
+        }
+        if mb > 0 { out.push(Holder { workspace: w.id, project: w.project, name: w.name.clone(), mb: mb }) }
+    }
+    for id in boxes.all(home) {
+        if counted.contains(id) { continue }
+        let mb = running_mb(home, id)
+        if mb == 0 { continue }
+        let name = "the box $id"
+        if id.starts_with("seed.") {
+            let project = std.num.parse_i64(id[5..id.len()]) catch { _ => 0i64 }
+            if building.contains(project) { continue }
+            name = "the data being built for a project"
+            for p in projects(home)? { if p.id == project { name = "the data being built for ${p.name}" } }
+        }
+        out.push(Holder { workspace: 0, project: 0, name: move name, mb: mb })
+    }
+    out
+}
+
+fn taken_mb(list: Vec<Holder>) -> i64 {
+    let sum: i64 = 0
+    for h in list { sum += h.mb }
+    sum
+}
+
+/// `2 GB`, `1.5 GB`, `512 MB`.
+fn memory_text(mb: i64) -> str {
+    if mb < 1024 { return "$mb MB" }
+    let tenths = (mb * 10 + 512) / 1024
+    if tenths % 10 == 0 { "${tenths / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
+}
+
+/// What this manifest's VM may use, in MB; 0 without services, which need none.
+fn manifest_mb(m: manifest.Manifest) -> i64 {
+    if m.services.is_empty() { return 0 }
+    let services: u64 = 0
+    for s in m.services { services += s.memory_mb }
+    boxes.vm_size(m.memory_mb, services).to_i64()
+}
+
+/// What starting this workspace takes. A box that was made keeps its size.
+fn workspace_mb(home: str, w: Ws, m: manifest.Manifest) -> i64 needs { std.sys.Fs } {
+    if w.created && (try boxes.spec(home, box_id(w.id))) is .Ok(spec) {
+        return if spec.services.is_empty() { 0 } else { spec.memory_mb.to_i64() }
+    }
+    manifest_mb(m)
+}
+
+/// Fails unless a VM of `mb` fits for workspace `ws`, 0 for one not made yet. One that already runs
+/// with that much takes nothing new, so a lowered limit leaves it alone.
+fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
+    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if mb <= 0 || (ws != 0 && mb <= running_mb(home, box_id(ws))) { return }
+    let others = holders(home)?
+    others.retain { h => h.workspace == 0 || h.workspace != ws }
+    let used = taken_mb(others)
+    let limit = settings(home)?.memory_mb
+    if used + mb <= limit { return }
+    let top = most(mac()).memory_mb
+    let enough = (used + mb + 1023) / 1024
+    let more = if enough * 1024 <= top { "'pulo settings set memory ${enough}g'" } else { "" }
+    if others.is_empty() {
+        let hint = if more == "" { "This Mac has ${memory_text(top)}. Lower vm.memory or the services' memory in pulo.yaml." }
+            else { "Allow Pulo more with $more, or lower vm.memory or the services' memory in pulo.yaml." }
+        fail oops(409, "over_limit", "$name needs ${memory_text(mb)}, and you allow Pulo ${memory_text(limit)}.", hint)
+    }
+    let owners = projects(home)?
+    let biggest: Vec<str> = []
+    // Largest first.
+    while !others.is_empty() {
+        let at: u64 = 0
+        for i in 1..others.len() { if others[i].mb > others[at].mb { at = i } }
+        let h = others[at].clone()
+        let _ = try others.swap_remove(at)
+        let where_ = ""
+        if h.workspace != 0 && h.project != project { for p in owners { if p.id == h.project { where_ = " in ${p.name}" } } }
+        biggest.push("${h.name}$where_ (${memory_text(h.mb)})")
+    }
+    let or_more = if more == "" { "" } else { ", or allow Pulo more with $more" }
+    fail oops(409, "over_limit", "$name needs ${memory_text(mb)}, and ${memory_text(used)} of the ${memory_text(limit)} you allow Pulo are in use.",
+        "Stop what you can, largest first: ${std.text.join(biggest, ", ")}$or_more.")
+}
+
+/// Making a workspace fills the disk, so it needs room there too.
+fn require_disk(home: str) needs { Sys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let keep = settings(home)?.keep_free_mb
+    let free = free_bytes(home)
+    // 0 is for when it can't be told.
+    if free <= 0 || free / MIB >= keep { return }
+    fail oops(409, "over_limit", "The disk has ${memory_text(free / MIB)} free, and Pulo keeps ${memory_text(keep)} free.",
+        "Free some space, such as by removing workspaces you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.")
+}
+
+/// Running workspaces that wouldn't be started like this now. All of them, when together they are
+/// more than allowed: stopping any of them helps.
+fn running_over(home: str) -> Vec<str> needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let allowed_now = settings(home)?
+    let list = holders(home)?
+    let too_much = taken_mb(list) > allowed_now.memory_mb
+    let out: Vec<str> = []
+    for h in list {
+        if h.workspace == 0 { continue }
+        let cores = if (try boxes.spec(home, box_id(h.workspace))) is .Ok(spec) { spec.cpus.to_i64() } else { 0 }
+        if too_much || cores > allowed_now.cpus { out.push(h.name.clone()) }
+    }
+    out
+}
+
+/// Gives the workspace's box the cores its pulo.yaml asks for, as far as the person allows. Its VM
+/// reads this when it starts, so one that runs is left as it is.
+fn apply_cpus(home: str, w: Ws, m: manifest.Manifest, mut op: Op)
+    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if m.services.is_empty() { return }
+    let cap = settings(home)?.cpus
+    let wanted = m.cpus.to_i64()
+    boxes.set_cpus(home, box_id(w.id), std.num.min(wanted, cap).to_u64()) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
+    if wanted > cap {
+        let note = "The VM has $cap ${if cap == 1 { "core" } else { "cores" }}, not the $wanted it would get: that is the most your settings allow."
+        if !op.notes.contains(note) { op.notes.push(note.clone()) }
+    }
+}
+
+test "memory is said in the units people write" {
+    assert memory_text(512) == "512 MB" && memory_text(1024) == "1 GB" && memory_text(1536) == "1.5 GB" && memory_text(2048) == "2 GB"
+}

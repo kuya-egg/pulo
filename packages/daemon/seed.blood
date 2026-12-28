@@ -114,7 +114,8 @@ fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key:
     let digests: Vec<str> = []
     for s in box_spec(home, box_id(w.id))?.services { digests.push(s.digest.clone()) }
     let wants = wants_of(m, secrets)?
-    let made = boxes.create(home, lib, id, wants, digests, m.cpus, m.memory_mb, 0, "") catch {
+    let cpus = std.num.min(m.cpus, settings(home)?.cpus.to_u64())
+    let made = boxes.create(home, lib, id, wants, digests, cpus, m.memory_mb, 0, "") catch {
         boxes.Failed { why, .. } => { fail engine_failed(why) }
     }
     let built = try fill_seed(home, p, w, m, secrets, made.services, key)

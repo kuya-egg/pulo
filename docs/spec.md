@@ -105,6 +105,8 @@ flowchart TD
 
 Each VM gets 2 CPUs and may use up to 2 GB of memory by default, or more when its services' limits add up to more. It only takes what it uses. `vm.cpus` and `vm.memory` in `pulo.yaml` change that.
 
+The person sets how much memory all workspaces' VMs may use together (half the Mac's unless changed) and the most cores one VM may have (2). Pulo checks before every start and refuses one that doesn't fit, naming what to stop. It also refuses to make a workspace when the disk has less than 10 GB free. Apps and programs run on the Mac itself: they are measured, not limited.
+
 ### Images
 
 - Pull by tag or digest. A tag is resolved to a digest once and saved in `pulo.lock`, so every agent gets the same image.
@@ -195,7 +197,9 @@ Every command accepts `--json`.
 | `pulo show <name>` | Prints paths, URLs, ports and connection strings |
 | `pulo path <name>` | Prints the worktree path |
 | `pulo env <name>` | Prints the environment as `KEY=value` lines |
-| `pulo logs <name> [app-or-service] [-f]` | Shows logs |
+| `pulo logs <name> [app-or-service] [-f]` | Shows every log as one stream, or one of them; `-f` follows |
+| `pulo settings [set <name> <value>]` | Shows or changes what Pulo may use: `memory`, `cpus`, `keep-free`, `idle` |
+| `pulo stats [name] [--watch]` | Shows the CPU and memory of each workspace, its VM, services, apps and programs |
 | `pulo run <name> -- <command>` | Runs a command that Pulo tracks and can stop |
 | `pulo stop <name>` and `pulo start <name>` | Stops or starts everything; keeps data |
 | `pulo reset <name> [--code]` | Restores data; `--code` also restores files |
@@ -265,7 +269,7 @@ apps:
 | `services.<name>.data` | Folder to include in snapshots. The image's own data folders are included without it |
 | `services.<name>.ready` | Command run inside the container; without it, an open port counts |
 | `services.<name>.memory` | Defaults to `512m`, within the VM's limit |
-| `vm.memory`, `vm.cpus` | Limits for each workspace's VM; default to `1g` and `2` |
+| `vm.memory`, `vm.cpus` | Limits for each workspace's VM. Memory defaults to what the services add up to, at least 2 GB. Cores default to 2 and are lowered to the person's setting |
 | `apps.<name>.run` | Must stay in the foreground and listen on `$PORT` |
 | `apps.<name>.health` | Path that must return 2xx or 3xx; without it, an open port counts |
 | `needs` | Waits for those services or apps to be ready; cycles are errors |
@@ -324,7 +328,7 @@ No tool destroys a workspace. That stays with you.
 
 1. Pulo starts apps and `run` commands in their own process groups, so it can stop each one with its children.
 2. A workspace counts as in use while an agent is connected through MCP, or after you've run `pulo start` or chosen "Keep running" in the app. One you've just created with `pulo new` keeps running until an agent has come and gone.
-3. When the last agent disconnects, Pulo waits 10 minutes and then stops the workspace: apps, containers and ports. Data and code stay.
+3. When the last agent disconnects, Pulo waits 10 minutes (the `idle` setting) and then stops the workspace: apps, containers and ports. Data and code stay.
 4. A program that opened a port from inside the workspace folder, but wasn't started by Pulo, is stopped too. Pulo checks its working folder, process ID and start time first.
 5. Pulo never stops a program outside its workspaces unless you ask it to in the app.
 

@@ -5,6 +5,7 @@ const POLL_MS: u64 = 150
 /// How long a daemon may be gone, while we follow an operation, before we give up.
 const LOST_NS: u64 = 5_000_000_000
 const LOG_LINES: u64 = 100
+const FOLLOW_MS: i64 = 200
 const LOG_CHUNK: u64 = 262_144
 
 const STARTER: str = r#"# How Pulo runs this project. Uncomment what you need, then:
@@ -54,6 +55,9 @@ enum Action {
     Reset { name: str, code: bool, yes: bool }
     Rm { name: str, force: bool, yes: bool }
     Ports
+    Stats { name: str, watch: bool }
+    /// `field` is "" to show them.
+    Settings { field: str, value: i64 }
     Daemon { what: str }
     Serve
     Mcp
@@ -69,7 +73,7 @@ fn wrong(why: str) -> Action { .Wrong { why: why.clone() } }
 fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
     if a.is_empty() { return .None }
     let verb = a[0].clone()
-    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "daemon", "mcp"]
+    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
     let flags: Vec<str> = []
@@ -102,6 +106,7 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
         "logs" => ["-f"]
         "reset" => ["--code", "--yes"]
         "rm" => ["--force", "--yes"]
+        "stats" => ["--watch"]
         _ => []
     }
     for f in flags { if !allowed.contains(f) { return wrong("$verb doesn't take $f") } }
@@ -114,6 +119,12 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
         "mcp" => if none { .Mcp } else { wrong("pulo mcp takes no arguments") }
         "ls" => if none { .Ls } else { wrong("pulo ls takes no name") }
         "ports" => if none { .Ports } else { wrong("pulo ports takes no name") }
+        "stats" => if words.len() <= 1 { .Stats { name: move first, watch: flags.contains("--watch") } } else { wrong("pulo stats [WORKSPACE] [--watch]") }
+        "settings" => {
+            if none { return .Settings { field: "", value: 0 } }
+            if words.len() != 3 || words[0] != "set" { return wrong("pulo settings [set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never]") }
+            setting(words[1], words[2])
+        }
         "new" => if one { .New { name: move first, from: from.clone(), reuse: flags.contains("--reuse-branch") } } else { wrong("pulo new NAME [--from REF] [--reuse-branch]") }
         "show" => if words.len() <= 1 { .Show { name: move first } } else { wrong("pulo show [NAME]") }
         "env" => if words.len() <= 1 { .Env { name: move first } } else { wrong("pulo env [NAME]") }
@@ -407,7 +418,7 @@ fn tail_start(path: str, len: u64, want: u64) -> u64 needs { std.os.Libc, std.sy
 }
 
 /// Prints the whole lines from `from` on and returns how far it got.
-fn print_new(path: str, prefix: str, from: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn print_new(path: str, from: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return from } }
     defer std.os.close_quiet(move fd)
     let at = from
@@ -419,62 +430,76 @@ fn print_new(path: str, prefix: str, from: u64) -> u64 needs { std.os.Libc, std.
         // A line longer than the whole buffer is printed in pieces.
         if end == 0 && n == LOG_CHUNK { end = n }
         if end == 0 { break }
-        for line in std.sys.decode_utf8_lossy(buf[0..end].to_vec()).lines() { tell("$prefix$line\n")? }
+        for line in std.sys.decode_utf8_lossy(buf[0..end].to_vec()).lines() { tell("$line\n")? }
         at += end
     }
     at
 }
 
-struct Tail { path: str, prefix: str, at: u64 = 0, inode: u64 = 0 }
+struct Tail { path: str, at: u64 = 0, inode: u64 = 0 }
 
-/// Prints new lines until the workspace's logs are gone, or until interrupted.
-fn follow_logs(mut tails: Vec<Tail>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    for i in 0..tails.len() {
-        match try std.sys.Fs.lstat(tails[i].path) {
-            .Ok(st) => {
-                tails[i].inode = st.inode
-                tails[i].at = tail_start(tails[i].path, st.len, LOG_LINES)
-            }
-            .Err(_) => {}
+/// Prints a log's new lines until the workspace's logs are gone, or until interrupted.
+fn follow_log(mut tail: Tail) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(tail.path) {
+        .Ok(st) => {
+            tail.inode = st.inode
+            tail.at = tail_start(tail.path, st.len, LOG_LINES)
         }
+        .Err(_) => {}
     }
-    let there = true
-    while there {
-        there = false
-        for i in 0..tails.len() {
-            if std.sys.Fs.exists(std.path.parent(tails[i].path) ?? "/") ?? false { there = true }
-            let st = std.sys.Fs.lstat(tails[i].path) catch { std.sys.IoError { .. } => { continue } }
+    while std.sys.Fs.exists(std.path.parent(tail.path) ?? "/") ?? false {
+        if (try std.sys.Fs.lstat(tail.path)) is .Ok(st) {
             // A new file, or one cut short, is read from its start.
-            if st.inode != tails[i].inode || st.len < tails[i].at {
-                tails[i].inode = st.inode
-                tails[i].at = 0
+            if st.inode != tail.inode || st.len < tail.at {
+                tail.inode = st.inode
+                tail.at = 0
             }
-            if st.len > tails[i].at { tails[i].at = print_new(tails[i].path, tails[i].prefix, tails[i].at)? }
+            if st.len > tail.at { tail.at = print_new(tail.path, tail.at)? }
         }
-        std.time.sleep(std.time.millis(200))
+        std.time.sleep(std.time.millis(FOLLOW_MS))
     }
 }
 
 fn logs(s: Session, name: str, what: str, follow: bool, json: bool)
     needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     let w = find_workspace(s, name, "logs")?
-    let names: Vec<str> = []
-    if what != "" { names.push(what.clone()) }
-    else if !w.apps.is_empty() { for a in w.apps { names.push(a.name.clone()) } }
-    else { for service in w.services { names.push(service.name.clone()) } }
-    if names.is_empty() { fail client.trouble("$name has no apps or services. Name a log: pulo logs $name setup") }
-    let tails: Vec<Tail> = []
-    let bodies: Vec<str> = []
-    for n in names {
-        let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}/logs/$n?lines=$LOG_LINES", "")?
-        let got = client.decode<client.LogLines>(body)?
-        let prefix = if names.len() > 1 { "$n | " } else { "" }
-        if json { bodies.push(move body) }
-        else if !follow { for line in got.lines { tell("$prefix${client.clean(line, false)}\n")? } }
-        tails.push(Tail { path: got.path.clone(), prefix: move prefix })
+    if what == "" { all_logs(s, w, follow, json)?; return }
+    let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}/logs/$what?lines=$LOG_LINES", "")?
+    if json { tell_json(body)?; return }
+    let got = client.decode<client.LogLines>(body)?
+    if follow {
+        let tail = Tail { path: got.path.clone() }
+        follow_log(mut tail)?
     }
-    if json { tell_json(if bodies.len() == 1 { bodies[0].clone() } else { "{\"logs\":[${std.text.join(bodies, ",")}]}" })? }
-    else if follow { follow_logs(mut tails)? }
+    else { for line in got.lines { tell("${client.clean(line, false)}\n")? } }
+}
+
+/// Every log of the workspace as one, and with `follow` what is added to it, until the workspace is
+/// gone or until interrupted.
+fn all_logs(s: Session, w: client.Workspace, follow: bool, json: bool)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let target = "/v1/workspaces/${w.id}/logs?lines=$LOG_LINES"
+    let body = client.call(s.socket, "GET", target, "")?
+    while true {
+        let got = client.decode<client.LogStream>(body)?
+        if json {
+            // With `-f`, one line of JSON for each answer that has something.
+            if !follow || !got.lines.is_empty() { tell_json(body)? }
+        } else {
+            for line in got.lines { tell("${line.source} | ${client.clean(line.text, false)}\n")? }
+            if !follow && got.lines.is_empty() { std.sys.Stdio.eprintln("Nothing has been logged in ${client.clean(w.name, false)} yet.") }
+        }
+        if !follow { return }
+        // A full answer has more behind it.
+        if got.lines.len() < LOG_LINES { std.time.sleep(std.time.millis(FOLLOW_MS)) }
+        let answer = client.exchange(s.socket, "GET", "$target&after=${got.next}", "") catch {
+            client.Unreachable { why } => { fail client.trouble("Lost the daemon: $why.") }
+            _ => ?
+        }
+        // The workspace has been removed.
+        if answer.status == 404 { return }
+        body = client.accept(move answer)?
+    }
 }
 
 fn repo_root() -> str needs { std.sys.Process } fails { client.Trouble, std.sys.IoError } {
@@ -645,6 +670,8 @@ fn perform(action: Action, json: bool) -> u8
             }
             tell(columns(rows))?
         }
+        .Stats { name, watch } => show_stats(client.pulo_home()?, name, watch, json)?
+        .Settings { field, value } => settings_command(client.pulo_home()?, field, value, json)?
         .Trust { yes } => {
             let s = open_project(client.pulo_home()?)?
             let project = s.opened.project.clone()
@@ -789,6 +816,14 @@ test "the workspace commands" {
     assert parsed("rm a --force --yes") is .Rm { force: true, yes: true, .. }
     assert parsed("logs a web -f") is .Logs { follow: true, .. }
     assert parsed("daemon work 7") is .Work { op: 7 }
+    assert parsed("settings") is .Settings { value: 0, .. }
+    assert parsed("settings set memory 12g") is .Settings { value: 12288, .. } && parsed("settings set keep-free 512m") is .Settings { value: 512, .. }
+    assert parsed("settings set cpus 4") is .Settings { value: 4, .. } && parsed("settings set idle never") is .Settings { value: 0, .. }
+    assert parsed("settings set idle 2h") is .Settings { value: 120, .. } && parsed("settings set idle 10m") is .Settings { value: 10, .. }
+    for bad in ["settings get", "settings set memory", "settings set memory 12", "settings set cpus two", "settings set idle 0m", "settings set disk 1g"] {
+        assert parsed(bad) is .Wrong { .. }
+    }
+    assert parsed("stats") is .Stats { watch: false, .. } && parsed("stats a --watch") is .Stats { watch: true, .. }
     assert parse_workspace(["box", "run"]) is .None && parse_workspace(["engine", "x"]) is .None
     let c = parse_workspace(["ls", "--json"])
     assert c is .Some(c) && c.json

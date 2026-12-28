@@ -11,11 +11,14 @@ In your project:
   pulo show [NAME]           where the code is, URLs, ports, connection strings
   pulo path NAME
   pulo env [NAME]
-  pulo logs NAME [WHAT] [-f] WHAT is an app, a service, setup, seed or run-N
+  pulo logs NAME [WHAT] [-f] every log as one, or WHAT: an app, a service, setup, seed or run-N
   pulo run NAME -- COMMAND...
   pulo stop|start NAME
   pulo reset NAME [--code]   fresh data; --code also resets the code
   pulo rm NAME [--force] [--yes]
+  pulo stats [NAME] [--watch]   CPU and memory of each workspace and what runs in it
+  pulo settings [--json]        what Pulo may use of this Mac
+  pulo settings set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never
   pulo ports
   pulo daemon start|stop|status
   pulo mcp                   the MCP server your coding agent starts

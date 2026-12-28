@@ -139,6 +139,19 @@ fn run_command(w: Ws, what: str, command: str, env: Vec<str>, log: str)
     fail step_failed("The $what command failed ($how): $command\n${tail(log)}", "See 'pulo logs ${w.name} $what', fix it, then run 'pulo start ${w.name}'.")
 }
 
+/// The box may be bigger than what room was taken for, if pulo.yaml changed in between.
+fn hold_box(home: str, op: Op, p: Project, w: Ws) needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let spec = box_spec(home, box_id(w.id))?
+    if spec.services.is_empty() { return }
+    let mb = spec.memory_mb.to_i64()
+    let lock = lock_room(home)?
+    defer lock.release()
+    let held = int_at(query(home, "SELECT mb FROM holds WHERE op = ?", [num(op.id)])?, 0, 0)
+    if mb <= held { return }
+    require_room(home, w.id, p.id, w.name, mb)?
+    let _ = change(home, "INSERT OR REPLACE INTO holds (op, mb) VALUES (?, ?)", [num(op.id), num(mb)])?
+}
+
 /// Makes the box, with the ports its services and apps keep for as long as the workspace lives.
 fn reserve(home: str, lib: str, mut op: Op, p: Project, w: Ws, m: manifest.Manifest)
     needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Oops } {
@@ -385,6 +398,7 @@ fn create(home: str, lib: str, mut op: Op, p: Project, w: Ws)
     require_trust(p, m)?
     begin(home, mut op, "reserve")?
     reserve(home, lib, mut op, p, w, m)?
+    hold_box(home, op, p, w)?
     done(home, mut op, "reserve", "")?
     if !is_done(op, "worktree") {
         begin(home, mut op, "worktree")?
@@ -414,6 +428,7 @@ fn create(home: str, lib: str, mut op: Op, p: Project, w: Ws)
         done(home, mut op, "disk", "")?
     }
     begin(home, mut op, "services")?
+    apply_cpus(home, w, m, mut op)?
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?
@@ -430,6 +445,7 @@ fn start(home: str, mut op: Op, p: Project, w: Ws)
     require_box(home, w)?
     record_apps(home, w, m)?
     begin(home, mut op, "services")?
+    apply_cpus(home, w, m, mut op)?
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?
@@ -472,6 +488,7 @@ fn restart(home: str, mut op: Op, p: Project, w: Ws)
         record_apps(home, w, m)?
         let trouble = boxes.stop(home, box_id(w.id)) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
         if !trouble.is_empty() { op.notes.push("The services did not stop cleanly: $trouble") }
+        apply_cpus(home, w, m, mut op)?
         start_services(home, w)?
         done(home, mut op, name, "")?
         begin(home, mut op, "apps")?
@@ -523,6 +540,7 @@ fn reset(home: str, mut op: Op, p: Project, w: Ws)
     fresh_disk(home, w)?
     done(home, mut op, "disk", "")?
     begin(home, mut op, "services")?
+    apply_cpus(home, w, m, mut op)?
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?

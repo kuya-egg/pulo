@@ -24,7 +24,7 @@ struct Listener { fd: i32, service: u16, port: u16 }
 struct Pending { fd: i32, service: u16, port: u16 }
 
 /// Someone asking on `engine.sock`.
-struct Client { fd: i32, said: std.bytes.Bytes, reply: Vec<u8> = [], sent: u64 = 0, wants_stop: bool = false }
+struct Client { fd: i32, said: std.bytes.Bytes, reply: Vec<u8> = [], sent: u64 = 0, wants_stop: bool = false, wants_stats: bool = false }
 
 struct Box {
     order_services: Spec
@@ -87,7 +87,7 @@ fn read_console(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdi
     for line in b.console_lines.push(part[0..n.to_u64()]) { b.console_log.line(clean(line)) }
 }
 
-fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
+fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
     let part: Vec<u8> = Vec.filled<u8>(65536, 0)
     let n = Posix.read(b.control, mut part) catch { std.os.Errno { .. } => 0i64 }
     if n <= 0 {
@@ -95,6 +95,8 @@ fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio 
         b.done = true
         return
     }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    for i in 0..b.logs.len() { b.logs[i].now_ms = now }
     for line in b.said.push(part[0..n.to_u64()]) {
         match apply(mut b.status, mut b.waiting_checks, line) {
             .Nothing => {}
@@ -112,8 +114,10 @@ fn read_guest(mut b: Box) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio 
                 }
             }
             .Stopped => { b.done = true }
+            .Usage { services } => { answer_stats(mut b, services) }
         }
     }
+    for i in 0..b.logs.len() { b.logs[i].note_time() }
 }
 
 fn vm_news(mut b: Box) needs { Posix, std.os.Libc, Machine, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { vz.Failed } {
@@ -180,6 +184,15 @@ fn answer(mut c: Client, status: Status) {
     c.reply = std.bytes.of_str("${std.json.encode(status)}\n")
 }
 
+fn answer_stats(mut b: Box, services: Vec<Usage>) {
+    let text = "${std.json.encode(Stats { services: services.clone() })}\n"
+    for i in 0..b.clients.len() {
+        if !b.clients[i].wants_stats { continue }
+        b.clients[i].wants_stats = false
+        b.clients[i].reply = std.bytes.of_str(text)
+    }
+}
+
 /// Reads a request or sends on an answer. Returns false when the client is done with.
 fn serve_client(mut b: Box, i: u64) -> bool needs { Posix } {
     if !b.clients[i].reply.is_empty() {
@@ -194,11 +207,19 @@ fn serve_client(mut b: Box, i: u64) -> bool needs { Posix } {
     let n = Posix.read(b.clients[i].fd, mut part) catch {
         std.os.Errno { code } => { return code == EAGAIN }
     }
-    // A client waiting for the stop has nothing more to say; anything now means it has gone.
-    if n <= 0 || b.clients[i].wants_stop { return false }
+    // A client waiting for an answer has nothing more to say; anything now means it has gone.
+    if n <= 0 || b.clients[i].wants_stop || b.clients[i].wants_stats { return false }
     b.clients[i].said.push_bytes(part[0..n.to_u64()])
     let said = std.text.from_utf8_slice(b.clients[i].said.view_of()) ?? ""
     if said == "status\n" { answer(mut b.clients[i], b.status); return true }
+    if said == "stats\n" {
+        b.clients[i].wants_stats = true
+        // Only a running box has a guest that listens; asked while it starts, the line would sit
+        // unread, and while it stops nobody reads at all.
+        if b.status.status != "running" || b.stop_by > 0 { answer_stats(mut b, []); return true }
+        write_all(b.control, "{\"stats\":true}\n") catch { std.os.Errno { .. } => { answer_stats(mut b, []) } }
+        return true
+    }
     if said == "stop\n" {
         b.clients[i].wants_stop = true
         begin_stop(mut b)

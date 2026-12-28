@@ -22,6 +22,13 @@ pub extern service Sys {
     /// macOS `libproc`. Sizes are in bytes, and so is what `proc_pidinfo` returns: 0 when there's no such process.
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo"
     fn proc_listpgrppids(group: i32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listpgrppids"
+    fn proc_listchildpids(parent: i32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listchildpids"
+    /// Returns bytes.
+    fn proc_listpids(kind: u32, info: u32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listpids"
+    fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidfdinfo"
+    fn proc_pidpath(pid: i32, @ptr mut into: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage"
+    fn mach_timebase_info(@ptr mut into: [u32]) -> i32 = "mach_timebase_info"
     fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u64], @ptr mut len: [u64], new: Option<std.ffi.Ptr<u8>>, new_len: u64) -> i32 = "sysctlbyname"
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
@@ -101,15 +108,18 @@ fn ask_to_stop(home: str, p: Proc, now: i64) needs { Sys, boxes.Sys, engine.Posi
     signal(p, SIGTERM)
 }
 
-/// Notes the programs that have ended, and ends the ones that ignored being asked.
-fn check_programs(home: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+/// Notes the programs that have ended, and ends the ones that ignored being asked. Returns those
+/// that hadn't been noted as ended before this look.
+fn check_programs(home: str) -> Vec<Proc> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let status: Vec<i32> = [0]
     while Sys.waitpid(-1, mut status, 1) > 0 {}
     let now = now_ms()
-    for p in live_procs(home)? {
+    let live = live_procs(home)?
+    for p in live {
         if !alive(p) { set_proc(home, p.id, "exited", 0)? }
         else if p.status == "stopping" && now >= p.kill_at { signal(p, SIGKILL) }
     }
+    live
 }
 
 /// Stops what Pulo started in a workspace, and anything else holding a port from inside its folder.

@@ -7,10 +7,11 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "manifest" }
+        Dep { name: "client", caps: [.Env, .Fs, .Net] }
         Dep { name: "boxes", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "engine", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "image", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "ioctl", "kill", "poll", "proc_listpgrppids", "proc_pidinfo", "read", "sysctlbyname", "unlink", "waitpid", "write"] }
+    ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "ioctl", "kill", "mach_timebase_info", "poll", "proc_listchildpids", "proc_listpgrppids", "proc_listpids", "proc_pid_rusage", "proc_pidfdinfo", "proc_pidinfo", "proc_pidpath", "read", "sysctlbyname", "unlink", "waitpid", "write"] }
 }

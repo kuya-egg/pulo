@@ -41,10 +41,21 @@ for s in spec['services']:
         threading.Thread(target=server.serve_forever, daemon=True).start()
 path = box + '/engine.sock'
 if os.path.exists(path): os.remove(path)
-door = socket.socket(socket.AF_UNIX); door.bind(path); door.listen()
+door = socket.socket(socket.AF_UNIX); door.bind(path); door.listen(32)
+unanswered = []
 while True:
     c = door.accept()[0]
     said = c.recv(64)
+    if said == b'stats\\n':
+        # A box with a file called `silent` never says.
+        if os.path.exists(box + '/silent'):
+            unanswered.append(c)
+            continue
+        used = [dict(name=s['name'], cpu_ms=7, memory=4096) for s in spec['services']]
+        try: c.sendall(json.dumps(dict(services=used)).encode() + b'\\n')
+        except OSError: pass
+        c.close()
+        continue
     status = 'running' if said == b'status\\n' else 'stopping'
     services = [dict(name=s['name'], status='ready', code=0, ports=[dict(p, open=True) for p in s['ports']]) for s in spec['services']]
     try: c.sendall(json.dumps(dict(status=status, services=services, error='')).encode() + b'\\n')
@@ -299,7 +310,8 @@ def case_lifecycle():
     assert [x["name"] for x in p.ok("GET", f"{p.p}/workspaces")["workspaces"]] == ["a", "b"]
 
     write(f"{w['path']}/new.txt", "unsaved")
-    assert p.show(w["id"])["changes"] == 1
+    # Git has 60 ms to answer in; on a busy Mac the count comes a look later.
+    until("the change is counted", lambda: p.show(w["id"])["changes"] == 1)
     p.refused("uncommitted_changes", "POST", f"/v1/workspaces/{w['id']}/destroy", {"force": False})
     last = p.act(w["id"], "destroy", {"force": True})
     assert p.ok("GET", f"/v1/operations/{last['id']}")["status"] == "done"
@@ -851,6 +863,275 @@ def case_kill_daemon():
 
 def case_kill_both():
     chaos("both", 49800, "both")
+
+
+GB = 1 << 30
+# Its setup naps long enough to look at an operation that is under way.
+SLOW = MANIFEST.replace("nap.py 0.2 && echo", "nap.py 30 && echo")
+
+
+def reserved(p):
+    return p.ok("GET", "/v1/stats")["limit"]["reserved"]
+
+
+def fake_box(p, name, mb):
+    """A running VM that no workspace owns: a `pulo box`, or a seed being built."""
+    box = f"{p.home}/boxes/{name}"
+    os.makedirs(f"{box}/logs")
+    write(f"{box}/disk", "")
+    write(f"{box}/box.json", json.dumps(dict(name=name, cpus=1, memory_mb=mb, reserved=[], services=[
+        dict(name="x", image="x", digest="", env=[], memory_mb=64, command=[], ports=[], ready="")])))
+    subprocess.Popen(["/usr/bin/python3", f"{TOOLS}/engine.py", box], stdout=subprocess.DEVNULL)
+    until(f"{name} runs", lambda: os.path.exists(f"{box}/engine.sock"))
+
+
+def case_settings():
+    p = Pulo("settings", 49250)
+    p.open()
+    s = p.ok("GET", "/v1/settings")
+    assert {k: s[k] for k in s["usual"]} == s["usual"] and "running_over" not in s, s
+    assert s["usual"]["idle_minutes"] == 10 and s["usual"]["keep_free_mb"] == 10240 and s["usual"]["cpus"] == 2, s
+    assert s["usual"]["memory_mb"] == s["most"]["memory_mb"] // 2, s
+    for bad in ({"memory_mb": 1023}, {"memory_mb": s["most"]["memory_mb"] + 1}, {"cpus": 0}, {"cpus": s["most"]["cpus"] + 1},
+                {"idle_minutes": -1}, {"keep_free_mb": -1}, {"memory_mb": "2g"}, {"disk": 1}, {"cpus": 1, "memory_mb": 1}):
+        p.refused("invalid_request", "PUT", "/v1/settings", bad)
+    assert p.ok("GET", "/v1/settings")["cpus"] == 2, "a refused change left something behind"
+    assert "1024" in p.refused("invalid_request", "PUT", "/v1/settings", {"memory_mb": 5})["message"]
+    changed = p.ok("PUT", "/v1/settings", {"idle_minutes": 0, "memory_mb": 4096})
+    assert changed["idle_minutes"] == 0 and changed["memory_mb"] == 4096 and changed["running_over"] == [], changed
+    p.kill_daemon()
+    p.start()
+    assert p.ok("GET", "/v1/settings")["memory_mb"] == 4096 and p.ok("GET", "/v1/stats")["limit"]["memory"] == 4 * GB
+
+    p.ok("PUT", "/v1/settings", {"keep_free_mb": 1048576})
+    e = p.refused("over_limit", "POST", f"{p.p}/workspaces", {"name": "a"})
+    assert "disk" in e["message"] and p.ok("GET", f"{p.p}/workspaces")["workspaces"] == [], e
+    assert sh("git", "branch", "--list", "pulo/*", cwd=p.repo) == ""
+
+
+def case_room_race():
+    """Two starts at once can't both take the last room, and a killed daemon neither leaks nor loses it."""
+    p = Pulo("race", 49350, manifest=SLOW)
+    p.open()
+    p.ok("PUT", "/v1/settings", {"memory_mb": 3072})
+    for round in range(3):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            got = list(pool.map(lambda n: p.call("POST", f"{p.p}/workspaces", {"name": n}), [f"a{round}", f"b{round}"]))
+        assert sorted(code for code, _ in got) == [202, 409], got
+        won = next(out for code, out in got if code == 202)
+        e = next(out for code, out in got if code == 409)["error"]
+        assert e["code"] == "over_limit" and "needs 2 GB, and 2 GB of the 3 GB" in e["message"], e
+        assert "largest first: " in e["hint"] and "'pulo settings set memory 4g'" in e["hint"], e
+        assert len(p.ok("GET", f"{p.p}/workspaces")["workspaces"]) == 1, "the refused one left a trace"
+        assert reserved(p) == 2 * GB
+        # The daemon dies; the worker goes on, and so does its room.
+        p.kill_daemon()
+        p.start()
+        assert reserved(p) == 2 * GB
+        p.refused("over_limit", "POST", f"{p.p}/workspaces", {"name": "c"})
+        # Both die: what was held is free once the operation is given up.
+        pid = int(until("the worker is written down", lambda: p.sql(f"SELECT pid FROM operations WHERE id = {won['id']} AND pid > 0")))
+        p.kill_daemon()
+        os.killpg(pid, signal.SIGKILL)
+        p.start()
+        p.finished(won)
+        assert reserved(p) == 0, p.ok("GET", "/v1/stats")
+        p.act(won["workspace"], "destroy", {"force": True})
+
+
+def case_room():
+    """Every way to start is checked, and lowering the limit leaves what runs alone."""
+    p = Pulo("room", 49850)
+    p.open()
+    p.ok("PUT", "/v1/settings", {"memory_mb": 3072})
+    a = p.new("a")
+    p.act(a["id"], "stop")
+    assert reserved(p) == 0
+    b = p.new("b")
+    assert reserved(p) == 2 * GB
+    for verb, body in (("start", None), ("start", {"by_agent": True}), ("reset", {"code": False})):
+        e = p.refused("over_limit", "POST", f"/v1/workspaces/{a['id']}/{verb}", body)
+        assert e["message"] == "a needs 2 GB, and 2 GB of the 3 GB you allow Pulo are in use." and "b (2 GB)" in e["hint"], e
+    assert not p.show(a["id"])["kept"] and p.show(a["id"])["status"] == "stopped", "a refused start changed something"
+    assert p.sql("SELECT kind FROM operations ORDER BY id DESC LIMIT 1") == "create"
+
+    low = p.ok("PUT", "/v1/settings", {"memory_mb": 1024})
+    assert low["running_over"] == ["b"] and p.show(b["id"])["status"] == "ready", low
+    # What runs takes nothing new by starting over.
+    p.act(b["id"], "start")
+    p.act(b["id"], "reset")
+    p.act(b["id"], "restart", {"name": "db"})
+    assert p.show(b["id"])["status"] == "ready"
+    p.act(b["id"], "stop")
+    e = p.refused("over_limit", "POST", f"/v1/workspaces/{b['id']}/start")
+    assert e["message"] == "b needs 2 GB, and you allow Pulo 1 GB.", e
+
+    # A seed and a `pulo box` take room too, and are named when they do.
+    p.ok("PUT", "/v1/settings", {"memory_mb": 6144})
+    fake_box(p, "shop", 3072)
+    fake_box(p, "seed.1", 2048)
+    assert reserved(p) == 5 * GB
+    e = p.refused("over_limit", "POST", f"/v1/workspaces/{b['id']}/start")
+    assert "the box shop (3 GB), the data being built for demo (2 GB)" in e["hint"] and "5 GB of the 6 GB" in e["message"], e
+    for name in ("shop", "seed.1"):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(f"{p.home}/boxes/{name}/engine.sock")
+            s.sendall(b"stop\n")
+            s.recv(100)
+    until("their room is free", lambda: reserved(p) == 0)
+    p.act(b["id"], "start")
+
+
+def case_cores():
+    p = Pulo("cores", 49650, manifest=MANIFEST + "vm:\n  cpus: 4\n")
+    p.open()
+    w = p.new("a")
+    cores = lambda: json.load(open(f"{p.home}/boxes/w.{w['id']}/box.json"))["cpus"]
+    assert cores() == 2 and "2 cores, not the 4" in w["operation"]["notes"][0], w["operation"]
+    assert p.ok("PUT", "/v1/settings", {"cpus": 4})["running_over"] == [] and cores() == 2
+    p.act(w["id"], "stop")
+    p.act(w["id"], "start")
+    assert cores() == 4 and p.show(w["id"])["operation"]["notes"] == []
+    assert p.ok("PUT", "/v1/settings", {"cpus": 1})["running_over"] == ["a"] and cores() == 4
+    p.act(w["id"], "restart", {"name": "db"})
+    assert cores() == 1
+
+
+def case_silent():
+    """Boxes that don't answer share one wait, and their services are -1."""
+    p = Pulo("silent", 49750)
+    p.open()
+    all_of = [p.new(n) for n in ("a", "b", "c")]
+    for w in all_of[:2]:
+        write(f"{p.home}/boxes/w.{w['id']}/silent", "")
+    begin = time.time()
+    s = p.ok("GET", "/v1/stats")
+    took = time.time() - begin
+    db = [next(x for x in w["parts"] if x["kind"] == "service") for w in s["workspaces"]]
+    assert [(x["cpu_ms"], x["memory"]) for x in db] == [(-1, -1), (-1, -1), (7, 4096)], s
+    # No VM process stands behind the stand-in, so what it costs can't be told.
+    assert all(w["vm"]["memory"] == -1 and w["memory"] == -1 for w in s["workspaces"]), s
+    assert 0.3 <= took < 0.55, took
+    print(f"        stats with two silent boxes: {took * 1000:.0f} ms", flush=True)
+
+
+def case_logs():
+    """Every log as one stream, with a cursor."""
+    p = Pulo("logs", 49920)
+    p.open()
+    w = p.new("a")
+    base = f"/v1/workspaces/{w['id']}/logs"
+    logs = f"{p.home}/logs/{w['id']}"
+    time.sleep(0.5)  # the stand-in notes no times, so what it just wrote waits a moment
+    first = p.ok("GET", base)
+    assert first["sources"] == ["setup", "seed", "db", "web"], first
+    said = {(x["source"], x["text"]) for x in first["lines"]}
+    assert {("setup", "napped"), ("seed", "napped"), ("db", "started"), ("web", "listening")} <= said, first
+    at = {x["source"]: x["at_ms"] for x in first["lines"] if x["text"] != "one"}
+    assert at["web"] > 0 and at["db"] == 0, ("an app's lines are timed, and a line nobody timed isn't", first)
+    assert p.ok("GET", f"{base}?after={first['next']}")["lines"] == []
+
+    cursor = first["next"]
+
+    def more(want=None, lines=500):
+        """What is new, once `want` texts are there."""
+        nonlocal cursor
+        got = []
+
+        def look():
+            nonlocal cursor
+            r = p.ok("GET", f"{base}?lines={lines}&after={cursor}")
+            cursor = r["next"]
+            got.extend(r["lines"])
+            return len(got) >= want
+
+        until(f"{want} new lines", look, 8)
+        return got
+
+    def texts(got):
+        return [x["text"] for x in got]
+
+    def append(name, data):
+        with open(f"{logs}/{name}.log", "ab") as f:
+            f.write(data)
+
+    # Sources that start later, and lines of two of them in the order they were written.
+    ran = []
+    for _ in range(2):
+        n = p.ok("POST", f"/v1/workspaces/{w['id']}/run", {"command": "exec /bin/sleep 60"})["id"]
+        ran.append(f"run-{n}")
+        until("the program's log", lambda: os.path.exists(f"{logs}/run-{n}.log"))
+    one, two = ran
+    time.sleep(0.2)
+    begin = int(time.time() * 1000)
+    for name, text in ((two, "b1"), (one, "a1"), (two, "b2"), (one, "a2\na3")):
+        append(name, text.encode() + b"\n")
+        time.sleep(0.25)
+    got = more(5)
+    assert [(x["source"], x["text"]) for x in got] == [(two, "b1"), (one, "a1"), (two, "b2"), (one, "a2"), (one, "a3")], got
+    assert all(begin - 50 <= x["at_ms"] <= time.time() * 1000 for x in got), got
+    assert got[3]["at_ms"] == got[4]["at_ms"], "written together, at the same time"
+    assert p.ok("GET", base)["sources"] == ["setup", "seed", "db", "web", one, two]
+
+    # Control characters, a very long line, and a line that hasn't ended yet.
+    append(one, b"x\x1b[31m\r\x07\xc3\xa9\ty\x00\n" + b"L" * 20000 + b"\n\nhalf")
+    got = more(5)
+    assert texts(got) == ["x\u00e9\ty", "L" * 8192, "L" * 8192, "L" * 3616, ""], [t[:40] for t in texts(got)]
+    time.sleep(1.2)
+    assert texts(more(1)) == ["half"]
+    append(one, b"\n")
+    time.sleep(0.2)
+    append(one, b"whole\n")
+    assert texts(more(1)) == ["whole"], "the end of a line already given came again"
+
+    # More than one answer holds: the rest comes next, and nothing twice. Without `after`, the end.
+    append(two, "".join(f"n{i}\n" for i in range(30)).encode())
+    time.sleep(0.3)  # until their time is noted
+    pages = []
+    for _ in range(3):
+        r = p.ok("GET", f"{base}?lines=10&after={cursor}")
+        cursor = r["next"]
+        pages += texts(r["lines"])
+    assert pages == [f"n{i}" for i in range(30)], pages
+    assert texts(p.ok("GET", f"{base}?lines=3")["lines"]) == ["n27", "n28", "n29"]
+
+    # Cut short, then cut and written past where it was.
+    with open(f"{logs}/{two}.log", "w") as f:
+        f.write("cut\n")
+    assert texts(more(1)) == ["cut"]
+    with open(f"{logs}/{two}.log", "w") as f:
+        f.write("again and longer than before\nand more\n")
+    assert texts(more(2)) == ["again and longer than before", "and more"]
+
+    # A service's log rotates: the old one is finished first.
+    service = f"{p.home}/boxes/w.{w['id']}/logs/db.log"
+    with open(service, "a") as f:
+        f.write("old end\n")
+    os.rename(service, service + ".1")
+    with open(service, "w") as f:
+        f.write("new start\n")
+    assert texts(more(2)) == ["old end", "new start"]
+
+    # A restart replaces the app's log.
+    old = len([x for x in p.ok("GET", base)["lines"] if x["source"] == "web"])
+    p.act(w["id"], "restart", {"name": "web"})
+    got = more(1)
+    assert [(x["source"], x["text"]) for x in got] == [("web", "listening")] and got[0]["at_ms"] >= begin and old == 1, got
+
+    # What was written while the daemon was away has no known time, and keeps its place.
+    append(one, b"before\n")
+    time.sleep(0.3)
+    p.kill_daemon()
+    append(one, b"away\n")
+    p.start()
+    time.sleep(0.3)
+    append(one, b"back\n")
+    got = more(3)
+    assert texts(got) == ["before", "away", "back"] and got[0]["at_ms"] > 0 and got[1]["at_ms"] == 0 and got[2]["at_ms"] > got[0]["at_ms"], got
+
+    for bad in ("after=x", "lines=501", "lines=0"):
+        p.refused("invalid_request", "GET", f"{base}?{bad}")
+    assert len(p.ok("GET", f"{base}/{one}?lines=2")["lines"]) == 2, "the old call stays"
 
 
 def psql(w, statement):

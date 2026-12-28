@@ -1,0 +1,394 @@
+/// All of a workspace's logs as one stream, and when each line was written.
+namespace daemon
+
+/// The most of one log that is read for one answer.
+const READ_MAX: u64 = 1_048_576
+/// A longer line arrives in pieces of this size.
+const PIECE_MAX: u64 = 8192
+/// The most text in one answer, well within what a client reads.
+const ANSWER_MAX: u64 = 1_048_576
+/// How long a line without an end waits for one.
+const UNFINISHED_MS: i64 = 1000
+/// The least time between two notes about one log.
+const NOTE_MS: i64 = 100
+/// How long a line that was only just written may wait for its time to be noted before it is given.
+const HOLD_MS: i64 = 400
+const INDEX_READ_MAX: u64 = 262_144
+const CHECKED: u64 = 32
+
+@derive(std.Json) struct LogLine { source: str, at_ms: i64, text: str }
+@derive(std.Json) struct LogStream { lines: Vec<LogLine>, next: str, sources: Vec<str> }
+
+// ----- When lines were written -----
+
+/// A log that is being written to: how far its times are noted.
+struct Watched { path: str, inode: u64, end: u64, noted_ms: i64 }
+
+/// The logs of what runs: apps and programs, and the setup and seed of a workspace being made.
+fn written_logs(home: str, programs: Vec<Proc>, operations: Vec<Op>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in programs {
+        if !p.found { out.push("${log_dir(home, p.workspace)}/${if p.app == "" { "run-${p.id}" } else { p.app.clone() }}.log") }
+    }
+    for o in operations {
+        if o.kind != "create" { continue }
+        for name in ["setup", "seed"] { out.push("${log_dir(home, o.workspace)}/$name.log") }
+    }
+    out
+}
+
+/// Notes the time of what has been written since the last look. Programs write their logs
+/// themselves, so the daemon looks at their size, as often as it looks at the programs. What was
+/// there on the `first` look was written at a time nobody knows.
+fn note_log_times(home: str, programs: Vec<Proc>, operations: Vec<Op>, mut watched: Vec<Watched>, first: bool)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let wanted = written_logs(home, programs, operations)
+    for path in wanted {
+        if (watched.any { w => w.path == path }) { continue }
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { continue } }
+        watched.push(Watched { path: path.clone(), inode: st.inode, end: if first { st.len } else { 0 }, noted_ms: 0 })
+    }
+    let i = watched.len()
+    while i > 0 {
+        i -= 1
+        // One that ended since the last look gets a last note.
+        let gone = !wanted.contains(watched[i].path)
+        if (try std.sys.Fs.stat(watched[i].path)) is .Ok(st) {
+            // Another file in its place, or one cut short, is new from its start.
+            if st.inode != watched[i].inode || st.len < watched[i].end { watched[i].inode = st.inode; watched[i].end = 0 }
+            let now = now_ms()
+            if st.len > watched[i].end && (gone || now - watched[i].noted_ms >= NOTE_MS) {
+                engine.add_time(watched[i].path, st.inode, watched[i].end, st.len, now)
+                watched[i].end = st.len
+                watched[i].noted_ms = now
+            }
+        }
+        if gone { let _ = try watched.swap_remove(i) }
+    }
+}
+
+struct Stretch { inode: u64, start: u64, end: u64, ms: i64 }
+
+/// The end of the file at `path`, whole lines only.
+fn index_text(path: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return "" } }
+    defer std.os.close_quiet(move fd)
+    let size = fd.lseek(0, std.os.SEEK_END) ?? 0
+    let from = if size > INDEX_READ_MAX { size - INDEX_READ_MAX } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(size - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    let at: u64 = 0
+    if from > 0 { while at < n && buf[at] != 10 { at += 1 } }
+    (std.text.from_utf8_slice(buf[at..n]) ?? "").clone()
+}
+
+fn digits_of(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// What is noted about a log, oldest first.
+fn stretches(log: str) -> Vec<Stretch> needs { std.os.Libc, std.sys.Fs } {
+    let out: Vec<Stretch> = []
+    for path in ["$log.times.1", "$log.times"] {
+        for line in index_text(path).lines() {
+            let words = line.split(" ")
+            if words.len() != 4 { continue }
+            out.push(Stretch { inode: digits_of(words[0]), start: digits_of(words[1]), end: digits_of(words[2]), ms: digits_of(words[3]).to_i64() })
+        }
+    }
+    out
+}
+
+// ----- Reading -----
+
+/// How far one log has been read. `check` is over the bytes just before, so that a log cut short
+/// and written again isn't taken for the same.
+@derive(Copy) struct Place { inode: u64, at: u64, check: u64 }
+
+struct Mark { name: str, place: Place }
+
+struct Line { at_ms: i64, key: i64, text: str, place: Place }
+
+/// `from` is where this answer starts in the log, for when none of its lines fit.
+struct Source { name: str, lines: Vec<Line>, from: Place, read_to: Place, taken: u64 = 0 }
+
+fn checksum(bytes: [u8]) -> u64 {
+    // A polynomial hash, kept small enough that it can't overflow.
+    let h: u64 = 0
+    for b in bytes { h = (h * 257 + b.to_u64() + 1) % 4294967291 }
+    h
+}
+
+fn check_at(fd: std.os.Fd, at: u64) -> u64 needs { std.os.Libc } {
+    let from = if at > CHECKED { at - CHECKED } else { 0 }
+    let buf: Vec<u8> = Vec.filled<u8>(at - from, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
+    checksum(buf[0..n])
+}
+
+/// The lines in one file from `from` on, at most `most` of them, or with `last` the last ones of its
+/// end. Returns where reading stopped: before a line that is still being written.
+fn read_file(path: str, from: u64, most: u64, last: bool, mut into: Vec<Line>) -> Place needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let none = Place { inode: 0, at: 0, check: 0 }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return none } }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return none } }
+    defer std.os.close_quiet(move fd)
+    let inode = st.inode
+    let size = fd.lseek(0, std.os.SEEK_END) ?? 0
+    let start = if last && size > READ_MAX { size - READ_MAX } else { std.num.min(from, size) }
+    // The bytes before, for the checks of the first lines.
+    let base = if start > CHECKED { start - CHECKED } else { 0 }
+    let want = std.num.min(size - base, READ_MAX + CHECKED)
+    let buf: Vec<u8> = Vec.filled<u8>(want, 0)
+    let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, base) ?? 0 }
+    let at = start - base
+    if at > n { return Place { inode: inode, at: start, check: check_at(fd, start) } }
+    // Starting in the middle of a file, the first line is only part of one.
+    if last && start > 0 {
+        let i = at
+        while i < n && buf[i] != 10 { i += 1 }
+        if i < n { at = i + 1 }
+    }
+    let quiet = st.modified.ns / 1_000_000 + UNFINISHED_MS < now_ms()
+    let count: u64 = 0
+    let first = into.len()
+    while at < n && (last || count < most) {
+        let end = at
+        while end < n && end - at <= PIECE_MAX && buf[end] != 10 { end += 1 }
+        let next = end
+        if end < n && buf[end] == 10 { next = end + 1 }
+        else if end - at > PIECE_MAX { end = at + PIECE_MAX; next = end }
+        // Without an end yet: wait for one, unless nothing has been added for a while.
+        else if base + n < size || !quiet { break }
+        // The end of a line whose start was already given as a piece is nothing new.
+        if end > at || base + at == 0 || buf[at - 1] == 10 {
+            let check_from = if next > CHECKED { next - CHECKED } else { 0 }
+            into.push(Line { at_ms: 0, key: 0, text: plain_text(buf[at..end]), place: Place { inode: inode, at: base + next, check: checksum(buf[check_from..next]) } })
+            count += 1
+        }
+        at = next
+    }
+    if last && count > most {
+        let keep: Vec<Line> = []
+        for i in 0..into.len() { if i < first || i >= into.len() - most { keep.push(into[i].clone()) } }
+        into = keep
+    }
+    let check_from = if at > CHECKED { at - CHECKED } else { 0 }
+    Place { inode: inode, at: base + at, check: checksum(buf[check_from..at]) }
+}
+
+/// Whether the file at `path` still is the one read up to `place`.
+fn is_still(path: str, place: Place) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return false } }
+    if st.inode != place.inode || st.len < place.at { return false }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return false } }
+    defer std.os.close_quiet(move fd)
+    check_at(fd, place.at) == place.check
+}
+
+/// The new lines of one log: after `mark`, or without one its last lines when `tail`, else all of
+/// it. A log that was replaced or cut is read from its start, and one that was rotated is finished
+/// under its new name first.
+fn read_source(name: str, path: str, mark: Option<Place>, tail: bool, most: u64) -> Source
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let lines: Vec<Line> = []
+    let from: u64 = 0
+    let old: Option<Place> = .None
+    if mark is .Some(place) {
+        if is_still(path, place) { from = place.at }
+        else if is_still("$path.1", place) { old = .Some(place) }
+    }
+    if old is .Some(place) { let _ = read_file("$path.1", place.at, most, false, mut lines) }
+    let read_to = Place { inode: 0, at: 0, check: 0 }
+    let start = Place { inode: 0, at: from, check: 0 }
+    if lines.len() < most { read_to = read_file(path, from, most - lines.len(), tail, mut lines) }
+    if old is .Some(place) {
+        start = place
+    } else {
+        if mark is .Some(place) && from > 0 { start = place }
+        else if read_to.inode != 0 { start = Place { inode: read_to.inode, at: 0, check: checksum(b"") } }
+    }
+    // More of the old file, or none of the new one, read: don't move past it.
+    if read_to.inode == 0 { read_to = if lines.is_empty() { start } else { lines[lines.len() - 1].place } }
+    let noted = time_lines(path, mut lines)
+    // What was only just written is noted within a moment: give it then, with its time.
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.modified.ns / 1_000_000 + HOLD_MS > now_ms() {
+        let held = false
+        while !lines.is_empty() && lines[lines.len() - 1].place.inode == st.inode && lines[lines.len() - 1].place.at > noted {
+            let _ = try lines.pop()
+            held = true
+        }
+        if held { read_to = if lines.is_empty() { start } else { lines[lines.len() - 1].place } }
+    }
+    Source { name: name.clone(), lines: move lines, from: start, read_to: read_to }
+}
+
+/// Gives each line the time it was written, where that is known, and the place in time it sorts at.
+/// Returns how far the times of the file that is there now are noted.
+fn time_lines(path: str, mut lines: Vec<Line>) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    if lines.is_empty() { return 0 }
+    let known = stretches(path)
+    let noted: u64 = 0
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { for s in known { if s.inode == st.inode { noted = std.num.max(noted, s.end) } } }
+    // Both are in the order they were written, so one walk backwards does.
+    let p = known.len()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let inode = lines[i].place.inode
+        let byte = lines[i].place.at - 1
+        while p > 0 && (known[p - 1].inode != inode || known[p - 1].start > byte) { p -= 1 }
+        if p > 0 && known[p - 1].end > byte { lines[i].at_ms = known[p - 1].ms }
+    }
+    // A line of unknown time stays where it is in its log: with the line before it, or if there is
+    // none, the one after, or if none is known, the file's own time.
+    let key: i64 = 0
+    for j in 0..lines.len() { if lines[j].at_ms > 0 { key = lines[j].at_ms; break } }
+    if key == 0 { key = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.modified.ns / 1_000_000 } else { 0 } }
+    for j in 0..lines.len() {
+        if lines[j].at_ms > 0 { key = std.num.max(key, lines[j].at_ms) }
+        lines[j].key = key
+    }
+    noted
+}
+
+fn encode_marks(marks: Vec<Mark>) -> str {
+    let out: Vec<str> = []
+    for m in marks { out.push("${m.name}.${m.place.inode}.${m.place.at}.${m.place.check}") }
+    std.text.join(out, "_")
+}
+
+fn decode_marks(text: str) -> Option<Vec<Mark>> {
+    let out: Vec<Mark> = []
+    if text == "" { return .Some(move out) }
+    for part in text.split("_") {
+        let fields = part.split(".")
+        if fields.len() != 4 || fields[0] == "" { return .None }
+        let numbers: Vec<u64> = []
+        for i in 1..4 {
+            let parsed: Option<u64> = try std.num.parse_u64(fields[i])
+            let .Some(n) = parsed else { return .None }
+            numbers.push(n)
+        }
+        out.push(Mark { name: fields[0].clone(), place: Place { inode: numbers[0], at: numbers[1], check: numbers[2] } })
+    }
+    .Some(move out)
+}
+
+fn query_value(query: str, name: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.starts_with("$name=") { return .Some(part[name.len() + 1..part.len()].clone()) }
+    }
+    .None
+}
+
+/// Every log the workspace has, as `(name, path)`: setup, seed, services, apps, then programs.
+fn log_sources(home: str, w: Ws) -> Vec<(str, str)> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let dir = log_dir(home, w.id)
+    let found: Vec<(str, str)> = [("setup", "$dir/setup.log"), ("seed", "$dir/seed.log")]
+    let apps_named: Vec<str> = []
+    for a in apps(home, w.id)? { apps_named.push(a.name.clone()) }
+    if (try boxes.spec(home, box_id(w.id))) is .Ok(spec) {
+        for s in spec.services { if !apps_named.contains(s.name) { found.push((s.name.clone(), "$home/boxes/${box_id(w.id)}/logs/${s.name}.log")) } }
+    }
+    for name in apps_named { found.push((name.clone(), "$dir/$name.log")) }
+    for p in procs_of(home, w.id)? { if p.app == "" && !p.found { found.push(("run-${p.id}", "$dir/run-${p.id}.log")) } }
+    found.retain { f => exists(f.1) || exists("${f.1}.1") }
+    found
+}
+
+/// Merges what each log has, oldest first, keeping each one's own order. `latest` keeps the end of
+/// it when it doesn't fit, else the start, with the rest left for the next call.
+fn merge(mut from: Vec<Source>, want: u64, latest: bool) -> Vec<LogLine> {
+    let out: Vec<(u64, u64)> = []
+    loop {
+        let best: Option<u64> = .None
+        for s in 0..from.len() {
+            if from[s].taken >= from[s].lines.len() { continue }
+            if best is .Some(b) && from[b].lines[from[b].taken].key <= from[s].lines[from[s].taken].key { continue }
+            best = .Some(s)
+        }
+        let .Some(s) = best else { break }
+        out.push((s, from[s].taken))
+        from[s].taken += 1
+    }
+    // Which stretch of the whole goes into this answer.
+    let size: u64 = 0
+    let count: u64 = 0
+    while count < out.len() && count < want {
+        let (s, l) = out[if latest { out.len() - 1 - count } else { count }]
+        size += from[s].lines[l].text.len()
+        if count > 0 && size > ANSWER_MAX { break }
+        count += 1
+    }
+    let first = if latest { out.len() - count } else { 0 }
+    for s in 0..from.len() { from[s].taken = 0 }
+    let lines: Vec<LogLine> = []
+    for i in first..first + count {
+        let (s, l) = out[i]
+        let line = from[s].lines[l].clone()
+        from[s].taken = l + 1
+        lines.push(LogLine { source: from[s].name.clone(), at_ms: line.at_ms, text: line.text.clone() })
+    }
+    lines
+}
+
+fn all_logs(home: str, w: Ws, query: str) -> http.Response needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some(want) = wanted_lines(query) else { fail oops(422, "invalid_request", "lines must be from 1 to 500.", "Leave it out to get 100.") }
+    let after = query_value(query, "after")
+    let marks: Vec<Mark> = []
+    if after is .Some(text) {
+        let .Some(found) = decode_marks(text) else { fail oops(422, "invalid_request", "after isn't a place in these logs.", "Send what the last answer had in next, or leave it out.") }
+        marks = found.clone()
+    }
+    let latest = after is .None
+    let sources = log_sources(home, w)?
+    let names: Vec<str> = []
+    let read: Vec<Source> = []
+    for (name, path) in sources {
+        names.push(name.clone())
+        let mark: Option<Place> = .None
+        for m in marks { if m.name == name { mark = .Some(m.place) } }
+        read.push(read_source(name, path, mark, latest, want))
+    }
+    let lines = merge(mut read, want, latest)
+    let next: Vec<Mark> = []
+    for s in read {
+        // Without `after`, what didn't fit is older than what did, so it is passed over.
+        let place = if latest || s.taken == s.lines.len() { s.read_to } else if s.taken == 0 { s.from } else { s.lines[s.taken - 1].place }
+        next.push(Mark { name: s.name.clone(), place: place })
+    }
+    // A log that is gone for the moment, as an app's is while it restarts, keeps its place.
+    for m in marks { if !names.contains(m.name) { next.push(Mark { name: m.name.clone(), place: m.place }) } }
+    http.Response.json(200, LogStream { lines: move lines, next: encode_marks(next), sources: move names })
+}
+
+test "the place in every log survives the trip" {
+    let marks: Vec<Mark> = [Mark { name: "web", place: Place { inode: 7, at: 9, check: 3 } }, Mark { name: "run-2", place: Place { inode: 1, at: 0, check: 0 } }]
+    let text = encode_marks(marks)
+    assert text == "web.7.9.3_run-2.1.0.0"
+    let .Some(back) = decode_marks(text) else { assert false; return }
+    assert back.len() == 2 && back[1].name == "run-2" && back[0].place.at == 9
+    for bad in ["web", "web.1.2", "web.1.2.x", ".1.2.3", "a.1.2.3_"] { assert decode_marks(bad) is .None }
+    assert decode_marks("") is .Some(_)
+}
+
+priv fn source(name: str, keys: Vec<i64>) -> Source {
+    let lines: Vec<Line> = []
+    for k in keys { lines.push(Line { at_ms: k, key: k, text: "$name$k", place: Place { inode: 1, at: 1, check: 0 } }) }
+    Source { name: name.clone(), lines: move lines, from: Place { inode: 1, at: 0, check: 0 }, read_to: Place { inode: 1, at: 9, check: 0 } }
+}
+
+priv fn texts(lines: Vec<LogLine>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines { out.push(l.text.clone()) }
+    out
+}
+
+test "logs merge by time, keeping each one's order and breaking ties the same way every time" {
+    let from: Vec<Source> = [source("a", [1, 5, 5, 9]), source("b", [5, 6])]
+    assert texts(merge(mut from, 10, false)) == ["a1", "a5", "a5", "b5", "b6", "a9"]
+    let some: Vec<Source> = [source("a", [1, 5, 5, 9]), source("b", [5, 6])]
+    assert texts(merge(mut some, 3, false)) == ["a1", "a5", "a5"]
+    assert some[0].taken == 3 && some[1].taken == 0
+    let end: Vec<Source> = [source("a", [1, 5, 5, 9]), source("b", [5, 6])]
+    assert texts(merge(mut end, 2, true)) == ["b6", "a9"]
+}

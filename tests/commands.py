@@ -422,9 +422,33 @@ def logs():
             with open(path, "w") as f:
                 f.write("".join(line + "\n" for line in lines))
         fake.logs = {"api": (["one", "\x1b[32mtwo\x1b[0m" + HOSTILE], api), "web": (["three"], web)}
+        fake.stream = [("api", "one"), ("web", "three"), ("api", "\x1b[32mtwo\x1b[0m" + HOSTILE)]
         out = c.run("logs", "agent-1").stdout
-        assert out.startswith("api | one\napi | two") and out.endswith("web | three\n"), repr(out)
+        assert out.startswith("api | one\nweb | three\napi | two"), repr(out)
         no_controls(out)
+        no_controls(c.run("logs", "agent-1", "--json").stdout)
+        fake.stream = [("web", "n%d" % i) for i in range(250)]
+        assert c.run("logs", "agent-1").stdout.splitlines() == ["web | n%d" % i for i in range(150, 250)]
+        # Followed: what is new, all of it, until the workspace is gone.
+        everything = subprocess.Popen([PULO, "logs", "agent-1", "-f"], env=c.env, cwd=c.root, stdout=subprocess.PIPE)
+        try:
+            def until(text):
+                got = b""
+                while text not in got:
+                    assert select.select([everything.stdout], [], [], 5)[0], got[-200:]
+                    got += os.read(everything.stdout.fileno(), 65536)
+                return got.decode()
+            until(b"web | n249\n")
+            with fake.lock:
+                fake.stream += [("db", "m%d" % i) for i in range(350)]
+            assert until(b"db | m349\n").splitlines() == ["db | m%d" % i for i in range(350)]
+            with fake.lock:
+                gone = fake.workspaces.pop(1)
+            assert everything.wait(timeout=5) == 0
+            with fake.lock:
+                fake.workspaces[1] = gone
+        finally:
+            everything.kill()
         assert c.run("logs", "agent-1", "web").stdout == "three\n"
         no_controls(c.run("logs", "agent-1", "api", "--json").stdout)
         assert "no log called seed" in c.run("logs", "agent-1", "seed", code=1).stderr
@@ -460,6 +484,53 @@ def run():
         assert [b["command"] for b in posted(fake, "/run")] == ["npm test", "node -e 'console.log(1)' --json", "a && b"]
         for args in (("run", "agent-1"), ("run", "demo", "postgres:18")):
             assert "pulo box run" in c.run(*args, code=2).stderr
+
+
+def busy():
+    """agent-1 keeps two cores going, one in its VM and one in its app; agent-2 is stopped."""
+    ms = int(time.monotonic() * 1000)
+    parts = [{"name": "db", "kind": "service", "cpu_ms": ms, "memory": 91226112, "memory_limit": 536870912},
+             {"name": "cache", "kind": "service", "cpu_ms": -1, "memory": -1, "memory_limit": 536870912},
+             {"name": "web", "kind": "app", "cpu_ms": ms, "memory": 82837504, "memory_limit": 0}]
+    vm = {"cpus": 2, "memory": 612368384, "memory_limit": 2147483648}
+    return {"at_ms": ms, "mac": {"cpus": 12, "memory": 25769803776}, "limit": {"memory": 12884901888, "reserved": 2147483648},
+            "workspaces": [{"id": 1, "cpu_ms": 2 * ms, "memory": 734003200, "vm": vm, "parts": parts},
+                           {"id": 2, "cpu_ms": 0, "memory": 0, "parts": []}]}
+
+
+def stats():
+    c = Case()
+    with c.fake() as fake:
+        fake.add("agent-1")
+        fake.add("agent-2", status="stopped")
+        fake.stats = busy
+        lines = c.run("stats", cwd="/").stdout.splitlines()
+        cells = [line.split() for line in lines]
+        assert cells[1] == ["agent-1", "total", "200%", "700", "MB"], lines
+        assert cells[2] == ["VM", "100%", "584", "MB", "2.0", "GB,", "2", "cores"], lines
+        assert cells[3] == ["db", "100%", "87", "MB", "512", "MB"] and cells[4] == ["cache", "-", "?", "512", "MB"], lines
+        assert cells[5] == ["web", "(app)", "100%", "79", "MB", "none"], lines
+        assert cells[6] == ["agent-2", "not", "running", "-", "-", "-"], lines
+        assert "2.0 GB of the 12.0 GB" in "\n".join(lines)
+        one = json.loads(c.run("stats", "agent-2", "--json").stdout)
+        assert [w["id"] for w in one["workspaces"]] == [2] and one["limit"]["memory"] == 12884901888, one
+        assert "no workspace called nope" in c.run("stats", "nope", code=1).stderr
+
+
+def settings():
+    c = Case()
+    with c.fake() as fake:
+        fake.add("agent-1")
+        rows = [line.split() for line in c.run("settings", cwd="/").stdout.splitlines()]
+        assert rows[1][:5] == ["memory", "12.0", "GB", "12.0", "GB"] and rows[4][:3] == ["idle", "10m", "10m"], rows
+        out = c.run("settings", "set", "memory", "1g").stdout
+        assert "This applies from the next start." in out and "left alone: agent-1." in out, out
+        for args, sent in ((("cpus", "4"), {"cpus": 4}), (("keep-free", "10g"), {"keep_free_mb": 10240}), (("idle", "never"), {"idle_minutes": 0})):
+            c.run("settings", "set", *args)
+            assert fake.requests[-1] == ("PUT", "/v1/settings", sent), fake.requests[-1]
+        assert "never" in c.run("settings").stdout and json.loads(c.run("settings", "--json").stdout)["memory_mb"] == 1024
+        assert "from 1024 to 24576" in c.run("settings", "set", "memory", "64m", code=2).stderr
+        assert "isn't a value for idle" in c.run("settings", "set", "idle", "soon", code=2).stderr
 
 
 def hostile():
@@ -558,7 +629,7 @@ def init_meanwhile():
 
 
 CASES = [init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
-         trust, new, failing, reading, changing, logs, run, hostile, vanishing, daemon, usage]
+         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage]
 
 
 def cleanup():

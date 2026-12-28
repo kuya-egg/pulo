@@ -22,6 +22,8 @@ enum Effect {
     Fatal { why: str }
     /// The disk is safely written.
     Stopped
+    /// The answer to `{"stats":true}`.
+    Usage { services: Vec<Usage> }
 }
 
 fn order(spec: Spec, devices: [str], now_ns: i64) -> str {
@@ -62,6 +64,7 @@ fn apply(mut status: Status, mut waiting: Vec<bool>, line: [u8]) -> Effect {
     let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => { return .Note { line: "ignored a line from the VM that was not text" } } }
     let e = std.json.decode<GuestEvent>(text) catch { std.json.Bad { .. } => { return .Note { line: "ignored a line from the VM that was not an event" } } }
     if e.event == "stopped" { return .Stopped }
+    if e.event == "usage" { return .Usage { services: usage(status, e.text) } }
     let at: u64 = 0
     while at < status.services.len() && status.services[at].name != e.service { at += 1 }
     if at == status.services.len() {
@@ -102,6 +105,18 @@ fn apply(mut status: Status, mut waiting: Vec<bool>, line: [u8]) -> Effect {
     }
     if status.status == "starting" && !(status.services.any { s => s.status == "starting" }) { status.status = "running" }
     effect
+}
+
+/// The guest's numbers for the services this box has. What it says about others is dropped.
+fn usage(status: Status, text: str) -> Vec<Usage> {
+    let said = std.json.decode<Vec<Usage>>(text) catch { std.json.Bad { .. } => { let none: Vec<Usage> = []; none } }
+    let out: Vec<Usage> = []
+    for s in status.services {
+        if (said.find { u => u.name == s.name }) is .Some(u) {
+            out.push(Usage { name: s.name.clone(), cpu_ms: std.num.max(u.cpu_ms, -1i64), memory: std.num.max(u.memory, -1i64) })
+        }
+    }
+    out
 }
 
 fn gone(mut s: ServiceState, code: i64) {
@@ -167,6 +182,15 @@ test "failures and the end" {
     assert s.services[1].status == "exited" && s.services[1].code == 1 && s.error == "job: why"
     assert say(mut s, "failed", "", 0) is .Fatal { .. }
     assert say(mut s, "stopped", "", 0) is .Stopped
+}
+
+test "usage is kept only for the box's services" {
+    let s = starting(two_services())
+    let waiting: Vec<bool> = [false, false]
+    let said = r#"[{"name":"nobody","cpu_ms":1,"memory":1},{"name":"job","cpu_ms":-9,"memory":4096}]"#
+    let line = std.json.encode(GuestEvent { event: "usage", service: "", value: 0, text: said.clone() })
+    let .Usage { services } = apply(mut s, mut waiting, std.bytes.of_str(line)) else { assert false; return }
+    assert services.len() == 1 && services[0].name == "job" && services[0].cpu_ms == -1 && services[0].memory == 4096
 }
 
 test "junk from the VM changes nothing" {

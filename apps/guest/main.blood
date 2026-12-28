@@ -1,7 +1,8 @@
 /// The first program in the VM. It starts the box's services and tells the Mac how they are doing.
 ///
-/// Everything is one JSON object per line, on vsock port 1024: the Mac sends an `Order`, and later
-/// `{"stop":true}`; the guest sends `Event`s. Port 1025 carries connections, see `tunnel.blood`.
+/// Everything is one JSON object per line, on vsock port 1024: the Mac sends an `Order`, then
+/// `{"stats":true}` whenever it wants to know what the services use, and at last `{"stop":true}`; the
+/// guest sends `Event`s. Port 1025 carries connections, see `tunnel.blood`.
 namespace pulo_guest
 
 const CONTROL_PORT: u32 = 1024
@@ -369,8 +370,13 @@ fn watch(conn: i32, mut services: Vec<Service>) needs { Lx } fails { std.os.Errn
             if fds[1 + services.len() + i].revents != 0 { read_report(mut services[i], mut buf) }
         }
         if fds[0].revents != 0 {
+            if read_line(conn)? is .Some(line) && line == "{\"stats\":true}" {
+                let used: Vec<Usage> = []
+                for s in services { used.push(usage_of(s.name)) }
+                say(conn, "usage", "", 0, std.json.encode(used))
+                continue
+            }
             // `stop`, or the Mac is gone: either way, finish cleanly.
-            let _ = read_line(conn)?
             for s in services { if s.alive { kill_check(s.plan); let _ = try Lx.kill(s.running.init, s.stop_signal) } }
             deadline = std.perf.now_ns() + STOP_NS
         }

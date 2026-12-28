@@ -68,13 +68,13 @@ fn last_lines(path: str, want: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs 
     let from = if size > 1048576 { size - 1048576 } else { 0 }
     let buf: Vec<u8> = Vec.filled<u8>(size - from, 0)
     let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, from) ?? 0 }
-    // Programs can print anything; show what isn't plain text as "?".
-    let clean = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n { let b = buf[i]; clean.push_byte(if b == 9 || b == 10 || (b >= 32 && b < 127) { b } else { 63 }) }
-    let all = (clean.to_str() ?? "").lines()
+    let all = plain_text(buf[0..n]).lines()
     let skip = if all.len() > want { all.len() - want } else { 0 }
     all.slice(skip, all.len())
 }
+
+/// Programs can print anything: colours, escapes and control characters are left out.
+fn plain_text(bytes: [u8]) -> str { client.clean(std.sys.decode_utf8_lossy(bytes.to_vec()), true) }
 
 /// A few lines of a log, to put in an error.
 fn tail(path: str) -> str needs { std.os.Libc, std.sys.Fs } { std.text.join(last_lines(path, 5), "\n") }

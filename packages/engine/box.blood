@@ -31,6 +31,14 @@ pub struct PortState { pub container: u16, pub host: u16, pub open: bool }
 @derive(std.Json)
 pub struct ServiceState { pub name: str, pub status: str, pub code: i64, pub ports: Vec<PortState> }
 
+/// What one service uses, as its control group counts it; -1 for what can't be told.
+@derive(std.Json)
+pub struct Usage { pub name: str, pub cpu_ms: i64, pub memory: i64 }
+
+/// The answer to `stats` on `engine.sock`. Empty while there is no guest to ask.
+@derive(std.Json)
+pub struct Stats { pub services: Vec<Usage> }
+
 @derive(std.Json)
 pub struct Status { pub status: str, pub services: Vec<ServiceState>, pub error: str }
 

@@ -30,8 +30,11 @@ agent-1 is ready in 1.9 s
 - **Its own code:** a Git worktree on a branch of its own.
 - **Its own databases:** real container images in a small Linux VM, filled with your seed data. No Docker needed.
 - **Its own ports:** Pulo picks free ones, and `pulo ports` shows who uses every port on your Mac.
+- **Within bounds:** `pulo settings` sets how much memory and how many cores the VMs may use. A workspace that doesn't fit isn't started, and Pulo says what to stop. Apps run on your Mac itself, so they are measured but not limited.
+- **One log:** `pulo logs agent-1 -f` follows its databases, apps and programs as one stream.
+- **In view:** `pulo stats` shows the CPU and memory of each workspace's VM, databases, apps and programs.
 - **A way back:** when an agent wrecks its database, `pulo reset agent-1` restores it in about 1.5 seconds. The other agents don't notice.
-- **No leftovers:** 10 minutes after an agent leaves or crashes, Pulo stops everything in its workspace. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
+- **No leftovers:** 10 minutes after an agent leaves or crashes (`pulo settings` changes that), Pulo stops everything in its workspace. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
 

@@ -1,0 +1,19 @@
+/// When each part of a log was written. A log holds only what was printed; beside it, `<log>.times`
+/// has a line `inode start end ms` for each stretch of bytes whose time is known. The inode keeps an
+/// entry from being read as one about a new file in the same place.
+namespace engine
+
+/// A full index becomes `<index>.1`, replacing the one before.
+const TIMES_MAX: u64 = 2_097_152
+
+/// Notes that bytes `start` to `end` of the log had been written by `ms`. Losing a time costs only
+/// that, so a failure is dropped.
+pub fn add_time(log: str, inode: u64, start: u64, end: u64, ms: i64) needs { std.os.Libc, std.sys.Fs } {
+    let path = "$log.times"
+    let _noted: Option<()> = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.os.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$inode $start $end $ms\n")?
+        if fd.lseek(0, std.os.SEEK_END)? > TIMES_MAX { std.os.rename(path, "$path.1")? }
+    }
+}

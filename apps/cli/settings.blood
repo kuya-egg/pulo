@@ -1,0 +1,73 @@
+/// `pulo settings`: what Pulo may use of this Mac.
+namespace pulo
+
+/// What `pulo settings set NAME VALUE` asks for: the daemon's name for it, and the number.
+fn setting(name: str, value: str) -> Action {
+    let (field, number) = match name {
+        "memory" => ("memory_mb", amount(value, "g", 1024, "m", 1))
+        "keep-free" => ("keep_free_mb", amount(value, "g", 1024, "m", 1))
+        "cpus" => ("cpus", digits(value))
+        "idle" => ("idle_minutes", if value == "never" { 0 } else {
+            let minutes = amount(value, "h", 60, "m", 1)
+            // "never" says so; 0 minutes would read as at once.
+            if minutes == 0 { -1 } else { minutes }
+        })
+        _ => { return wrong("there is no setting \"$name\": use memory, cpus, keep-free or idle") }
+    }
+    if number < 0 {
+        return wrong("\"$value\" isn't a value for $name: write memory 12g, cpus 2, keep-free 10g, idle 10m or idle never")
+    }
+    .Settings { field: field.clone(), value: number }
+}
+
+/// A whole number, or -1.
+fn digits(s: str) -> i64 {
+    if s.is_empty() || s.len() > 9 { return -1 }
+    std.num.parse_i64(s) catch { _ => -1 }
+}
+
+/// A number with one of two units, in the smaller one, or -1.
+fn amount(s: str, big: str, times: i64, small: str, once: i64) -> i64 {
+    let lower = std.text.ascii_lower_str(s)
+    for (unit, scale) in [(big.clone(), times), (small.clone(), once)] {
+        if !lower.ends_with(unit) { continue }
+        let n = digits(lower[0..lower.len() - unit.len()].clone())
+        return if n < 0 { -1 } else { n * scale }
+    }
+    -1
+}
+
+fn minutes_text(n: i64) -> str {
+    if n == 0 { "never" } else if n % 60 == 0 { "${n / 60}h" } else { "${n}m" }
+}
+
+fn settings_table(s: client.Settings) -> str {
+    let mb = 1048576i64
+    let u = s.usual
+    let rows: Vec<Vec<str>> = [
+        ["SETTING", "NOW", "USUAL", ""]
+        ["memory", size(s.memory_mb * mb), size(u.memory_mb * mb), "all running workspaces' VMs together, up to ${size(s.most.memory_mb * mb)}"]
+        ["cpus", "${s.cpus}", "${u.cpus}", "the most cores one workspace's VM may have, up to ${s.most.cpus}"]
+        ["keep-free", size(s.keep_free_mb * mb), size(u.keep_free_mb * mb), "disk that must be free to make a workspace"]
+        ["idle", minutes_text(s.idle_minutes), minutes_text(u.idle_minutes), "when to stop a workspace its last agent has left"]
+    ]
+    "${columns(rows)}\nApps and programs run on the Mac itself, so these limits don't cover them.\n"
+}
+
+fn settings_command(home: str, field: str, value: i64, json: bool)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let socket = reach_daemon(home)?
+    let body = if field == "" { client.call(socket, "GET", "/v1/settings", "")? }
+        else { client.call(socket, "PUT", "/v1/settings", "{\"$field\":$value}")? }
+    if json { tell_json(body)?; return }
+    let s = client.decode<client.Settings>(body)?
+    tell(settings_table(s))?
+    if field == "" { return }
+    if field == "memory_mb" || field == "cpus" { tell("This applies from the next start.\n")? }
+    if !s.running_over.is_empty() { tell("Still running over the new limit, and left alone: ${std.text.join(s.running_over, ", ")}.\n")? }
+}
+
+test "settings are shown in the units they are set in" {
+    assert amount("12G", "g", 1024, "m", 1) == 12288 && amount("x", "g", 1024, "m", 1) == -1 && amount("g", "g", 1024, "m", 1) == -1
+    assert minutes_text(0) == "never" && minutes_text(120) == "2h" && minutes_text(90) == "90m"
+}

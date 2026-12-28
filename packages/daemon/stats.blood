@@ -1,0 +1,156 @@
+/// What the workspaces use, measured when asked. The guest counts what is inside a VM; the Mac side,
+/// the VM's own process and the apps and programs that run beside it, is counted here.
+namespace daemon
+
+const MIB: i64 = 1048576
+/// How long a box's engine gets to answer. A guest that can't say in this time is "can't be told".
+const USAGE_WAIT_MS: i32 = 300
+
+@derive(Copy, std.Json) struct MacShown { cpus: i64, memory: i64 }
+@derive(Copy, std.Json) struct LimitShown { memory: i64, reserved: i64 }
+@derive(Copy, std.Json) struct VmShown { cpus: i64, memory: i64, memory_limit: i64 }
+@derive(std.Json) struct PartShown { name: str, kind: str, cpu_ms: i64, memory: i64, memory_limit: i64 }
+@derive(std.Json) struct UseShown {
+    id: i64
+    cpu_ms: i64
+    memory: i64
+    @std.Json(omit_empty)
+    vm: Option<VmShown>
+    parts: Vec<PartShown>
+}
+@derive(std.Json) struct StatsShown { at_ms: i64, mac: MacShown, limit: LimitShown, workspaces: Vec<UseShown> }
+
+/// CPU time used since the process started, and what it costs the Mac in memory. -1: can't be told.
+@derive(Copy) struct Use { cpu_ms: i64, memory: i64 }
+
+fn sysctl_number(name: std.ffi.CStr) -> i64 needs { Sys } {
+    // A 4-byte answer fills the low half.
+    let value: Vec<u64> = [0]
+    let size: Vec<u64> = [8]
+    if Sys.sysctlbyname(name, mut value, mut size, .None, 0) != 0 || value[0] == 0 { return -1 }
+    value[0].to_i64()
+}
+
+fn mac() -> MacShown needs { Sys } { MacShown { cpus: sysctl_number(c"hw.ncpu"), memory: sysctl_number(c"hw.memsize") } }
+
+/// `proc_pid_rusage`: what Activity Monitor calls memory (the physical footprint), and the CPU time of
+/// the process and of the children it has waited for.
+fn used_by(pid: i64) -> Option<Use> needs { Sys } {
+    let b: Vec<u8> = Vec.filled<u8>(160, 0) // struct rusage_info_v2
+    if Sys.proc_pid_rusage(pid.to_i32(), 2, mut b) != 0 { return .None }
+    let timebase: Vec<u32> = [0, 0]
+    let _ = Sys.mach_timebase_info(mut timebase)
+    if timebase[1] == 0 { return .None }
+    // The times come in the Mac's clock ticks.
+    let ticks = le(b, 16, 8) + le(b, 24, 8) + le(b, 96, 8) + le(b, 104, 8)
+    let ns = ticks / timebase[1].to_i64() * timebase[0].to_i64()
+    .Some(Use { cpu_ms: ns / 1_000_000, memory: le(b, 72, 8) })
+}
+
+/// A program's process group, and everything those started, even in groups of their own.
+fn tree(p: Proc) -> Vec<i64> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let all = group_members(p.pid, p.started)
+    let ids: Vec<i32> = Vec.filled<i32>(1024, 0)
+    let at: u64 = 0
+    while at < all.len() {
+        let n = Sys.proc_listchildpids(all[at].to_i32(), mut ids, 4096)
+        for i in 0..std.num.clamp(n.to_i64(), 0, 1024).to_u64() {
+            let id = ids[i].to_i64()
+            if id > 0 && !all.contains(id) { all.push(id) }
+        }
+        at += 1
+    }
+    all
+}
+
+fn program_use(p: Proc) -> Option<Use> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let sum = Use { cpu_ms: 0, memory: 0 }
+    let seen = false
+    for pid in tree(p) {
+        let .Some(u) = used_by(pid) else { continue }
+        sum.cpu_ms += u.cpu_ms
+        sum.memory += u.memory
+        seen = true
+    }
+    if seen { .Some(sum) } else { .None }
+}
+
+/// Whether a process has the file at `path` open.
+fn holds(pid: i32, path: str) -> bool needs { Sys } {
+    let fds: Vec<u8> = Vec.filled<u8>(4096, 0) // struct proc_fdinfo: the descriptor, then its kind
+    let bytes = Sys.proc_pidinfo(pid, 1, 0, mut fds, 4096)
+    let info: Vec<u8> = Vec.filled<u8>(1200, 0) // struct vnode_fdinfowithpath
+    for i in 0..std.num.clamp(bytes.to_i64() / 8, 0, 512).to_u64() {
+        // Only files have a path.
+        if le(fds, i * 8 + 4, 4) != 1 { continue }
+        if Sys.proc_pidfdinfo(pid, le(fds, i * 8, 4).to_i32(), 2, mut info, 1200) != 1200 { continue }
+        let end: u64 = 176
+        while end < 1199 && info[end] != 0 { end += 1 }
+        if (std.text.from_utf8_slice(info[176..end]) ?? "") == path { return true }
+    }
+    false
+}
+
+/// The processes macOS runs VMs in, of every program on the Mac.
+fn vm_processes() -> Vec<i32> needs { Sys } {
+    let pids: Vec<i32> = Vec.filled<i32>(8192, 0)
+    let bytes = Sys.proc_listpids(1, 0, mut pids, 32768) // PROC_ALL_PIDS
+    let found: Vec<i32> = []
+    let name: Vec<u8> = Vec.filled<u8>(4096, 0)
+    for i in 0..std.num.clamp(bytes.to_i64() / 4, 0, 8192).to_u64() {
+        let n = Sys.proc_pidpath(pids[i], mut name, 4096)
+        if n <= 0 { continue }
+        if (std.text.from_utf8_slice(name[0..n.to_u64()]) ?? "").ends_with("/com.apple.Virtualization.VirtualMachine") { found.push(pids[i]) }
+    }
+    found
+}
+
+/// `vms` are `vm_processes`: a VM isn't our child and nothing names its box, but it is the one that
+/// has the box's disk open.
+fn workspace_use(home: str, w: Ws, vms: [i32], inside: engine.Stats) -> UseShown needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let id = box_id(w.id)
+    let total = Use { cpu_ms: 0, memory: 0 }
+    let vm: Option<VmShown> = .None
+    let parts: Vec<PartShown> = []
+    if boxes.running(home, id) && (try boxes.spec(home, id)) is .Ok(spec) {
+        let u = Use { cpu_ms: -1, memory: -1 }
+        let disk = "$home/boxes/$id/disk"
+        for pid in vms { if holds(pid, disk) && used_by(pid.to_i64()) is .Some(found) { u = found; break } }
+        total = u
+        vm = .Some(VmShown { cpus: spec.cpus.to_i64(), memory: u.memory, memory_limit: spec.memory_mb.to_i64() * MIB })
+        for s in spec.services {
+            let cpu: i64 = -1
+            let memory: i64 = -1
+            if (inside.services.find { x => x.name == s.name }) is .Some(x) { cpu = x.cpu_ms; memory = x.memory }
+            parts.push(PartShown { name: s.name.clone(), kind: "service", cpu_ms: cpu, memory: memory, memory_limit: s.memory_mb.to_i64() * MIB })
+        }
+    }
+    for p in procs_of(home, w.id)? {
+        // One found holding a port is someone else's, and only listed while it is being stopped.
+        if p.status == "exited" || p.found || !alive(p) { continue }
+        let .Some(u) = program_use(p) else { continue }
+        if total.cpu_ms >= 0 { total.cpu_ms += u.cpu_ms }
+        if total.memory >= 0 { total.memory += u.memory }
+        let (name, kind) = if p.app == "" { ("run-${p.id}", "program") } else { (p.app.clone(), "app") }
+        parts.push(PartShown { name: move name, kind: move kind, cpu_ms: u.cpu_ms, memory: u.memory, memory_limit: 0 })
+    }
+    UseShown { id: w.id, cpu_ms: total.cpu_ms, memory: total.memory, vm: move vm, parts: move parts }
+}
+
+fn stats(home: str) -> StatsShown needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let m = mac()
+    let list = workspaces(home)?
+    let ids: Vec<str> = []
+    for w in list { if boxes.running(home, box_id(w.id)) { ids.push(box_id(w.id)) } }
+    // All boxes are asked at once: several that don't answer cost no more than one.
+    let inside = boxes.usage(home, ids, USAGE_WAIT_MS)
+    let vms = vm_processes()
+    let used: Vec<UseShown> = []
+    for w in list {
+        let services = engine.Stats { services: [] }
+        for i in 0..ids.len() { if ids[i] == box_id(w.id) && inside[i] is .Some(got) { services = got.clone() } }
+        used.push(workspace_use(home, w, vms, services)?)
+    }
+    let limit = LimitShown { memory: settings(home)?.memory_mb * MIB, reserved: taken_mb(holders(home)?) * MIB }
+    StatsShown { at_ms: now_ms(), mac: m, limit: limit, workspaces: move used }
+}

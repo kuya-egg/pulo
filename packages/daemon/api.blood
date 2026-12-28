@@ -48,6 +48,10 @@ layer Api: http.App needs { Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std
         b.add(.Post, "/v1/workspaces/{id}/ports", 18)?
         b.add(.Get, "/v1/overview", 19)?
         b.add(.Get, "/v1/disk", 20)?
+        b.add(.Get, "/v1/stats", 21)?
+        b.add(.Get, "/v1/settings", 22)?
+        b.add(.Put, "/v1/settings", 23)?
+        b.add(.Get, "/v1/workspaces/{id}/logs", 24)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -120,6 +124,9 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
             return http.Response.json(200, Overview { projects: move shown, workspaces: move out })
         }
         20 => { return http.Response.json(200, Disk { bytes: used_bytes(home), free: free_bytes(home) }) }
+        21 => { return http.Response.json(200, stats(home)?) }
+        22 => { return http.Response.json(200, settings_shown(home, .None)?) }
+        23 => { return http.Response.json(200, change_settings(home, body<SettingsBody>(req, "{\"memory_mb\": 8192}")?)?) }
         5 => { return create_workspace(home, lib, project(home, number(req, 0))?, body<CreateBody>(req, "{\"name\": \"agent-1\"}")?)? }
         15 => {
             let id = number(req, 0)
@@ -151,8 +158,11 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
             let p = project(home, w.project)?
             require_idle(home, w)?
             if !w.created { fail oops(409, "step_failed", "${w.name} was never fully created, so there is nothing to reset to.", "Run 'pulo start ${w.name}' to finish creating it.") }
-            require_trust(p, load_manifest(p.root)?)?
-            return operation(home, lib, w, "reset", b.code)?
+            let m = load_manifest(p.root)?
+            require_trust(p, m)?
+            let op = take_room(home, w, m, "reset", b.code, fresh_steps("reset"))?
+            spawn_worker(home, lib, op)?
+            return accepted(home, op)?
         }
         11 => {
             let b = body<DestroyBody>(req, "{\"force\": false}")?
@@ -172,6 +182,7 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
             }
             fail oops(404, "not_found", "${w.name} has no program number ${req.param(1) ?? ""}.", "'pulo show ${w.name}' lists its programs.")
         }
+        24 => { return all_logs(home, w, std.text.from_utf8_slice(req.query()) ?? "")? }
         _ => { return logs(home, w, req.param(1) ?? "", std.text.from_utf8_slice(req.query()) ?? "")? }
     }
 }
@@ -214,16 +225,42 @@ fn accepted(home: str, op: i64) -> http.Response needs { std.sys.Clock, std.sys.
 
 fn operation(home: str, lib: str, w: Ws, kind: str, arg: bool) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
-    let id = add_op(home, w.id, kind, arg, fresh_steps(kind))?
+    let id = add_op(home, w.id, kind, arg, fresh_steps(kind), 0)?
     spawn_worker(home, lib, id)?
     accepted(home, id)?
+}
+
+/// Starts an operation that runs the workspace's VM, if there is room for it.
+fn take_room(home: str, w: Ws, m: manifest.Manifest, kind: str, arg: bool, steps: Vec<Step>) -> i64
+    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let lock = lock_room(home)?
+    defer lock.release()
+    let mb = workspace_mb(home, w, m)
+    require_room(home, w.id, w.project, w.name, mb)?
+    add_op(home, w.id, kind, arg, steps, mb)?
 }
 
 fn start_workspace(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let p = project(home, w.project)?
     require_idle(home, w)?
-    require_trust(p, load_manifest(p.root)?)?
+    let m = load_manifest(p.root)?
+    require_trust(p, m)?
+    // Making what was never made fills the disk.
+    if !w.created { require_disk(home)? }
+    // Continue a create: what is done stays done.
+    let kind = if w.created { "start" } else { "create" }
+    let steps = fresh_steps(kind)
+    let reuse = false
+    if !w.created {
+        let before = last_create(home, w.id)?
+        for i in 0..steps.len() {
+            for s in before { if s.name == steps[i].name && s.status == "done" { steps[i] = s.clone() } }
+        }
+        reuse = int_at(query(home, "SELECT arg FROM operations WHERE workspace = ? AND kind = 'create' ORDER BY id DESC LIMIT 1", [num(w.id)])?, 0, 0) != 0
+    }
+    // First, so that a refused start changes nothing.
+    let id = take_room(home, w, m, kind, reuse, steps)?
     if by_agent {
         // An agent that goes before it has connected leaves nothing running either.
         let _ = change(home, "UPDATE workspaces SET idle_since = CASE WHEN agents = 0 THEN ? ELSE 0 END WHERE id = ?", [num(now_ms()), num(w.id)])?
@@ -232,15 +269,6 @@ fn start_workspace(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
         let _ = change(home, "UPDATE workspaces SET kept = 1 WHERE id = ?", [num(w.id)])?
         let _ = change(home, "DELETE FROM made_by_agents WHERE workspace = ?", [num(w.id)])?
     }
-    if w.created { return operation(home, lib, w, "start", false)? }
-    // Continue the create: what is done stays done.
-    let steps = fresh_steps("create")
-    let before = last_create(home, w.id)?
-    for i in 0..steps.len() {
-        for s in before { if s.name == steps[i].name && s.status == "done" { steps[i] = s.clone() } }
-    }
-    let reuse = query(home, "SELECT arg FROM operations WHERE workspace = ? AND kind = 'create' ORDER BY id DESC LIMIT 1", [num(w.id)])?
-    let id = add_op(home, w.id, "create", int_at(reuse, 0, 0) != 0, steps)?
     spawn_worker(home, lib, id)?
     accepted(home, id)?
 }
@@ -253,12 +281,15 @@ fn restart_one(home: str, lib: str, w: Ws, name: str) -> http.Response
     if w.state != "ready" { fail oops(409, "step_failed", "${w.name} isn't running.", "Start it first: 'pulo start ${w.name}'.") }
     require_trust(p, load_manifest(p.root)?)?
     let steps: Vec<Step> = [waiting(name)]
+    let service = false
     if !(apps(home, w.id)?.any { a => a.name == name }) {
         let known = if (try boxes.spec(home, box_id(w.id))) is .Ok(spec) { spec.services.any { s => s.name == name } } else { false }
         if !known { fail oops(404, "not_found", "${w.name} has no app or service called \"$name\".", "'pulo show ${w.name}' lists them. A program started with run is stopped and run again instead.") }
         steps.push(waiting("apps"))
+        service = true
     }
-    let id = add_op(home, w.id, "restart", false, steps)?
+    // Only a service restarts the VM.
+    let id = if service { take_room(home, w, load_manifest(p.root)?, "restart", false, steps)? } else { add_op(home, w.id, "restart", false, steps, 0)? }
     spawn_worker(home, lib, id)?
     accepted(home, id)?
 }
@@ -283,6 +314,11 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
     make_dirs("$home/worktrees/${p.name}")?
     let path = "$home/worktrees/${p.name}/${b.name}"
     if exists(path) { fail oops(409, "name_taken", "The folder $path already exists.", "Move it away, or pick another name.") }
+    require_disk(home)?
+    let lock = lock_room(home)?
+    defer lock.release()
+    let mb = manifest_mb(m)
+    require_room(home, 0, p.id, b.name, mb)?
     let db = open(home)?
     defer bsqlite.Database.close(move db)
     let steps = std.json.encode(fresh_steps("create"))
@@ -298,6 +334,7 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
         let _ = tx.exec_params("INSERT INTO workspaces (id, project, name, branch, path, base, kept, idle_since) VALUES (?, ?, ?, ?, ?, ?, 0, ?)", [num(id), num(p.id), txt(b.name), txt(branch), txt(path), txt(commit), num(idle_since)])?
         if b.by_agent { let _ = tx.exec_params("INSERT INTO made_by_agents (workspace) VALUES (?)", [num(id)])? }
         let _ = tx.exec_params("INSERT INTO operations (id, workspace, kind, arg, status, steps) VALUES (?, ?, 'create', ?, 'running', ?)", [num(op), num(id), num(if b.reuse_branch { 1 } else { 0 }), txt(steps)])?
+        if mb > 0 { let _ = tx.exec_params("INSERT INTO holds (op, mb) VALUES (?, ?)", [num(op), num(mb)])? }
         op
     } catch { e => { fail records(e) } }
     spawn_worker(home, lib, op)?

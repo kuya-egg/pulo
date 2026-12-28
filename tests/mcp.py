@@ -308,6 +308,17 @@ def case_slow_and_failed():
         daemon.trusted = False
         text, shown = mcp.refused("workspace_create", name="new")
         assert "pulo trust" in text and "Don't run it yourself" in text and shown["error"]["code"] == "not_trusted", text
+
+        daemon.trusted = True
+        create = daemon.create
+
+        def full(order, by_agent):
+            raise Refused("over_limit", "big needs 2 GB, and 11 GB of the 12 GB you allow Pulo are in use.", "Stop what you can: slow (2 GB).")
+
+        daemon.create = full
+        text, shown = mcp.refused("workspace_create", name="big")
+        daemon.create = create
+        assert shown["error"]["code"] == "over_limit" and "Ask the person to make room" in text and "slow (2 GB)" in text, text
         mcp.close()
 
 

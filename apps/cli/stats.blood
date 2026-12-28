@@ -1,0 +1,126 @@
+/// `pulo stats`: what each workspace uses. The daemon gives counters; rates are worked out here.
+namespace pulo
+
+/// Between the two looks that give a CPU share, and between refreshes with `--watch`.
+const STATS_MS: i64 = 1000
+const WATCH_MS: i64 = 2000
+
+/// Bytes in the units limits are written in: 1 GB is 1024 MB.
+fn size(bytes: i64) -> str {
+    if bytes < 0 { return "?" }
+    let mb = (bytes + 524288) / 1048576
+    if mb < 1024 { return "$mb MB" }
+    let tenths = (mb * 10 + 512) / 1024
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// The share of one core used between two looks, so two busy cores are 200%. "-" when there is
+/// nothing to compare with: something new, or started again.
+fn share(before: i64, now: i64, ms: i64) -> str {
+    if before < 0 || now < before || ms <= 0 { return "-" }
+    "${((now - before) * 100 + ms / 2) / ms}%"
+}
+
+fn part_before(was: Option<client.Usage>, part: client.Part) -> i64 {
+    let .Some(w) = was else { return -1 }
+    for p in w.parts { if p.name == part.name && p.kind == part.kind { return p.cpu_ms } }
+    -1
+}
+
+/// The CPU time of a workspace's VM: what its total has beyond the Mac programs'.
+fn vm_cpu(w: client.Usage) -> i64 {
+    if w.cpu_ms < 0 { return -1 }
+    let left = w.cpu_ms
+    for p in w.parts { if p.kind != "service" { left -= std.num.max(p.cpu_ms, 0i64) } }
+    left
+}
+
+/// The table for `now`, with CPU shares since `before`. `names` are the workspaces to show.
+fn stats_table(before: client.Stats, now: client.Stats, names: Vec<(i64, str)>) -> str {
+    let ms = now.at_ms - before.at_ms
+    let rows: Vec<Vec<str>> = [["WORKSPACE", "WHAT", "CPU", "MEMORY", "LIMIT"]]
+    for (id, name) in names {
+        for w in now.workspaces {
+            if w.id != id { continue }
+            let was = before.workspaces.find { x => x.id == id }
+            if w.vm is .None && w.parts.is_empty() {
+                rows.push([name.clone(), "not running", "-", "-", "-"])
+                continue
+            }
+            let cpu_before = if was is .Some(x) { x.cpu_ms } else { -1 }
+            rows.push([name.clone(), "total", share(cpu_before, w.cpu_ms, ms), size(w.memory), ""])
+            if w.vm is .Some(vm) {
+                let own_before = if was is .Some(x) && x.vm is .Some(_) { vm_cpu(x) } else { -1 }
+                rows.push(["", "VM", share(own_before, vm_cpu(w), ms), size(vm.memory), "${size(vm.memory_limit)}, ${vm.cpus} cores"])
+                for p in w.parts {
+                    if p.kind != "service" { continue }
+                    rows.push(["", "  ${p.name}", share(part_before(was, p), p.cpu_ms, ms), size(p.memory), size(p.memory_limit)])
+                }
+            }
+            for p in w.parts {
+                if p.kind == "service" { continue }
+                rows.push(["", if p.kind == "app" { "${p.name} (app)" } else { p.name.clone() }, share(part_before(was, p), p.cpu_ms, ms), size(p.memory), "none"])
+            }
+        }
+    }
+    "${columns(rows)}\nRunning VMs may use up to ${size(now.limit.reserved)} of the ${size(now.limit.memory)} Pulo allows them. This Mac has ${size(now.mac.memory)} and ${now.mac.cpus} cores.\nApps and programs run on the Mac itself: they are measured, not limited.\n"
+}
+
+/// The workspaces to show, by number: the one asked for, or every one there is.
+fn stats_names(socket: str, only: Option<client.Workspace>) -> Vec<(i64, str)> needs { std.os.Libc } fails { client.Trouble } {
+    if only is .Some(w) { return [(w.id, w.name.clone())] }
+    let all = client.decode<client.Overview>(client.call(socket, "GET", "/v1/overview", "")?)?
+    let out: Vec<(i64, str)> = []
+    for w in all.workspaces {
+        let project = if all.projects.len() > 1 && (all.projects.find { p => p.id == w.project }) is .Some(p) { "${p.name}/" } else { "" }
+        out.push((w.id, "$project${w.name}"))
+    }
+    out
+}
+
+fn stats_now(socket: str) -> str needs { std.os.Libc } fails { client.Trouble } { client.call(socket, "GET", "/v1/stats", "")? }
+
+fn show_stats(home: str, name: str, watch: bool, json: bool)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let only: Option<client.Workspace> = .None
+    let socket = if name == "" { reach_daemon(home)? } else {
+        let s = open_project(home)?
+        only = .Some(find_workspace(s, name, "stats")?)
+        s.socket.clone()
+    }
+    if json {
+        loop {
+            let body = stats_now(socket)?
+            if only is .Some(w) {
+                let got = client.decode<client.Stats>(body)?
+                got.workspaces.retain { x => x.id == w.id }
+                body = std.json.encode(got)
+            }
+            tell_json(body)?
+            if !watch { return }
+            std.time.sleep(std.time.millis(WATCH_MS))
+        }
+    }
+    let before = client.decode<client.Stats>(stats_now(socket)?)?
+    let names = stats_names(socket, only)?
+    std.time.sleep(std.time.millis(STATS_MS))
+    loop {
+        let now = client.decode<client.Stats>(stats_now(socket)?)?
+        // One made since the names were asked for.
+        if only is .None && (now.workspaces.any { w => !(names.any { n => n.0 == w.id }) }) { names = stats_names(socket, only)? }
+        if names.is_empty() { tell("No workspaces. Make one with 'pulo new NAME'.\n")? } else {
+            // On a terminal, over the last table.
+            if watch && std.sys.Stdio.is_tty(1) { exact("\x1b[H\x1b[2J")? }
+            tell(stats_table(before, now, names))?
+        }
+        if !watch { return }
+        before = client.decode<client.Stats>(std.json.encode(now))?
+        std.time.sleep(std.time.millis(WATCH_MS))
+    }
+}
+
+test "sizes and shares" {
+    assert size(-1) == "?" && size(0) == "0 MB" && size(612368384) == "584 MB" && size(2147483648) == "2.0 GB"
+    assert share(1000, 2000, 1000) == "100%" && share(0, 1999, 1000) == "200%"
+    assert share(-1, 5, 1000) == "-" && share(10, 5, 1000) == "-" && share(1, 2, 0) == "-"
+}

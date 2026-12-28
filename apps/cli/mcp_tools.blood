@@ -47,10 +47,17 @@ fn failure(move problem: client.Problem, workspace: str) -> mcp.Tool.Result {
     }
 }
 
-/// An agent must not approve commands itself, whatever the daemon's hint says to a person.
+/// An agent must not approve commands, change limits or stop others' work itself, whatever the daemon's hint says to a person.
 fn for_agent(move problem: client.Problem, root: str) -> client.Problem {
     if problem.code == "name_taken" || problem.code == "branch_exists" {
         return client.Problem { code: problem.code.clone(), message: problem.message.clone(), hint: "It belongs to a person or another agent, so leave it alone and pick another name." }
+    }
+    if problem.code == "over_limit" {
+        return client.Problem {
+            code: problem.code.clone()
+            message: problem.message.clone()
+            hint: "Ask the person to make room, and tell them this: ${problem.hint} Don't change their settings or stop others' work yourself."
+        }
     }
     if problem.code != "not_trusted" { return move problem }
     let where_to = if root == "" { "the project's folder" } else { root.clone() }
