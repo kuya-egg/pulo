@@ -3,7 +3,7 @@ namespace appkit
 
 /// Something that happened. Ids are the ones the caller chose.
 pub enum Event {
-    /// A menu item, toolbar button or form button.
+    /// A menu item or a button.
     Command { id: i64 },
     /// `row` is the index in the rows given to the table, whatever order it shows them in.
     Selected { table: i64, row: u64 },
@@ -13,6 +13,12 @@ pub enum Event {
     /// A sheet ended. `button` counts the choices given; `texts` are the fields in order.
     /// A folder panel answers 0 with the folder, or 1 when cancelled.
     Answered { sheet: i64, button: u64, texts: Vec<str> },
+    /// The palette: what its field holds now, an arrow pressed, a result asked for (by Return,
+    /// `row` is -1: the selected one) and the person putting it away.
+    Typed { text: str },
+    Moved { by: i64 },
+    Picked { row: i64 },
+    Dismissed,
     /// The window was closed. The program goes on until the caller ends it.
     Closed,
     /// The dock icon was clicked.
@@ -51,6 +57,8 @@ pub fn App.new(name: str, options: AppOptions) -> App needs { Ui } {
         hang_str(me, c"board", options.pasteboard)
         hang_str(me, c"quits", if options.quits { "yes" } else { "" })
         Cocoa.set_delegate(app, me)
+        // One look, dark, whatever the Mac is set to.
+        Cocoa.set_appearance(app, .Some(Cocoa.appearance(Cocoa.appearance_class(), ns("NSAppearanceNameDarkAqua"))))
         let it = App { me, ns: app }
         build_menu(it, [])
         Cocoa.finish_launching(app)
@@ -103,7 +111,8 @@ fn take(a: App) -> Option<Event> needs { Raw } {
     let record = Cocoa.at(queue, 0)
     let kind = text_at(record, 0)
     let first = number(text_at(record, 1))
-    let second = number(text_at(record, 2)).to_u64()
+    let second_signed = number(text_at(record, 2))
+    let second = std.num.max(second_signed, 0).to_u64()
     let texts: Vec<str> = []
     for i in 3..Cocoa.count(record) { texts.push(text_at(record, i)) }
     // Last: the record is gone once removed.
@@ -114,6 +123,10 @@ fn take(a: App) -> Option<Event> needs { Raw } {
         "double" => .Some(.DoubleClicked { table: first, row: second }),
         "chosen" => .Some(.Chosen { popup: first, index: second }),
         "answered" => .Some(.Answered { sheet: first, button: second, texts }),
+        "typed" => .Some(.Typed { text: if texts.is_empty() { "" } else { texts[0].clone() } }),
+        "moved" => .Some(.Moved { by: first }),
+        "picked" => .Some(.Picked { row: second_signed }),
+        "dismissed" => .Some(.Dismissed),
         "closed" => .Some(.Closed),
         "reopen" => .Some(.Reopen),
         "quit" => .Some(.Quit),
@@ -146,18 +159,4 @@ pub fn App.request_reopen(a: App) needs { Ui } {
 /// Whether this is the application in front.
 pub fn App.is_active(a: App) -> bool needs { Ui } {
     objc.with_autorelease_pool() { Cocoa.is_active(a.ns) }
-}
-
-pub enum Appearance { System, Light, Dark }
-
-/// Draws the whole application light or dark; `System` follows the Mac again.
-pub fn App.set_appearance(a: App, appearance: Appearance) needs { Ui } {
-    objc.with_autorelease_pool() {
-        let chosen: Option<Obj> = match appearance {
-            .System => .None,
-            .Light => .Some(Cocoa.appearance(Cocoa.appearance_class(), ns("NSAppearanceNameAqua"))),
-            .Dark => .Some(Cocoa.appearance(Cocoa.appearance_class(), ns("NSAppearanceNameDarkAqua"))),
-        }
-        Cocoa.set_appearance(a.ns, chosen)
-    }
 }

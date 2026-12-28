@@ -107,7 +107,7 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
         next_sheet(mut ui)
         if driven && !drive(mut driver, ui)? { break }
 
-        let wait = if !requests.is_empty_linear() || driven { WAIT_BUSY_MS } else if seen { WAIT_MS } else { WAIT_HIDDEN_MS }
+        let wait = if !requests.is_empty_linear() || driven && std.perf.now_ns() >= driver.rest_ns { WAIT_BUSY_MS } else if seen { WAIT_MS } else { WAIT_HIDDEN_MS }
         let .Some(e) = ui.app.next_event(wait) else { continue }
         if e is .Quit { break }
         if e is .Reopen { ui.window.show() }

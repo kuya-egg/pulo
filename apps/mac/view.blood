@@ -1,5 +1,5 @@
-/// The window: standard Mac controls that show a `Screen`, and what the person does with them as an
-/// `Ask`. It decides nothing, and touches only what differs from the last screen.
+/// The window: the parts that show a `Screen`, and what the person does with them as an `Ask`.
+/// It decides nothing, and touches only what differs from the last screen.
 namespace pulo_mac
 
 // What each control sends. Those from 1000 on carry the place of a row in the list they are for.
@@ -18,8 +18,10 @@ const REMOVE: i64 = 12
 const LOGS: i64 = 13
 const TRUST: i64 = 14
 const RETRY: i64 = 15
-/// The toolbar's one button for both.
+/// The header's one button for both.
 const START_STOP: i64 = 16
+const SIDEBAR: i64 = 17
+const PALETTE: i64 = 18
 const OPEN_APP: i64 = 1000
 const RESTART_APP: i64 = 2000
 const COPY_SERVICE: i64 = 3000
@@ -39,6 +41,8 @@ enum Sheet {
     New { projects: Vec<(str, i64)> }
     Restart { id: i64 }
     Folder
+    /// The palette, which takes the keyboard the same way.
+    Palette
 }
 
 /// A message or question waiting for the window to be free of sheets.
@@ -47,11 +51,20 @@ struct Pending { title: str, text: str, button: str = "", then: Option<Ask> = .N
 struct Ui {
     app: appkit.App
     window: appkit.Window
+    brand: appkit.Brand
     side: appkit.Sidebar
+    header: appkit.Header
     form: appkit.Form
+    /// The ports, under their page's title.
+    titled: appkit.Titled
     table: appkit.Table
     log: appkit.LogView
     pick: appkit.Popup
+    palette: appkit.Palette
+    /// What the palette's field holds, what matches it, and which of those is selected.
+    query: str = ""
+    found: Vec<Entry> = []
+    picked: u64 = 0
     /// What is on the window now. Rows in events are places in these lists.
     shown: Screen
     /// The table takes the form's place on the This Mac page.
@@ -84,46 +97,47 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             appkit.MenuItem.line()
             item(REMOVE, "Remove…", "delete")
         ] }
-        appkit.Menu { title: "View", items: [item(LOGS, "Show Logs", "l")] }
+        appkit.Menu { title: "View", items: [
+            item(PALETTE, "Search or Run…", "k")
+            item(LOGS, "Show Logs", "l")
+            appkit.MenuItem { id: SIDEBAR, title: "Hide Sidebar", key: "s", control: true }
+        ] }
     ])
     let window = app.window(title: "Pulo", autosave: if testing { "" } else { "main" })
-    window.set_toolbar([
-        .Sidebar
-        .Divider
-        .Button { id: NEW, symbol: "plus", label: "New Workspace", tooltip: "Make a workspace" }
-        .Space
-        .Button { id: OPEN, symbol: "safari", label: "Open App", tooltip: "Open the app in your browser" }
-        .Button { id: START_STOP, symbol: "play", label: "Start", tooltip: "Start the workspace" }
-        .Button { id: RESET, symbol: "arrow.counterclockwise", label: "Reset Data", tooltip: "Put the databases back to their starting data" }
-        .Button { id: LOGS, symbol: "text.alignleft", label: "Logs", tooltip: "Show or hide the logs" }
-    ])
+    let brand = app.brand("Pulo", [
+        appkit.Button { id: SIDEBAR, symbol: "sidebar.left", label: "Hide Sidebar" }
+        appkit.Button { id: NEW, symbol: "plus", label: "New Workspace", enabled: false }
+    ], appkit.Button { id: PALETTE, title: "Search or run…", label: "Search or run, Command K" }, "⌘K")
     let side = app.sidebar(SIDE)
+    let header = app.header()
     let form = app.form()
     let table = app.table(PORTS, [
-        appkit.Column { title: "Port", width: 70.0 }
-        appkit.Column { title: "Program", width: 180.0 }
-        appkit.Column { title: "Process", width: 80.0 }
-        appkit.Column { title: "Project", width: 120.0 }
-        appkit.Column { title: "Workspace", width: 120.0 }
-        appkit.Column { title: "Address", width: 120.0 }
+        appkit.Column { title: "Port", width: 56.0, min_width: 48.0, mono: true }
+        appkit.Column { title: "Program", width: 164.0 }
+        appkit.Column { title: "Process", width: 60.0, mono: true }
+        appkit.Column { title: "Project", width: 84.0 }
+        appkit.Column { title: "Workspace", width: 90.0 }
+        appkit.Column { title: "Address", width: 120.0, mono: true }
     ])
+    let titled = app.titled(table.view())
+    let palette = app.palette("Search or run…")
     let log = app.log_view()
     let pick = app.popup(PICK_LOG)
+    window.set_sidebar_top(brand.view())
     window.set_sidebar(side.view())
+    window.set_header(header.view())
     window.set_content(form.view())
-    window.set_bottom(app.column([pick.view(), log.view()]))
-    let ui = Ui { app: app, window: window, side: side, form: form, table: table, log: log, pick: pick, shown: blank(.Starting) }
+    window.set_bottom(app.drawer("Logs", pick, log, appkit.Button { id: LOGS, symbol: "xmark", label: "Hide Logs" }))
+    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, form: form, titled: titled, table: table, log: log, pick: pick, palette: palette, shown: blank(.Starting) }
     // The blank screen is what a new window shows, but for what can be pressed.
     set_enabled(ui, ui.shown.can)
+    draw_header(ui, ui.shown)
     ui
 }
 
 fn set_enabled(ui: Ui, can: Can) needs { appkit.Ui } {
-    for (id, on) in [
-        (NEW, can.create), (OPEN, can.open), (REVEAL, can.copy_path), (COPY_PATH, can.copy_path), (COPY_URL, can.copy_url), (START, can.start)
-        (STOP, can.stop), (RESTART, can.restart), (RESET, can.reset), (RESET_CODE, can.reset_code), (REMOVE, can.remove), (LOGS, can.logs),
-    ] { ui.app.set_menu_enabled(id, on) }
-    for (id, on) in [(NEW, can.create), (OPEN, can.open), (START_STOP, can.start || can.stop), (RESET, can.reset), (LOGS, can.logs)] { ui.window.set_toolbar_enabled(id, on) }
+    for id in [NEW, OPEN, REVEAL, COPY_PATH, COPY_URL, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS] { ui.app.set_menu_enabled(id, command_can(can, id)) }
+    ui.brand.set_enabled(NEW, can.create)
 }
 
 fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
@@ -136,24 +150,36 @@ fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
         }
         // Only what works in every state: the menu is made before the row is selected.
         let menu: Vec<appkit.MenuItem> = if r.page is .Workspace { [item(REVEAL, "Show in Finder", ""), item(COPY_PATH, "Copy Path", ""), appkit.MenuItem.line(), item(REMOVE, "Remove…", "")] } else { [] }
-        out.push(appkit.SideRow { symbol: r.symbol.clone(), tint: status_tint(r.status), title: r.title.clone(), detail: r.detail.clone(), level: level, key: move key, menu: move menu })
+        let symbol = if changing_status(r.status) { appkit.BUSY.clone() } else if r.page is .Workspace { mark_of(r.status) } else { r.symbol.clone() }
+        // No word when all is well: the shape says it, and VoiceOver still hears it.
+        let detail = if r.status == "ready" { "" } else { r.detail.clone() }
+        let spoken = r.detail.clone()
+        out.push(appkit.SideRow { symbol: move symbol, tint: status_tint(r.status), title: r.title.clone(), detail: move detail, spoken: move spoken, bottom: r.page == .Mac, level: level, key: move key, menu: move menu })
     }
     out
 }
 
-/// A thing's state as a shape and a colour. The word stands beside it too.
+/// A workspace's shape: an outline while it is well, filled when something is wrong.
+fn mark_of(status: str) -> str {
+    if status == "ready" { "checkmark.circle" } else { status_symbol(status) }
+}
+
+/// A thing's state as a shape and a colour. The word stands beside it, or VoiceOver says it.
 fn item_sign(status: str) -> (str, appkit.Tint) {
     match status {
-        "ready" => ("checkmark.circle.fill", .Good)
-        "running" => ("play.circle.fill", .Good)
-        "starting" => (appkit.BUSY.clone(), .Plain)
-        "stopping" => (appkit.BUSY.clone(), .Plain)
+        "ready" => ("checkmark.circle", .Good)
+        "running" => ("play.circle", .Good)
+        "starting" => (appkit.BUSY.clone(), .Bright)
+        "stopping" => (appkit.BUSY.clone(), .Bright)
         "stopped" => ("pause.circle", .Quiet)
-        "exited" => ("moon.zzz", .Quiet)
+        "exited" => ("minus.circle", .Quiet)
         "unhealthy" => ("exclamationmark.triangle.fill", .Warning)
         _ => ("xmark.octagon.fill", .Bad)
     }
 }
+
+/// The word beside a shape, when there is something to say.
+fn worth_saying(status: str) -> str { if status == "ready" || status == "running" { "" } else { capital(status) } }
 
 fn capital(word: str) -> str {
     if word.is_empty() || !std.text.is_ascii_alnum(word.byte(0)) { return word.clone() }
@@ -167,9 +193,9 @@ fn status_tint(status: str) -> appkit.Tint {
         "ready" => .Good
         "degraded" => .Warning
         "failed" => .Bad
-        "stopped" => .Plain
+        "stopped" => .Quiet
         "" => .Plain
-        _ => .Accent
+        _ => .Bright
     }
 }
 
@@ -180,7 +206,7 @@ fn on_project(s: Screen) -> bool { s.selected >= 0 && s.rows[s.selected.to_u64()
 /// The page's message, with the buttons that do what it advises.
 fn banner(s: Screen) -> appkit.Line {
     let can = s.can
-    let line = appkit.Line { symbol: "info.circle.fill", tint: .Accent, strong: true, title: s.message.clone(), detail: s.message_hint.clone() }
+    let line = appkit.Line { symbol: "info.circle.fill", tint: .Plain, strong: true, title: s.message.clone(), detail: s.message_hint.clone() }
     let logs: Vec<appkit.Button> = if can.logs && !s.logs_shown { [button(LOGS, "Show Logs", false)] } else { [] }
     if s.link is .Down {
         line.symbol = "bolt.horizontal.circle.fill"
@@ -217,35 +243,44 @@ fn banner(s: Screen) -> appkit.Line {
     line
 }
 
-/// The whole right side but for the ports and the logs.
+/// The message card of the page, when it has one.
+fn message(s: Screen) -> Option<appkit.Line> {
+    let said = s.clone()
+    // While something is being done, that is the message.
+    if said.message == "" && said.steps_title != "" { said.message = said.steps_title.clone() }
+    if said.message == "" { .None } else { .Some(banner(said)) }
+}
+
+fn no_projects(s: Screen) -> bool { s.link is .Up && s.message != "" && !(s.rows.any { r => r.page is .Project }) }
+
+/// The whole right side but for the header, the ports and the logs.
 fn page(s: Screen) -> Vec<appkit.FormItem> {
     let out: Vec<appkit.FormItem> = []
     let can = s.can
-    if s.link is .Up && s.message != "" && !(s.rows.any { r => r.page is .Project }) {
+    if no_projects(s) {
         out.push(.Empty(appkit.Line {
-            symbol: "folder.badge.plus", tint: .Quiet, title: "No Projects Yet"
+            symbol: "folder.badge.plus", tint: .Quiet, title: "No projects yet"
             detail: "Add a project that is in Git and has a pulo.yaml. Then give each agent its own copy of it."
             buttons: [button(ADD, "Add Project…", true)]
         }))
         return out
     }
-    let said = s.clone()
-    // While something is being done, that is the message.
-    if said.message == "" && said.steps_title != "" { said.message = said.steps_title.clone() }
-    if said.message != "" { out.push(.Card([.Row(banner(said))])) }
-    else if on_project(s) && can.create {
-        out.push(.Card([.Row(appkit.Line { symbol: "plus.circle.fill", tint: .Accent, title: "New workspace", detail: "Its own code, databases and ports", buttons: [button(NEW, "New Workspace…", false)] })]))
-    }
+    // The header's path is the title; only This Mac, with a line of its own about the disk, has one here.
+    if s.selected >= 0 && s.rows[s.selected.to_u64()].page == .Mac { out.push(.Title { text: s.title.clone(), detail: s.subtitle.clone() }) }
+    // A run of steps with nothing to add needs no card of its own to say what it is.
+    if s.message == "" && !s.steps.is_empty() { out.push(.Heading { text: s.steps_title.clone() }) }
+    else if message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) }
     if !s.steps.is_empty() {
         let rows: Vec<appkit.FormItem> = []
-        for x in s.steps {
-            let (symbol, tint): (str, appkit.Tint) = match x.symbol {
-                "checkmark" => ("checkmark.circle.fill", .Good)
-                "xmark" => ("xmark.circle.fill", .Bad)
-                "circle" => ("circle.dotted", .Quiet)
-                _ => (appkit.BUSY.clone(), .Plain)
+        for i in 0..s.steps.len() {
+            let x = s.steps[i].clone()
+            let mark: appkit.Mark = match x.symbol {
+                "checkmark" => .Done
+                "xmark" => .Failed
+                "circle" => .Waiting
+                _ => .Running
             }
-            rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, title: x.name.clone(), detail: x.detail.clone(), trailing: x.took.clone() }))
+            rows.push(.Step(appkit.Step { after: i > 0 && s.steps[i - 1].symbol == "checkmark", mark: mark, name: x.name.clone(), detail: x.detail.clone(), took: x.took.clone(), first: i == 0, last: i + 1 == s.steps.len() }))
         }
         out.push(.Card(move rows))
     }
@@ -281,26 +316,25 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
             let x = s.programs[i].clone()
             let (symbol, tint) = item_sign(x.status)
             let buttons: Vec<appkit.Button> = if can.stop_program && x.status == "running" { [appkit.Button { id: STOP_PROGRAM + i.to_i64(), symbol: "stop.fill", label: "Stop" }] } else { [] }
-            rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, title: x.note.clone(), detail: "${x.name}, ${x.value}", trailing: capital(x.status), buttons: move buttons }))
+            rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, spoken: capital(x.status), title: x.note.clone(), mono_title: true, detail: "${x.name}, ${x.value}", trailing: worth_saying(x.status), buttons: move buttons }))
         }
-        out.push(.Heading { text: "Started by Agents" })
+        out.push(.Heading { text: "Started by agents" })
         out.push(.Card(move rows))
     }
-    if !s.facts.is_empty() {
+    if !s.facts.is_empty() && s.selected >= 0 && !(s.rows[s.selected.to_u64()].page == .Mac) {
         let rows: Vec<appkit.FormItem> = []
         let runs: Vec<appkit.FormItem> = []
         for (name, value) in s.facts {
-            if name == "Folder" && can.copy_path {
-                rows.push(.Row(appkit.Line { title: name.clone(), detail: value.clone(), buttons: [appkit.Button { id: REVEAL, symbol: "folder", label: "Show in Finder" }] }))
-            } else if on_project(s) && name != "Folder" {
+            if on_project(s) && name != "Folder" {
                 // What runs is what matters, so it comes first; the name says when.
-                runs.push(.Row(appkit.Line { title: value.clone(), detail: name.clone() }))
+                runs.push(.Row(appkit.Line { title: value.clone(), mono_title: true, detail: name.clone() }))
             } else {
-                rows.push(.Pair { name: name.clone(), value: value.clone() })
+                let buttons: Vec<appkit.Button> = if name == "Folder" && can.copy_path { [appkit.Button { id: REVEAL, symbol: "folder", label: "Show in Finder" }] } else { [] }
+                rows.push(.Pair { name: name.clone(), value: value.clone(), mono: name == "Branch" || name == "Folder", buttons: move buttons })
             }
         }
         if !runs.is_empty() {
-            out.push(.Heading { text: "What It Runs on Your Mac" })
+            out.push(.Heading { text: "What it runs on your Mac" })
             out.push(.Card(move runs))
         }
         out.push(.Heading { text: "Details" })
@@ -312,29 +346,78 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
 /// An app or service: its state, name and address.
 fn thing(x: Item, detail: str, move buttons: Vec<appkit.Button>) -> appkit.FormItem {
     let (symbol, tint) = item_sign(x.status)
-    .Row(appkit.Line { symbol: move symbol, tint: tint, title: x.name.clone(), detail: detail.clone(), trailing: capital(x.status), buttons: buttons })
+    .Row(appkit.Line { symbol: move symbol, tint: tint, spoken: capital(x.status), title: x.name.clone(), detail: detail.clone(), mono_detail: true, inline: true, trailing: worth_saying(x.status), buttons: buttons })
+}
+
+/// What can be done with the page, at the right of the header. Its card's button, when it has a
+/// filled one, is the thing to press, so none here is.
+fn actions(s: Screen) -> Vec<appkit.Button> {
+    let can = s.can
+    let card: Vec<appkit.Button> = if no_projects(s) { [] } else if message(s) is .Some(line) { line.buttons.clone() } else { [] }
+    let lead = !(card.any { b => b.primary })
+    if s.selected < 0 { return [] }
+    match s.rows[s.selected.to_u64()].page {
+        .Workspace { .. } => [
+            appkit.Button { id: RESET, title: "Reset Data", enabled: can.reset, minor: true }
+            appkit.Button { id: LOGS, title: "Logs", label: if s.logs_shown { "Hide Logs" } else { "Show Logs" }, enabled: can.logs, minor: true }
+            appkit.Button { id: START_STOP, title: if can.stop { "Stop" } else { "Start" }, enabled: can.start || can.stop, primary: lead && !can.open && can.start }
+            appkit.Button { id: OPEN, title: "Open App", enabled: can.open, primary: lead && can.open }
+        ]
+        // The card's own button is enough where it has one.
+        .Project { .. } => {
+            let here = can.create && !can.trust && s.rows[s.selected.to_u64()].symbol != "lock"
+            if (card.any { b => b.id == NEW }) { [] } else { [appkit.Button { id: NEW, title: "New Workspace", enabled: here, primary: lead && here }] }
+        }
+        _ => []
+    }
+}
+
+fn draw_header(ui: Ui, s: Screen) needs { appkit.Ui } {
+    let head = appkit.Heading { crumbs: [], actions: actions(s) }
+    if s.selected >= 0 {
+        let at = s.selected.to_u64()
+        head.crumbs = [s.title.clone()]
+        if s.rows[at].page is .Workspace {
+            // Its project is the nearest one above it in the sidebar.
+            let i = at
+            while i > 0 {
+                i -= 1
+                if s.rows[i].page is .Project { head.crumbs = [s.rows[i].title.clone(), s.title.clone()]; break }
+            }
+            if s.status != "" {
+                head.symbol = if changing_status(s.status) { appkit.BUSY.clone() } else { mark_of(s.status) }
+                head.tint = status_tint(s.status)
+                head.word = status_word(s.status)
+            }
+        }
+    }
+    if !ui.window.sidebar_visible() { head.leading = [appkit.Button { id: SIDEBAR, symbol: "sidebar.left", label: "Show Sidebar" }] }
+    ui.header.set(move head)
 }
 
 /// Shows `s`, changing only what differs, so that selections, scrolling and focus stay put.
+fn page_of(s: Screen) -> Page { if s.selected < 0 { .Nothing } else { s.rows[s.selected.to_u64()].page } }
+
 fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     let old = ui.shown.clone()
     if s == old { return }
-    if s.title != old.title || s.subtitle != old.subtitle { ui.window.set_title(s.title, s.subtitle) }
+    if s.title != old.title { ui.window.set_title(s.title) }
     if s.rows != old.rows { ui.side.set_rows(side_rows(s.rows).view_of()) }
     if s.selected != old.selected || s.rows != old.rows { ui.side.select(if s.selected < 0 { .None } else { .Some(s.selected.to_u64()) }) }
-    if s.can != old.can {
-        set_enabled(ui, s.can)
-        if s.can.stop { ui.window.set_toolbar_item(START_STOP, "stop", "Stop", "Stop the workspace; its data is kept") }
-        else { ui.window.set_toolbar_item(START_STOP, "play", "Start", "Start the workspace") }
-    }
+    if s.can != old.can { set_enabled(ui, s.can) }
+    draw_header(ui, s)
+    // Another page, not the same one with news, comes in.
+    let turned = page_of(s) != page_of(old)
     // The table has no room for a message, so while there is one the form is shown instead.
     let table = s.selected >= 0 && s.rows[s.selected.to_u64()].page == .Mac && s.message == ""
-    if table != ui.table_shown {
+    let swapped = table != ui.table_shown
+    if swapped {
         ui.table_shown = table
-        ui.window.set_content(if table { ui.table.view() } else { ui.form.view() })
+        ui.window.set_content(if table { ui.titled.view() } else { ui.form.view() })
     }
+    if table { ui.titled.set(s.title, s.subtitle) }
     if s.ports != old.ports { ui.table.set_rows(s.ports.view_of()) }
-    if !table { ui.form.set(page(s).view_of()) }
+    if !table { if turned { ui.form.turn(page(s).view_of()) } else { ui.form.set(page(s).view_of()) } }
     if s.logs != old.logs || s.log_name != old.log_name {
         ui.pick.set(s.logs.view_of(), s.logs.find_index { n => n == s.log_name } ?? 0)
     }
@@ -343,7 +426,54 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
         ui.window.set_bottom_visible(s.logs_shown)
         ui.app.set_menu_title(LOGS, if s.logs_shown { "Hide Logs" } else { "Show Logs" })
     }
+    // Once its rows are in.
+    if table && turned { ui.titled.turn() }
     ui.shown = move s
+    // What can be done may have changed under the palette.
+    if ui.sheet is .Some(.Palette) { list_found(mut ui, false) }
+}
+
+/// The palette's results for what it holds now. With `fresh` the first is selected; otherwise the
+/// selected one stays selected where it has gone.
+fn list_found(mut ui: Ui, fresh: bool) needs { appkit.Ui } {
+    let chosen: Option<Entry> = if ui.picked < ui.found.len() { .Some(ui.found[ui.picked].clone()) } else { .None }
+    ui.found = search(entries(ui.shown, ui.window.sidebar_visible()), ui.query)
+    ui.picked = if fresh { 0 } else if chosen is .Some(e) { ui.found.find_index { x => x.id == e.id && x.page == e.page } ?? 0 } else { 0 }
+    let rows: Vec<appkit.SideRow> = []
+    for e in ui.found {
+        let symbol = if changing_status(e.status) { appkit.BUSY.clone() } else if e.status != "" { mark_of(e.status) } else { e.symbol.clone() }
+        let detail = if e.page == .Nothing { e.shortcut.clone() } else { e.detail.clone() }
+        rows.push(appkit.SideRow { symbol: move symbol, tint: status_tint(e.status), title: e.title.clone(), detail: move detail, spoken: if e.status == "" { "" } else { status_word(e.status) }, key: "${e.id} ${e.title} ${e.detail}" })
+    }
+    ui.palette.set(rows.view_of(), ui.picked, "No results for “${ui.query}”")
+}
+
+fn open_palette(mut ui: Ui) needs { appkit.Ui } {
+    let _ = open_sheet(mut ui, "Palette", .Palette)
+    ui.query = ""
+    ui.found = []
+    ui.picked = 0
+    ui.window.open_palette(ui.palette)
+    list_found(mut ui, true)
+}
+
+fn close_palette(mut ui: Ui) needs { appkit.Ui } {
+    if !(ui.sheet is .Some(.Palette)) { return }
+    ui.sheet = .None
+    ui.sheet_title = ""
+    ui.window.dismiss()
+}
+
+/// Does what the result at `row` stands for, -1 for the selected one.
+fn run_found(mut ui: Ui, row: i64) -> Option<Ask> needs { appkit.Ui } {
+    if !(ui.sheet is .Some(.Palette)) { return .None }
+    let at = if row < 0 { ui.picked } else { row.to_u64() }
+    if at >= ui.found.len() { return .None }
+    let e = ui.found[at].clone()
+    close_palette(mut ui)
+    if e.page == .Nothing { return command(mut ui, e.id) }
+    for i in 0..ui.shown.rows.len() { if ui.shown.rows[i].page == e.page { return .Some(.Pick { row: i.to_i64() }) } }
+    .None
 }
 
 // Sheets.
@@ -357,6 +487,7 @@ fn open_sheet(mut ui: Ui, title: str, move sheet: Sheet) -> i64 {
 
 /// Shows the next waiting message, if the window is free.
 fn next_sheet(mut ui: Ui) needs { appkit.Ui } {
+    ui.window.tick()
     if ui.sheet is .Some(_) || ui.pending.is_empty() { return }
     let p = std.Vec.remove(mut ui.pending, 0) catch { std.NotFound { .. } => { return } }
     ui.window.show()
@@ -436,6 +567,7 @@ fn answer(mut ui: Ui, button: u64, texts: Vec<str>) -> Option<Ask> {
     match sheet {
         .Tell => .None
         .Question { then } => .Some(then.clone())
+        .Palette => .None
         .New { projects } => {
             if texts.len() < 3 { return .None }
             for (title, id) in projects { if title == texts[0] { return .Some(.Create { project: id, name: texts[1].trim().clone(), from: texts[2].trim().clone() }) } }
@@ -446,8 +578,10 @@ fn answer(mut ui: Ui, button: u64, texts: Vec<str>) -> Option<Ask> {
     }
 }
 
-/// What a button, menu or toolbar item means. `.None`: it only opened a sheet, or its row has gone.
+/// What a button or menu item means. `.None`: it only opened a sheet, or its row has gone.
 fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
+    // ⌘K again puts the palette away.
+    if id == PALETTE && ui.sheet is .Some(.Palette) { close_palette(mut ui); return .None }
     // A sheet comes first; menus would otherwise work behind it.
     if ui.sheet is .Some(_) { return .None }
     // Shortcuts work with the window closed. Nothing may be reset that can't be seen.
@@ -467,6 +601,14 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         })
     }
     match id {
+        SIDEBAR => {
+            let show = !ui.window.sidebar_visible()
+            ui.window.set_sidebar_visible(show)
+            ui.app.set_menu_title(SIDEBAR, if show { "Hide Sidebar" } else { "Show Sidebar" })
+            draw_header(ui, s)
+            .None
+        }
+        PALETTE => { open_palette(mut ui); .None }
         NEW => { ask_new(mut ui); .None }
         ADD => {
             let id = open_sheet(mut ui, "Add Project", .Folder)
@@ -497,6 +639,23 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
 fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
     match e {
         .Command { id } => command(mut ui, id)
+        .Typed { text } => {
+            if ui.sheet is .Some(.Palette) {
+                ui.query = text.clone()
+                list_found(mut ui, true)
+            }
+            .None
+        }
+        .Moved { by } => {
+            if ui.sheet is .Some(.Palette) && !ui.found.is_empty() {
+                let n = ui.found.len().to_i64()
+                ui.picked = ((ui.picked.to_i64() + by + n) % n).to_u64()
+                list_found(mut ui, false)
+            }
+            .None
+        }
+        .Picked { row } => run_found(mut ui, row)
+        .Dismissed => { close_palette(mut ui); .None }
         .Selected { table, row } => if table == SIDE { .Some(.Pick { row: row.to_i64() }) } else { .None }
         .Chosen { index, .. } => if index < ui.shown.logs.len() { .Some(.PickLog { name: ui.shown.logs[index].clone() }) } else { .None }
         .Answered { sheet, button, texts } => if sheet == ui.sheet_id { answer(mut ui, button, texts) } else { .None }

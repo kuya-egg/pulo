@@ -2,7 +2,9 @@
 /// through the control itself, and the answer to each ends with a line holding a dot.
 namespace pulo_mac
 
-struct Driver { on: bool, heard: str }
+/// `rest_ns`: until then the app is left to wait as it does when nobody drives it, to see what
+/// that costs.
+struct Driver { on: bool, heard: str, rest_ns: u64 = 0 }
 
 fn number(s: str) -> i64 { std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => -1 } }
 
@@ -18,6 +20,7 @@ fn drive(mut d: Driver, ui: Ui) -> bool needs { appkit.Ui, std.os.Libc, std.sys.
         let line = d.heard[0..at].clone()
         d.heard = d.heard[at + 1..d.heard.len()].clone()
         if line == "quit" { return false }
+        if line.starts_with("rest ") { d.rest_ns = std.perf.now_ns() + number(line[5..line.len()].clone()).to_u64() * 1_000_000 }
         obey(ui, line)?
         say(".\n")?
         // One at a time, so that what it caused is on the window before the next.
@@ -30,8 +33,21 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
     let cut = line.find(" ") catch { std.NotFound { .. } => line.len() }
     let rest = if cut < line.len() { line[cut + 1..line.len()].clone() } else { "" }
     let ok = match line[0..cut] {
-        "screen" => { print(ui.shown)?; say("Sheet: ${ui.sheet_title}\n")?; true }
-        "toolbar" => ui.window.press_toolbar(number(rest))
+        "rest" => true
+        "screen" => {
+            print(ui.shown)?
+            say("Sheet: ${ui.sheet_title}\n")?
+            if ui.sheet is .Some(.Palette) {
+                say("Search: ${ui.query}\n")?
+                for i in 0..ui.found.len() { say("${if i == ui.picked { "*" } else { "-" }} ${ui.found[i].title}  ${ui.found[i].detail}\n")? }
+                if ui.found.is_empty() { say("No results\n")? }
+            }
+            true
+        }
+        "search" => { ui.palette.type_text(rest); true }
+        "result" => { ui.palette.click(number(rest).to_u64()); true }
+        // The buttons that frame the page: the header's, and the sidebar's top ones.
+        "toolbar" => ui.header.press(number(rest)) || ui.brand.press(number(rest))
         "menu" => ui.app.choose_menu(number(rest))
         "press" => ui.form.press(number(rest))
         "row" => {
@@ -52,8 +68,13 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         "table" => { say("${ui.table.row_count()} rows\n")?; true }
         "window" => { say("${ui.window.number()}\n")?; true }
         "visible" => { say("${ui.window.visible()}\n")?; true }
-        "light" => { ui.app.set_appearance(.Light); true }
-        "dark" => { ui.app.set_appearance(.Dark); true }
+        "key" => { ui.window.press_key(rest); true }
+        "click" => ui.window.click(number(rest))
+        "reduce" => { ui.app.set_reduce_motion(rest); true }
+        "slow" => { ui.app.slow_motion(rest); true }
+        // What started moving since the last time, and what is moving now.
+        "motions" => { say(ui.app.motions())?; true }
+        "moving" => { say(ui.window.moving_now())?; true }
         "size" => { let words = rest.split(" "); ui.window.set_size(number(words[0]).to_f64(), number(words[1]).to_f64()); true }
         "activate" => { ui.app.activate(); true }
         "terminate" => { ui.app.request_quit(); true }

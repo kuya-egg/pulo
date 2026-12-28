@@ -9,7 +9,7 @@ pub struct LogView {
     priv text: Obj,
 }
 
-/// A scrolling text view that cannot be edited, in the small monospaced system font.
+/// A scrolling text view that cannot be edited, monospaced, on whatever is behind it.
 fn mono_text() -> Obj needs { Raw } {
     let scroll = Cocoa.scrollable_text(Cocoa.text_view_class())
     let text = Cocoa.document(scroll)
@@ -17,29 +17,31 @@ fn mono_text() -> Obj needs { Raw } {
     Cocoa.set_selectable(text, true)
     Cocoa.set_rich(text, false)
     Cocoa.set_undo(text, false)
+    Cocoa.set_draws_background(scroll, false)
+    Cocoa.set_draws_background(text, false)
+    slim_scrollers(scroll, false)
     style_mono(text)
     scroll
 }
 
 fn style_mono(text: Obj) needs { Raw } {
-    let size = Cocoa.small_size(Cocoa.font_class())
-    Cocoa.set_font(text, Cocoa.mono_font(Cocoa.font_class(), size, 0.0))
-    Cocoa.set_text_color(text, Cocoa.label_color(Cocoa.color_class()))
+    Cocoa.set_font(text, font(.Mono, 12.0))
+    Cocoa.set_text_color(text, solid(0xC9CCD1))
 }
 
 pub fn App.log_view(_a: App) -> LogView needs { Ui } {
     objc.with_autorelease_pool() {
         let scroll = keep(mono_text())
         let text = Cocoa.document(scroll)
-        // Lines up with the pop-up above it: the text itself starts 5 points further in.
-        Cocoa.set_text_inset(text, objc.CgSize.new(15.0, 6.0))
+        // Lines up with the head above it: the text itself starts 5 points further in.
+        Cocoa.set_text_inset(text, objc.CgSize.new(11.0, 8.0))
         Cocoa.set_find_bar(text, true)
         Cocoa.set_incremental(text, true)
         LogView { scroll, text }
     }
 }
 
-pub fn LogView.view(l: LogView) -> View { View { o: l.scroll, fill: true } }
+pub fn LogView.view(l: LogView) -> View { View { o: l.scroll } }
 
 fn at_end(l: LogView) -> bool needs { Raw } {
     let seen = Cocoa.visible_rect(l.scroll)
@@ -115,11 +117,13 @@ pub fn App.popup(a: App, id: i64) -> Popup needs { Ui } {
         Cocoa.set_tag(button, id)
         Cocoa.set_target(button, .Some(a.me))
         Cocoa.set_action(button, sel(c"act:"))
+        Cocoa.set_bordered(button, false)
+        Cocoa.set_font(button, font(.Medium, 12.0))
         Popup { me: a.me, button }
     }
 }
 
-pub fn Popup.view(p: Popup) -> View { View { o: p.button, fill: false } }
+pub fn Popup.view(p: Popup) -> View { View { o: p.button } }
 
 /// Shows `names` with the one at `chosen` showing. Sends no event.
 pub fn Popup.set(p: Popup, names: [str], chosen: u64) needs { Ui } {

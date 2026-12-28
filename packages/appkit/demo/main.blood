@@ -1,6 +1,6 @@
 /// appkit_demo                 the window, to try by hand (quit with ⌘Q)
 /// appkit_demo --test [DIR]    presses every piece and checks the events; a picture goes to DIR
-/// appkit_demo --shots DIR     screenshots of every state, light and dark, into DIR
+/// appkit_demo --shots DIR     screenshots of every state into DIR
 namespace appkit_demo
 
 priv extern service Posix {
@@ -28,6 +28,7 @@ struct Ui {
     window: appkit.Window,
     side: appkit.Sidebar,
     table: appkit.Table,
+    header: appkit.Header,
     form: appkit.Form,
     log: appkit.LogView,
     pick: appkit.Popup,
@@ -50,14 +51,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
         appkit.Menu { title: "View", items: [item(LOGS, "Show Logs", "l"), item(PAGE, "Table or Form", "t")] },
     ])
     app.set_menu_enabled(OFF, false)
-    let window = app.window(title: "agent-1", subtitle: "main \u{b7} running", autosave: if testing { "" } else { "appkit-demo" })
-    window.set_toolbar([
-        .Sidebar,
-        .Divider,
-        .Space,
-        .Button { id: RESET, symbol: "arrow.counterclockwise", label: "Reset Data", tooltip: "Put the data back as it was" },
-        .Button { id: TRASH, symbol: "trash", label: "Remove", tooltip: "Remove the workspace" },
-    ])
+    let window = app.window(title: "agent-1", autosave: if testing { "" } else { "appkit-demo" })
     let side = app.sidebar(SIDE)
     let table = app.table(TABLE, [
         appkit.Column { title: "Port", width: 80.0 },
@@ -69,8 +63,12 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     let pick = app.popup(PICK_LOG)
     window.set_sidebar(side.view())
     window.set_content(form.view())
-    window.set_bottom(app.column([pick.view(), log.view()]))
-    let ui = Ui { app, window, side, table, form, log, pick, form_shown: true }
+    let header = app.header()
+    window.set_header(header.view())
+    window.set_sidebar_top(app.brand("Demo", [appkit.Button { id: NEW, symbol: "plus", label: "New Workspace" }], appkit.Button { id: PAGE, title: "Search…", label: "Search" }, "⌘K").view())
+    window.set_bottom(app.drawer("Logs", pick, log, appkit.Button { id: LOGS, symbol: "xmark", label: "Hide Logs" }))
+    let ui = Ui { app, window, side, table, header, form, log, pick, form_shown: true }
+    ui.header.set(heading("Reset Data", true))
     ui.side.set_rows(rows(3, "running").view_of())
     ui.side.select(.Some(1))
     ui.table.set_rows(ports().view_of())
@@ -94,6 +92,17 @@ fn rows(n: u64, state: str) -> Vec<appkit.SideRow> {
     list
 }
 
+/// What the header shows, with `name` on the button that resets.
+fn heading(name: str, enabled: bool) -> appkit.Heading {
+    appkit.Heading {
+        crumbs: ["demo-app", "agent-1"], symbol: appkit.BUSY.clone(), word: "Working"
+        actions: [
+            appkit.Button { id: RESET, symbol: "arrow.counterclockwise", label: name.clone(), enabled: enabled }
+            appkit.Button { id: TRASH, title: "Remove", primary: true }
+        ]
+    }
+}
+
 fn ports() -> Vec<Vec<str>> {
     [["5432", "postgres", "localhost:5432"], ["80", "web 10", "http://localhost:80"], ["6379", "web 9", "localhost:6379"]]
 }
@@ -107,10 +116,12 @@ fn many(n: u64, note: str) -> Vec<Vec<str>> {
 fn page(n: u64, round: u64) -> Vec<appkit.FormItem> {
     let items: Vec<appkit.FormItem> = [
         .Row(appkit.Line { symbol: "exclamationmark.triangle.fill", tint: .Warning, strong: true, title: "Something is wrong", detail: "Round $round", buttons: [appkit.Button { id: 90, title: "Fix", primary: true }] }),
+        .Title { text: "agent-1", detail: "Round $round" }
         .Heading { text: "Workspace" },
-        .Card([.Pair { name: "Branch", value: "pulo/agent-1" }, .Row(appkit.Line { symbol: appkit.BUSY, title: "Working", trailing: "$round s" })]),
-        .Pair { name: "Folder", value: "/Users/someone/work/a-very-long-folder-name/that-goes-on/and-on/demo-app/.pulo/workspaces/agent-1" },
-        .Pair { name: "Uncommitted changes", value: "$round files" },
+        .Card([.Pair { name: "Branch", value: "pulo/agent-1", mono: true, buttons: [] }, .Row(appkit.Line { symbol: appkit.BUSY, title: "Working", trailing: "$round s" })]),
+        .Pair { name: "Folder", mono: true, buttons: [], value: "/Users/someone/work/a-very-long-folder-name/that-goes-on/and-on/demo-app/.pulo/workspaces/agent-1" },
+        .Pair { name: "Uncommitted changes", value: "$round files", mono: false, buttons: [] }
+        .Card([.Step(appkit.Step { mark: .Done, name: "Copy the code", took: "1.2 s", first: true }), .Step(appkit.Step { mark: .Running, name: "Run setup", detail: "round $round", last: true })]),
         .Heading { text: "Services" },
     ]
     for i in 0..n {
@@ -142,6 +153,10 @@ fn describe(e: appkit.Event) -> str {
         .DoubleClicked { table, row } => "double $table $row",
         .Chosen { popup, index } => "chosen $popup $index",
         .Answered { sheet, button, texts } => "answered $sheet $button [${std.text.join(texts, "|")}]",
+        .Typed { text } => "typed $text",
+        .Moved { by } => "moved $by",
+        .Picked { row } => "picked $row",
+        .Dismissed => "dismissed",
         .Closed => "closed",
         .Reopen => "reopen",
         .Quit => "quit",
@@ -225,8 +240,8 @@ fn churn(ui: Ui, from: u64, to: u64) needs { appkit.Ui } {
         ui.log.append("one more line\n")
         ui.pick.set(["web", "worker $round"], 1)
         ui.app.set_menu_title(PAGE, "Table or Form $round")
-        ui.window.set_toolbar_item(RESET, if odd == 0 { "arrow.counterclockwise" } else { "arrow.clockwise" }, "Reset Data", "Round $round")
-        ui.window.set_title("agent-1", "round $round")
+        ui.header.set(heading("Reset $round", true))
+        ui.window.set_title("agent-1 $round")
         // Drawing is the slow part: every tenth round reaches the screen, both shapes in turn.
         if round % 10 == 0 { while ui.app.next_event(0) is .Some(_) {} }
     }
@@ -314,12 +329,12 @@ fn run_test(mut ui: Ui, shots: str) -> u64 needs { appkit.Ui, Posix, std.sys.Std
     check(at > 100.0 && ui.form.scrolled() == at, "new content keeps the scroll position: $at then ${ui.form.scrolled()}", mut failed)
     ui.form.set(page(2, 3).view_of())
 
-    // Toolbar, menu and pop-up.
-    check(ui.window.press_toolbar(RESET), "toolbar button", mut failed)
+    // Header, menu and pop-up.
+    check(ui.header.press(RESET), "header button", mut failed)
     expect(ui, "command $RESET", mut failed)
-    ui.window.set_toolbar_enabled(RESET, false)
-    check(!ui.window.press_toolbar(RESET), "a disabled toolbar button does nothing", mut failed)
-    ui.window.set_toolbar_enabled(RESET, true)
+    ui.header.set(heading("Reset Data", false))
+    check(!ui.header.press(RESET), "a disabled header button does nothing", mut failed)
+    ui.header.set(heading("Reset Data", true))
     check(!ui.app.choose_menu(OFF), "a disabled menu item does nothing", mut failed)
     check(ui.app.choose_menu(LOGS), "show logs", mut failed)
     if ui.app.next_event(1000) is .Some(e) { let _ = react(mut ui, e) }
@@ -424,31 +439,25 @@ fn capture(ui: Ui, path: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process 
     if out is .None { std.sys.Stdio.eprintln("screencapture failed for $path") }
 }
 
-/// Pictures of every state in both appearances, as the screen shows them.
+/// Pictures of every state, as the screen shows them.
 fn take_shots(mut ui: Ui, dir: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process } {
     ui.window.show()
     ui.window.set_bottom_visible(true)
-    for name in ["light", "dark"] {
-        ui.app.set_appearance(if name == "light" { .Light } else { .Dark })
-        // The change of appearance is animated: let it finish.
-        for _ in 0..10 { let _ = ui.app.next_event(100) }
-        ui.window.set_size(960.0, 640.0)
-        ui.window.set_content(ui.form.view())
-        capture(ui, "$dir/$name-form.png")
-        ui.window.set_size(680.0, 420.0)
-        capture(ui, "$dir/$name-narrow.png")
-        ui.window.set_size(960.0, 640.0)
-        ui.window.set_content(ui.table.view())
-        ui.table.choose(0)
-        capture(ui, "$dir/$name-table.png")
-        for id in [ASK, FORM, TEXT] {
-            let _ = react(mut ui, .Command { id })
-            capture(ui, "$dir/$name-sheet-$id.png")
-            let _ = ui.window.answer(1)
-            settle(ui)
-        }
+    ui.window.set_size(960.0, 640.0)
+    ui.window.set_content(ui.form.view())
+    capture(ui, "$dir/form.png")
+    ui.window.set_size(680.0, 420.0)
+    capture(ui, "$dir/narrow.png")
+    ui.window.set_size(960.0, 640.0)
+    ui.window.set_content(ui.table.view())
+    ui.table.choose(0)
+    capture(ui, "$dir/table.png")
+    for id in [ASK, FORM, TEXT] {
+        let _ = react(mut ui, .Command { id })
+        capture(ui, "$dir/sheet-$id.png")
+        let _ = ui.window.answer(1)
+        settle(ui)
     }
-    ui.app.set_appearance(.System)
 }
 
 pub fn main() -> u8 {

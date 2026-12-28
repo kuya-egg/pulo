@@ -1,0 +1,339 @@
+/// Motion: springs and eases through Core Animation, on top of what already is so. The window
+/// changes at once; what moves is only how it is drawn, so nothing waits for an animation and a
+/// newer one starts from where the last one has got to. With Reduce Motion, things only fade.
+/// Polling never moves anything that didn't change.
+namespace appkit
+
+/// Whether to move things, or only fade them.
+fn reduced() -> bool needs { Raw } {
+    match hung_str(shared(), c"reduce") {
+        "on" => true
+        "off" => false
+        _ => Cocoa.reduce_motion(Cocoa.workspace(Cocoa.workspace_class()))
+    }
+}
+
+fn shared() -> Obj needs { Raw } { Cocoa.shared_app(Cocoa.app_class()) }
+
+/// Whether what is being done was asked for with a key, which is done often and so moves less.
+fn by_key() -> bool needs { Raw } {
+    Cocoa.current_event(shared()) is .Some(e) && Cocoa.event_type(e) == 10
+}
+
+/// How many times longer everything takes, for looking at it. 1 but in tests.
+fn slowness() -> f64 needs { Raw } {
+    let said = std.num.parse_i64(hung_str(shared(), c"slow")) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+    std.num.max(said, 1).to_f64()
+}
+
+/// Where a moving property of a layer is on the screen now.
+fn seen(l: Obj, path: str) -> f64 needs { Raw } {
+    let at = Cocoa.presentation(l) ?? l
+    if Cocoa.value_at(at, ns(path)) is .Some(n) { Cocoa.double(n) } else { 0.0 }
+}
+
+fn moving(l: Obj, key: str) -> bool needs { Raw } { Cocoa.animation(l, ns(key)) is .Some(_) }
+
+/// Notes what started, when a test is listening.
+fn note(kind: str, seconds: f64, delay: f64) needs { Raw } {
+    if hung(shared(), c"motions") is .Some(list) && Cocoa.count(list) < 500 {
+        Cocoa.push(list, ns("$kind ${(seconds * 1000.0 + 0.5).to_i64()} ${(delay * 1000.0 + 0.5).to_i64()}"))
+    }
+}
+
+/// Starts `animation` under `key`, in place of the one there, after `delay` seconds.
+fn start(l: Obj, animation: Obj, key: str, delay: f64) needs { Raw } {
+    let slow = slowness()
+    Cocoa.set_speed(animation, (1.0 / slow).to_f32())
+    if delay > 0.0 {
+        Cocoa.set_begin(animation, Cocoa.layer_time(l, Cocoa.media_time(), .None) + delay * slow)
+        // Until then it looks as it will at the start.
+        Cocoa.set_fill_mode(animation, ns("backwards"))
+    }
+    Cocoa.add_animation(l, animation, ns(key))
+}
+
+fn ease(l: Obj, path: str, key: str, from: f64, to: f64, seconds: f64, delay: f64) needs { Raw } {
+    let a = Cocoa.basic_animation(Cocoa.animation_class(), ns(path))
+    let numbers = Cocoa.number_class()
+    Cocoa.set_from(a, Cocoa.number(numbers, from))
+    Cocoa.set_to(a, Cocoa.number(numbers, to))
+    Cocoa.set_duration(a, seconds)
+    Cocoa.set_timing(a, Cocoa.timing(Cocoa.timing_class(), ns("easeOut")))
+    start(l, a, key, delay)
+}
+
+/// A spring that settles without a bounce, in about `response` seconds.
+fn spring(l: Obj, path: str, key: str, from: f64, to: f64, response: f64) needs { Raw } {
+    let a = Cocoa.basic_animation(Cocoa.spring_class(), ns(path))
+    let numbers = Cocoa.number_class()
+    Cocoa.set_from(a, Cocoa.number(numbers, from))
+    Cocoa.set_to(a, Cocoa.number(numbers, to))
+    let speed = 6.283185307179586 / response
+    Cocoa.set_stiffness(a, speed * speed)
+    Cocoa.set_damping(a, 2.0 * speed)
+    Cocoa.set_duration(a, Cocoa.settling(a))
+    start(l, a, key, 0.0)
+}
+
+/// Fades to `to`, from `from`, or from where an unfinished fade has got to.
+fn fade(v: Obj, from: f64, to: f64, seconds: f64, delay: f64, kind: str) needs { Raw } {
+    let l = layer(v)
+    let begin = if moving(l, "opacity") { seen(l, "opacity") } else { from }
+    ease(l, "opacity", "opacity", begin, to, seconds, delay)
+    note(kind, seconds, delay)
+}
+
+/// What a view's layer has of `down` points: a flipped parent counts downwards.
+fn downward(v: Obj, down: f64) -> f64 needs { Raw } {
+    if Cocoa.flipped(Cocoa.superview(v)) { down } else { -down }
+}
+
+/// Where a layer is drawn, up or down from where it is, while it moves.
+fn offset(v: Obj) -> f64 needs { Raw } {
+    let l = layer(v)
+    if moving(l, "shift") { seen(l, "transform.translation.y") } else { 0.0 }
+}
+
+/// Draws `v` sliding from `from` points off its place into it.
+fn glide(v: Obj, from: f64, kind: str) needs { Raw } {
+    let l = layer(v)
+    if by_key() {
+        ease(l, "transform.translation.y", "shift", from, 0.0, 0.1, 0.0)
+        note(kind, 0.1, 0.0)
+    } else {
+        spring(l, "transform.translation.y", "shift", from, 0.0, 0.25)
+        note(kind, 0.25, 0.0)
+    }
+}
+
+/// Ends a slide that is still under way, for something that must not move any more.
+fn stay(v: Obj) needs { Raw } { Cocoa.remove_animation(layer(v), ns("shift")) }
+
+/// How long a part of a new page takes to come in, and how far apart the parts start. The whole
+/// page can be read 200 ms after the click.
+const PAGE_IN: f64 = 0.13
+const STAGGER: f64 = 0.01
+
+/// A new page's part comes up 6 points as it fades in.
+fn enter(v: Obj, delay: f64) needs { Raw } {
+    let l = layer(v)
+    if reduced() {
+        stay(v)
+    } else {
+        let from = if moving(l, "shift") { seen(l, "transform.translation.y") } else { downward(v, 6.0) }
+        ease(l, "transform.translation.y", "shift", from, 0.0, PAGE_IN, delay)
+    }
+    fade(v, 0.0, 1.0, PAGE_IN, delay, "enter")
+}
+
+/// Grows or shrinks about the middle. A view's layer is anchored at its corner, so it is moved
+/// back by what growing from there would shift it.
+fn scale(v: Obj, from: f64, to: f64, seconds: f64, kind: str, hold: bool) needs { Raw } {
+    if reduced() { return }
+    let l = layer(v)
+    let size = Cocoa.bounds(v).size
+    let anchor = Cocoa.anchor(l)
+    let begin = if moving(l, "scale") { seen(l, "transform.scale.x") } else { from }
+    let (dx, dy) = (size.width * (0.5 - anchor.x), size.height * (0.5 - anchor.y))
+    for (path, key, a, b) in [
+        ("transform.scale", "scale", begin, to)
+        ("transform.translation.x", "scale-x", (1.0 - begin) * dx, (1.0 - to) * dx)
+        ("transform.translation.y", "scale-y", (1.0 - begin) * dy, (1.0 - to) * dy)
+    ] {
+        let animation = Cocoa.basic_animation(Cocoa.animation_class(), ns(path))
+        let numbers = Cocoa.number_class()
+        Cocoa.set_from(animation, Cocoa.number(numbers, a))
+        Cocoa.set_to(animation, Cocoa.number(numbers, b))
+        Cocoa.set_duration(animation, seconds)
+        Cocoa.set_timing(animation, Cocoa.timing(Cocoa.timing_class(), ns("easeOut")))
+        if hold {
+            Cocoa.set_fill_mode(animation, ns("forwards"))
+            Cocoa.set_keep(animation, false)
+        }
+        start(l, animation, key, 0.0)
+    }
+    note(kind, seconds, 0.0)
+}
+
+/// One small swell of a shape whose state changed.
+fn pulse(v: Obj) needs { Raw } {
+    if reduced() { return }
+    let l = layer(v)
+    let size = Cocoa.bounds(v).size
+    let anchor = Cocoa.anchor(l)
+    let (dx, dy) = (size.width * (0.5 - anchor.x), size.height * (0.5 - anchor.y))
+    let still: f64 = 0.0
+    let full: f64 = 1.0
+    let swell: f64 = 1.25
+    for (path, key, a, b) in [
+        ("transform.scale", "scale", full, swell)
+        ("transform.translation.x", "scale-x", still, -0.25 * dx)
+        ("transform.translation.y", "scale-y", still, -0.25 * dy)
+    ] {
+        let animation = Cocoa.basic_animation(Cocoa.animation_class(), ns(path))
+        let numbers = Cocoa.number_class()
+        Cocoa.set_from(animation, Cocoa.number(numbers, a))
+        Cocoa.set_to(animation, Cocoa.number(numbers, b))
+        Cocoa.set_duration(animation, 0.125)
+        Cocoa.set_autoreverses(animation, true)
+        Cocoa.set_timing(animation, Cocoa.timing(Cocoa.timing_class(), ns("easeOut")))
+        start(l, animation, key, 0.0)
+    }
+    note("pulse", 0.25, 0.0)
+}
+
+/// Turns what `v` shows now into what it is about to show.
+fn crossfade(v: Obj, seconds: f64, kind: str) needs { Raw } {
+    let turn = Cocoa.transition(Cocoa.transition_class())
+    Cocoa.set_duration(turn, seconds)
+    start(layer(v), turn, "cross", 0.0)
+    note(kind, seconds, 0.0)
+}
+
+/// Draws a mark: `glyph` from nothing and, when an arc was turning there, `ring` from that arc
+/// to the whole circle. With no arc the ring is there already, so the spot is never empty.
+fn draw(v: Obj, ring: Obj, glyph: Obj, arc: f64) needs { Raw } {
+    if reduced() {
+        fade(v, 0.3, 1.0, 0.25, 0.0, "draw")
+        return
+    }
+    if arc < 1.0 { ease(ring, "strokeEnd", "stroke", arc, 1.0, 0.25, 0.0) }
+    ease(glyph, "strokeEnd", "stroke", 0.0, 1.0, 0.25, 0.0)
+    note("draw", 0.25, 0.0)
+}
+
+/// A line fills from its top, which in its parent is the higher end.
+fn fill_down(v: Obj, delay: f64) needs { Raw } {
+    if reduced() {
+        fade(v, 0.0, 1.0, 0.125, delay, "fill")
+        return
+    }
+    let l = layer(v)
+    let tall = Cocoa.bounds(v).size.height
+    let anchor = Cocoa.anchor(l)
+    ease(l, "transform.scale.y", "scale", 0.0, 1.0, 0.125, delay)
+    ease(l, "transform.translation.y", "scale-y", tall * (1.0 - anchor.y), 0.0, 0.125, delay)
+    note("fill", 0.125, delay)
+}
+
+// The arcs that turn while something works. None of them moves unless it can be seen.
+
+fn spinners() -> Obj needs { Raw } {
+    if hung(shared(), c"spinners") is .Some(list) { return list }
+    let list = new_list()
+    hang(shared(), c"spinners", list)
+    list
+}
+
+/// Sets every arc that can be seen turning, and stops the rest. With Reduce Motion it breathes.
+fn run_spinners() needs { Raw } {
+    let list = spinners()
+    let still = reduced()
+    for i in 0..Cocoa.count(list) {
+        let v = Cocoa.at(list, i)
+        let .Some(ring) = hung(v, c"ring") else { continue }
+        let visible = !Cocoa.hidden_or_under(v)
+            && (if Cocoa.window_if_any(v) is .Some(w) { Cocoa.is_visible(w) && Cocoa.occlusion(w) & 2 != 0 } else { false })
+        let (wanted, other) = if still { ("breathe", "spin") } else { ("spin", "breathe") }
+        Cocoa.remove_animation(ring, ns(other))
+        if !visible {
+            Cocoa.remove_animation(ring, ns(wanted))
+            continue
+        }
+        if moving(ring, wanted) { continue }
+        let turn = Cocoa.basic_animation(Cocoa.animation_class(), ns(if still { "opacity" } else { "transform.rotation.z" }))
+        let numbers = Cocoa.number_class()
+        Cocoa.set_from(turn, Cocoa.number(numbers, if still { 1.0 } else { 0.0 }))
+        Cocoa.set_to(turn, Cocoa.number(numbers, if still { 0.35 } else { -6.283185307179586 }))
+        Cocoa.set_duration(turn, if still { 0.8 } else { 0.9 })
+        Cocoa.set_autoreverses(turn, still)
+        Cocoa.set_repeats(turn, 1_000_000_000.0)
+        Cocoa.set_keep(turn, false)
+        Cocoa.add_animation(ring, turn, ns(wanted))
+    }
+}
+
+// What is taken away, once it has faded or slid out of sight.
+
+/// Does `what` ("remove" or "hide") to `v` in `seconds`.
+fn later(win: Obj, v: Obj, what: str, seconds: f64) needs { Raw } {
+    let list = hung(win, c"dying") ?? new_list()
+    hang(win, c"dying", list)
+    let due = std.perf.now_ns() + ((seconds * slowness() + 0.05) * 1_000_000_000.0).to_u64()
+    hang_str(v, c"due", "$due")
+    hang_str(v, c"then", what)
+    Cocoa.push(list, v)
+}
+
+fn finish_later(win: Obj) needs { Raw } {
+    let .Some(list) = hung(win, c"dying") else { return }
+    let now = std.perf.now_ns().to_i64()
+    let i: u64 = 0
+    while i < Cocoa.count(list) {
+        let v = Cocoa.at(list, i)
+        if number(hung_str(v, c"due")) > now { i += 1; continue }
+        let _ = auto(keep(v))
+        Cocoa.remove_at(list, i)
+        // Asked for again meanwhile: it stays.
+        match hung_str(v, c"then") {
+            "remove" => Cocoa.remove_from_superview(v)
+            "hide" => Cocoa.set_hidden(v, true)
+            _ => {}
+        }
+    }
+}
+
+// For tests.
+
+/// Turns Reduce Motion on or off, or, with another word, leaves it to the Mac.
+pub fn App.set_reduce_motion(_a: App, how: str) needs { Ui } {
+    objc.with_autorelease_pool() { hang_str(shared(), c"reduce", how) }
+}
+
+/// Makes every motion `times` longer.
+pub fn App.slow_motion(_a: App, times: str) needs { Ui } {
+    objc.with_autorelease_pool() { hang_str(shared(), c"slow", times) }
+}
+
+/// The motions started since the last call, one a line: what, milliseconds, milliseconds before.
+/// The first call starts the listening.
+pub fn App.motions(_a: App) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        let said = std.bytes.Bytes.new()
+        if hung(shared(), c"motions") is .Some(list) {
+            for i in 0..Cocoa.count(list) {
+                said.push_str(text_at(list, i))
+                said.push_byte(10)
+            }
+        }
+        hang(shared(), c"motions", new_list())
+        said.to_str() ?? ""
+    }
+}
+
+/// What is moving in the window now, as it is drawn: a line for each moving layer with its
+/// animations, opacity, distance from its place, scale, how much of a stroke is drawn and where
+/// its top or bottom edge is.
+pub fn Window.moving_now(w: Window) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        let said = std.bytes.Bytes.new()
+        if hung(w.win, c"root") is .Some(root) { walk(layer(root), mut said) }
+        said.to_str() ?? ""
+    }
+}
+
+fn walk(l: Obj, mut said: std.bytes.Bytes) needs { Raw } {
+    if Cocoa.animation_keys(l) is .Some(keys) && Cocoa.count(keys) > 0 {
+        for i in 0..Cocoa.count(keys) {
+            said.push_str(text_at(keys, i))
+            said.push_byte(44)
+        }
+        let at = Cocoa.presentation(l) ?? l
+        let hundredths = [seen(l, "opacity"), seen(l, "transform.translation.y"), seen(l, "transform.scale.x"), if Cocoa.is_a(l, Cocoa.shape_class()) { seen(l, "strokeEnd") } else { 1.0 }]
+        for v in hundredths { said.push_str(" ${(v * 100.0).to_i64()}") }
+        said.push_str(" y ${Cocoa.layer_frame(at).origin.y.to_i64()}\n")
+    }
+    let .Some(children) = Cocoa.sublayers(l) else { return }
+    for i in 0..Cocoa.count(children) { walk(Cocoa.at(children, i), mut said) }
+}

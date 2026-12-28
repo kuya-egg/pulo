@@ -1,0 +1,151 @@
+/// What the ⌘K palette offers and how it is searched. No AppKit: what works now is read off the
+/// screen, as the menus read it.
+namespace pulo_mac
+
+/// One thing the palette can do: a command, or, with `page`, a place to go.
+@derive(Eq) struct Entry {
+    title: str
+    /// The project of a workspace, or the thing a command is about.
+    detail: str = ""
+    symbol: str
+    shortcut: str = ""
+    id: i64 = 0
+    page: Page = .Nothing
+    status: str = ""
+}
+
+/// Whether a menu's command works now.
+fn command_can(can: Can, id: i64) -> bool {
+    match id {
+        NEW => can.create
+        OPEN => can.open
+        REVEAL => can.copy_path
+        COPY_PATH => can.copy_path
+        COPY_URL => can.copy_url
+        START => can.start
+        STOP => can.stop
+        RESTART => can.restart
+        RESET => can.reset
+        RESET_CODE => can.reset_code
+        REMOVE => can.remove
+        LOGS => can.logs
+        TRUST => can.trust
+        _ => true
+    }
+}
+
+fn offer(mut out: Vec<Entry>, can: Can, id: i64, title: str, symbol: str, shortcut: str) {
+    if command_can(can, id) { out.push(Entry { id: id, title: title.clone(), symbol: symbol.clone(), shortcut: shortcut.clone() }) }
+}
+
+/// Everything that can be done or gone to from this screen: what is about the page first, then the
+/// places, then what is always there.
+fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let can = s.can
+    if s.link is .Down { out.push(Entry { id: RETRY, title: "Retry", symbol: "arrow.clockwise" }) }
+    offer(mut out, can, TRUST, "Trust Commands", "lock.shield", "")
+    offer(mut out, can, OPEN, "Open App", "arrow.up.right.square", "⌘↩")
+    offer(mut out, can, START, "Start", "play", "")
+    offer(mut out, can, STOP, "Stop", "stop", "")
+    offer(mut out, can, RESTART, "Restart…", "arrow.clockwise", "")
+    offer(mut out, can, RESET, "Reset Data", "arrow.counterclockwise", "⌘R")
+    offer(mut out, can, LOGS, if s.logs_shown { "Hide Logs" } else { "Show Logs" }, "text.alignleft", "⌘L")
+    offer(mut out, can, NEW, "New Workspace…", "plus", "⌘N")
+    offer(mut out, can, REVEAL, "Show in Finder", "folder", "")
+    offer(mut out, can, COPY_PATH, "Copy Path", "doc.on.doc", "")
+    offer(mut out, can, COPY_URL, "Copy Connection String", "link", "")
+    offer(mut out, can, RESET_CODE, "Reset Data and Code…", "arrow.counterclockwise", "")
+    offer(mut out, can, REMOVE, "Remove…", "trash", "⌘⌫")
+    // The buttons of the page's rows, under the same conditions as they are shown.
+    for i in 0..s.apps.len() {
+        let a = s.apps[i].clone()
+        if a.status == "ready" || a.status == "unhealthy" { out.push(Entry { id: OPEN_APP + i.to_i64(), title: "Open ${a.name}", symbol: "arrow.up.right.square" }) }
+        if can.restart { out.push(Entry { id: RESTART_APP + i.to_i64(), title: "Restart ${a.name}", symbol: "arrow.clockwise" }) }
+    }
+    for i in 0..s.services.len() {
+        let x = s.services[i].clone()
+        if can.copy_url { out.push(Entry { id: COPY_SERVICE + i.to_i64(), title: "Copy ${x.name} connection string", symbol: "link" }) }
+        if can.restart { out.push(Entry { id: RESTART_SERVICE + i.to_i64(), title: "Restart ${x.name}", symbol: "arrow.clockwise" }) }
+    }
+    for i in 0..s.programs.len() {
+        let x = s.programs[i].clone()
+        if can.stop_program && x.status == "running" { out.push(Entry { id: STOP_PROGRAM + i.to_i64(), title: "Stop ${x.note}", symbol: "stop" }) }
+    }
+    let project = ""
+    for r in s.rows {
+        if r.page is .Project { project = r.title.clone() }
+        let detail = if r.page is .Workspace { project.clone() } else if r.page is .Project { "Project" } else { "" }
+        out.push(Entry { page: r.page, title: r.title.clone(), detail: move detail, symbol: r.symbol.clone(), status: r.status.clone() })
+    }
+    out.push(Entry { id: ADD, title: "Add Project…", symbol: "folder.badge.plus", shortcut: "⌘O" })
+    out.push(Entry { id: SIDEBAR, title: if sidebar { "Hide Sidebar" } else { "Show Sidebar" }, symbol: "sidebar.left", shortcut: "⌃⌘S" })
+    out
+}
+
+fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+/// Whether a word starts at `i`.
+fn starts_word(text: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let before = text.byte(i - 1)
+    before == 32 || before == 45 || before == 95 || before == 47 || before == 46
+}
+
+/// How well the letters of `query` (no spaces, lower case) stand in `text`, in order, starting at
+/// `from`: letters that follow one another and ones that start words count most.
+fn score_from(query: Vec<u8>, text: str, from: u64) -> Option<i64> {
+    let total: i64 = 0
+    let at = from
+    let last: u64 = 0
+    for q in 0..query.len() {
+        while at < text.len() && lower(text.byte(at)) != query[q] { at += 1 }
+        if at == text.len() { return .None }
+        total += 1
+        if starts_word(text, at) { total += 8 }
+        if q > 0 {
+            if at == last + 1 { total += 6 }
+            else { total -= std.num.min(at - last - 1, 5).to_i64() }
+        } else {
+            total -= std.num.min(at, 5).to_i64()
+        }
+        last = at
+        at += 1
+    }
+    .Some(total)
+}
+
+/// The best way `query` fits `text`, `.None` when it doesn't.
+fn score(query: str, text: str) -> Option<i64> {
+    let letters: Vec<u8> = []
+    for b in std.bytes.of_str(query) { if b != 32 { letters.push(lower(b)) } }
+    if letters.is_empty() { return .Some(0) }
+    let best: Option<i64> = .None
+    for from in 0..text.len() {
+        if lower(text.byte(from)) != letters[0] { continue }
+        if score_from(letters, text, from) is .Some(n) {
+            if best is .Some(b) && b >= n { continue }
+            best = .Some(n)
+        }
+    }
+    best
+}
+
+/// What matches `query`, best first; everything, as it was, when nothing is typed.
+fn search(all: Vec<Entry>, query: str) -> Vec<Entry> {
+    if query.trim().is_empty() { return all.clone() }
+    let found: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let e = all[i].clone()
+        // A shorter name is the likelier one; the detail counts, but for less.
+        let points: Option<i64> = match score(query, e.title) {
+            .Some(n) => .Some(n * 4 - std.num.min(e.title.len(), 40).to_i64() / 4)
+            .None => match score(query, "${e.title} ${e.detail}") { .Some(n) => .Some(n - 20), .None => .None }
+        }
+        if points is .Some(n) { found.push((-n, i)) }
+    }
+    found.sort_by_key { x => x }
+    let out: Vec<Entry> = []
+    for (_, i) in found { out.push(all[i].clone()) }
+    out
+}

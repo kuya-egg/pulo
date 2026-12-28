@@ -1,9 +1,9 @@
-/// Questions, small forms and the folder panel, as sheets on the window. None of them waits:
-/// the answer arrives as an `Answered` event.
+/// Questions and small forms, as a card over the dimmed window, and the Mac's folder panel as a
+/// sheet. None of them waits: the answer arrives as an `Answered` event.
 namespace appkit
 
-/// One button of a sheet. The first that is neither destructive nor the cancel one answers
-/// Return; the cancel one answers Escape.
+/// One button of a dialog. The first that is neither destructive nor the cancel one is filled white
+/// and answers Return; the cancel one answers Escape. Escape also answers a dialog with one button.
 pub struct Choice {
     title: str,
     destructive: bool = false,
@@ -18,32 +18,79 @@ pub struct Field {
     options: Vec<str> = [],
 }
 
-fn new_alert(title: str, text: str) -> Obj needs { Raw } {
-    let alert = make(Cocoa.alert_class())
-    Cocoa.set_message(alert, ns(title))
-    Cocoa.set_informative(alert, ns(text))
-    alert
+/// The text of a dialog, which scrolls when it is longer than this.
+const TALLEST: f64 = 200.0
+
+fn words(text: str) -> Obj needs { Raw } {
+    let scroll = make(Cocoa.scroll_class())
+    quiet_scroll(scroll)
+    let page = make(flipped_class())
+    manual(page)
+    Cocoa.set_document(scroll, page)
+    let clip = Cocoa.content_view(scroll)
+    span(page, clip)
+    pin(Cocoa.top(page), Cocoa.top(clip), 0.0)
+    let field = paragraph(text, .Regular, 13.0, SECONDARY)
+    manual(field)
+    Cocoa.add_subview(page, field)
+    cover(field, page)
+    let high = Cocoa.equal(Cocoa.height(scroll), Cocoa.height(page), 0.0)
+    Cocoa.set_priority(high, 700.0)
+    Cocoa.set_active(high, true)
+    Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.height(scroll), TALLEST), true)
+    scroll
 }
 
-/// Adds the buttons and the accessory view, and puts the sheet on the window.
-fn present(w: Window, sheet: i64, alert: Obj, choices: [Choice], fields: Obj) needs { Raw } {
-    let buttons = new_list()
-    for i in 0..choices.len() {
-        let button = Cocoa.add_alert_button(alert, ns(choices[i].title))
-        Cocoa.push(buttons, button)
+/// Puts the card on the window. `fields` are its inputs, `extra` what stands between the text and
+/// the buttons.
+fn present(w: Window, sheet: i64, title: str, text: str, extra: Option<Obj>, choices: [Choice], fields: Obj) needs { Raw } {
+    let .Some(root) = hung(w.win, c"root") else { return }
+    // Tab goes round the dialog only, in the order set below.
+    Cocoa.set_recalculates_keys(w.win, false)
+    let shade = auto(Cocoa.init_frame(Cocoa.alloc(shade_class()), zero_rect()))
+    surface(shade, color(BLACK, 0.55), 0.0)
+    manual(shade)
+    Cocoa.add_subview(root, shade)
+    cover(shade, root)
+
+    let card = filled(CARD, 12.0)
+    edge(card, color(WHITE, LINE_STRONG))
+    manual(card)
+    Cocoa.add_subview(shade, card)
+    pin(Cocoa.center_x(card), Cocoa.center_x(shade), 0.0)
+    pin(Cocoa.center_y(card), Cocoa.center_y(shade), -24.0)
+    pin_size(Cocoa.width(card), 420.0)
+    let stack = column_stack(8.0)
+    manual(stack)
+    Cocoa.add_subview(card, stack)
+    pin(Cocoa.leading(stack), Cocoa.leading(card), 20.0)
+    pin(Cocoa.trailing(stack), Cocoa.trailing(card), -20.0)
+    pin(Cocoa.top(stack), Cocoa.top(card), 20.0)
+    pin(Cocoa.bottom(stack), Cocoa.bottom(card), -16.0)
+
+    let heading = paragraph(title, .Semibold, 15.0, TEXT)
+    Cocoa.add_arranged(stack, heading)
+    pin(Cocoa.width(heading), Cocoa.width(stack), 0.0)
+    if !text.is_empty() {
+        let body = words(text)
+        Cocoa.add_arranged(stack, body)
+        pin(Cocoa.width(body), Cocoa.width(stack), 0.0)
     }
-    // Lay out first: AppKit assigns its own keys then, which the loop below replaces.
-    Cocoa.layout_alert(alert)
+    if extra is .Some(v) {
+        Cocoa.add_arranged(stack, v)
+        pin(Cocoa.width(v), Cocoa.width(stack), 0.0)
+    }
+
+    let row = row_stack(10)
+    Cocoa.set_spacing(row, 8.0)
+    // 24 between what is asked and the answers.
+    let last = Cocoa.arranged(stack)
+    Cocoa.set_spacing_after(stack, 24.0, Cocoa.at(last, Cocoa.count(last) - 1))
+    Cocoa.add_arranged(row, slack())
+    let buttons = new_list()
     let returns = false
     for i in 0..choices.len() {
-        let button = Cocoa.at(buttons, i)
         let choice = choices[i]
-        Cocoa.set_tag(button, i.to_i64())
-        Cocoa.set_target(button, .Some(w.me))
-        Cocoa.set_action(button, sel(c"answer:"))
-        hang_str(button, c"sheet", "$sheet")
-        hang(button, c"fields", fields)
-        if choice.destructive { Cocoa.set_destructive(button, true) }
         let key = if choice.cancel && choices.len() > 1 {
             "\u{1b}"
         } else if !returns && (!choice.destructive && !choice.cancel || choices.len() == 1) {
@@ -52,31 +99,92 @@ fn present(w: Window, sheet: i64, alert: Obj, choices: [Choice], fields: Obj) ne
         } else {
             ""
         }
+        let button = new_button(w.me, if choice.destructive { "danger" } else if key == "\r" { "primary" } else { "secondary" })
+        Cocoa.set_tag(button, i.to_i64())
+        Cocoa.set_action(button, sel(c"answer:"))
+        label_button(button, choice.title, "", choice.title)
+        if choice.destructive { Cocoa.set_destructive(button, true) }
+        hang_str(button, c"sheet", "$sheet")
+        hang(button, c"fields", fields)
         Cocoa.set_key(button, ns(key))
+        Cocoa.push(buttons, button)
     }
-    let open = hung(w.win, c"alerts") ?? new_list()
-    Cocoa.push(open, alert)
-    hang(w.win, c"alerts", open)
-    hang(Cocoa.window_of(Cocoa.at(buttons, 0)), c"buttons", buttons)
-    hang(Cocoa.window_of(Cocoa.at(buttons, 0)), c"fields", fields)
-    Cocoa.begin_sheet(alert, w.win, .None)
+    // As on a Mac: the first choice furthest to the right.
+    for i in 0..choices.len() { Cocoa.add_arranged(row, Cocoa.at(buttons, choices.len() - 1 - i)) }
+    Cocoa.add_arranged(stack, row)
+    pin(Cocoa.width(row), Cocoa.width(stack), 0.0)
+
+    hang(shade, c"buttons", buttons)
+    hang(shade, c"fields", fields)
+    hang(w.win, c"dialog", shade)
+    // What is behind can't be reached: not by the pointer, the keyboard or VoiceOver.
+    if hung(w.win, c"body") is .Some(behind) { Cocoa.set_accessibility_hidden(behind, true) }
+    Cocoa.set_accessibility(card, ns(title))
+    hang(shade, c"card", card)
+    Cocoa.layout_now(shade)
+    fade(shade, 0.0, 1.0, 0.16, 0.0, "dialog-in")
+    scale(card, 0.98, 1.0, 0.16, "dialog-in", false)
+    if Cocoa.first_responder(w.win) is .Some(before) { hang(shade, c"focus", before) }
+    let n = Cocoa.count(fields)
+    let round: Vec<Obj> = []
+    for i in 0..n { round.push(Cocoa.at(fields, i)) }
+    for i in 0..choices.len() { round.push(Cocoa.at(buttons, choices.len() - 1 - i)) }
+    for i in 0..round.len() { Cocoa.set_next_key(round[i], round[(i + 1) % round.len()]) }
+    if n > 0 {
+        Cocoa.layout_now(shade)
+        // Typing starts in the first field one can type in.
+        let start = Cocoa.at(fields, 0)
+        for i in 0..n {
+            if !Cocoa.is_a(Cocoa.at(fields, i), Cocoa.popup_class()) { start = Cocoa.at(fields, i); break }
+        }
+        let _ = Cocoa.make_first_responder(w.win, start)
+    } else {
+        if !round.is_empty() { Cocoa.set_next_key(shade, round[0]) }
+        let _ = Cocoa.make_first_responder(w.win, shade)
+    }
+}
+
+/// Takes the card away and gives the keyboard back to what had it.
+fn dismiss(win: Obj) needs { Raw } {
+    let .Some(shade) = hung(win, c"dialog") else { return }
+    let _ = auto(keep(shade))
+    unhang(win, c"dialog")
+    if hung(win, c"body") is .Some(behind) { Cocoa.set_accessibility_hidden(behind, false) }
+    let before = hung(shade, c"focus")
+    // It is gone at once for the pointer, the keyboard and VoiceOver; only its picture lingers.
+    hang_str(shade, c"gone", "1")
+    Cocoa.set_accessibility_hidden(shade, true)
+    if hung(shade, c"buttons") is .Some(buttons) {
+        for i in 0..Cocoa.count(buttons) { Cocoa.set_key(Cocoa.at(buttons, i), ns("")) }
+    }
+    Cocoa.set_alpha(shade, 0.0)
+    fade(shade, 1.0, 0.0, 0.11, 0.0, "dialog-out")
+    if hung(shade, c"card") is .Some(card) { scale(card, 1.0, 0.98, 0.11, "dialog-out", true) }
+    later(win, shade, "remove", 0.11)
+    if before is .Some(v) { let _ = Cocoa.make_first_responder(win, v) }
+    Cocoa.set_recalculates_keys(win, true)
+    Cocoa.recalculate_keys(win)
 }
 
 /// A question with up to three buttons.
 pub fn Window.ask(w: Window, sheet: i64, title: str, text: str, choices: [Choice]) needs { Ui } {
-    objc.with_autorelease_pool() { present(w, sheet, new_alert(title, text), choices, new_list()) }
+    objc.with_autorelease_pool() { present(w, sheet, title, text, .None, choices, new_list()) }
 }
 
 /// A question with a box of monospaced text that scrolls.
 pub fn Window.ask_text(w: Window, sheet: i64, title: str, text: str, body: str, choices: [Choice]) needs { Ui } {
     objc.with_autorelease_pool() {
-        let alert = new_alert(title, text)
+        let box = filled(DRAWER, 6.0)
+        edge(box, color(WHITE, LINE))
+        manual(box)
+        pin_size(Cocoa.height(box), 180.0)
         let scroll = mono_text()
-        Cocoa.set_frame(scroll, objc.CgRect.new(0.0, 0.0, 440.0, 180.0))
+        manual(scroll)
+        Cocoa.add_subview(box, scroll)
+        cover(scroll, box)
         Cocoa.set_text(Cocoa.document(scroll), ns(body))
         style_mono(Cocoa.document(scroll))
-        Cocoa.set_accessory(alert, scroll)
-        present(w, sheet, alert, choices, new_list())
+        present(w, sheet, title, text, .Some(box), choices, new_list())
         // Reading starts at the top; AppKit left the box somewhere in the middle.
         Cocoa.scroll_to_start(Cocoa.document(scroll), .None)
     }
@@ -85,53 +193,82 @@ pub fn Window.ask_text(w: Window, sheet: i64, title: str, text: str, body: str, 
 /// A question with fields; the answer's texts are theirs, in order.
 pub fn Window.ask_form(w: Window, sheet: i64, title: str, text: str, fields: [Field], choices: [Choice]) needs { Ui } {
     objc.with_autorelease_pool() {
-        let alert = new_alert(title, text)
-        let rows = fields.len().to_f64()
-        let box = plain_view()
-        Cocoa.set_frame(box, objc.CgRect.new(0.0, 0.0, 380.0, rows * 32.0))
+        let rows = column_stack(12.0)
+        Cocoa.set_insets(rows, objc.CgRect.new(8.0, 0.0, 0.0, 0.0))
         let inputs = new_list()
         for i in 0..fields.len() {
-            // Frames count from the bottom.
-            let y = (rows - 1.0 - i.to_f64()) * 32.0 + 4.0
-            let name = Cocoa.label(Cocoa.field_class(), ns(fields[i].label))
-            Cocoa.set_text_alignment(name, 2)
-            Cocoa.set_line_break(name, 4)
-            Cocoa.set_tooltip(name, ns(fields[i].label))
-            Cocoa.set_frame(name, objc.CgRect.new(0.0, y + 3.0, 120.0, 18.0))
-            Cocoa.add_subview(box, name)
-            let frame = objc.CgRect.new(128.0, y, 250.0, 24.0)
+            let column = column_stack(6.0)
+            let name = caption(fields[i].label, .Medium, 12.0, SECONDARY)
+            Cocoa.add_arranged(column, name)
+            let box = filled(WINDOW, 6.0)
+            edge(box, color(WHITE, LINE))
+            manual(box)
+            pin_size(Cocoa.height(box), 32.0)
+            Cocoa.add_arranged(column, box)
+            pin(Cocoa.width(box), Cocoa.width(column), 0.0)
             let input = if fields[i].options.is_empty() {
-                let input = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), frame))
+                let input = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+                Cocoa.set_bezeled(input, false)
+                Cocoa.set_draws_background(input, false)
+                Cocoa.set_focus_ring(input, 1)
+                Cocoa.set_font(input, font(.Regular, 13.0))
+                Cocoa.set_text_color(input, solid(TEXT))
                 Cocoa.set_string_value(input, ns(fields[i].value))
-                Cocoa.set_placeholder(input, ns(fields[i].placeholder))
+                Cocoa.set_placeholder_text(Cocoa.cell_of(input), styled(fields[i].placeholder, font(.Regular, 13.0), solid(FAINT), 0.0, 0))
+                Cocoa.set_single_line(Cocoa.cell_of(input), true)
+                hang(input, c"box", box)
                 input
             } else {
-                let input = auto(Cocoa.init_popup(Cocoa.alloc(Cocoa.popup_class()), frame, false))
+                let input = auto(Cocoa.init_popup(Cocoa.alloc(Cocoa.popup_class()), zero_rect(), false))
+                Cocoa.set_bordered(input, false)
+                Cocoa.set_font(input, font(.Regular, 13.0))
                 fill_popup(input, fields[i].options.view_of())
                 for o in 0..fields[i].options.len() {
                     if fields[i].options[o] == fields[i].value { Cocoa.select_item(input, o.to_i64()) }
                 }
+                Cocoa.set_focus_ring(input, 1)
+                hang(input, c"box", box)
                 input
             }
-            Cocoa.set_accessibility(input, ns(fields[i].label))
+            manual(input)
             Cocoa.add_subview(box, input)
-            if i > 0 { Cocoa.set_next_key(Cocoa.at(inputs, i - 1), input) }
+            pin(Cocoa.leading(input), Cocoa.leading(box), if fields[i].options.is_empty() { 8.0 } else { 4.0 })
+            pin(Cocoa.trailing(input), Cocoa.trailing(box), -6.0)
+            pin(Cocoa.center_y(input), Cocoa.center_y(box), 0.0)
+            Cocoa.set_accessibility(input, ns(fields[i].label))
+            Cocoa.add_arranged(rows, column)
+            pin(Cocoa.width(column), Cocoa.width(rows), 0.0)
             Cocoa.push(inputs, input)
         }
-        Cocoa.set_accessory(alert, box)
-        present(w, sheet, alert, choices, inputs)
-        if !fields.is_empty() {
-            let panel = Cocoa.window_of(box)
-            Cocoa.set_first_responder(panel, Cocoa.at(inputs, 0))
-            let _ = Cocoa.make_first_responder(panel, Cocoa.at(inputs, 0))
+        present(w, sheet, title, text, .Some(rows), choices, inputs)
+    }
+}
+
+/// What the window needs looked at now and then; call once a turn of the loop. Arcs turn only
+/// while they can be seen, what has faded out is taken away, and the edge of the dialog's field
+/// that has the keyboard is lit.
+pub fn Window.tick(w: Window) needs { Ui } {
+    objc.with_autorelease_pool() {
+        run_spinners()
+        finish_later(w.win)
+        settle_window(w.win)
+        let .Some(shade) = hung(w.win, c"dialog") else { return }
+        let .Some(fields) = hung(shade, c"fields") else { return }
+        for i in 0..Cocoa.count(fields) {
+            let input = Cocoa.at(fields, i)
+            let .Some(box) = hung(input, c"box") else { continue }
+            let chosen = Cocoa.first_responder(w.win) is .Some(v) && same(v, input)
+            let strength = if chosen || Cocoa.current_editor(input) is .Some(_) { "0.35" } else { "0.08" }
+            if hung_str(box, c"edge") == strength { continue }
+            hang_str(box, c"edge", strength)
+            edge(box, color(WHITE, if strength == "0.08" { LINE } else { 0.35 }))
         }
     }
 }
 
-/// The person pressed a button of a sheet.
+/// The person pressed a button of a dialog.
 fn answered(me: Obj, button: Obj) needs { Raw } {
     let panel = Cocoa.window_of(button)
-    let .Some(parent) = Cocoa.sheet_parent(panel) else { return }
     let texts: Vec<str> = []
     if hung(button, c"fields") is .Some(fields) {
         for i in 0..Cocoa.count(fields) {
@@ -146,18 +283,15 @@ fn answered(me: Obj, button: Obj) needs { Raw } {
     let sheet = number(hung_str(button, c"sheet"))
     // The button stays alive until AppKit is done with this click.
     let _ = auto(keep(button))
-    Cocoa.end_sheet(parent, panel)
-    Cocoa.order_out(panel, .None)
-    if hung(parent, c"alerts") is .Some(open) {
-        for i in 0..Cocoa.count(open) {
-            if same(Cocoa.window_of_alert(Cocoa.at(open, i)), panel) {
-                let _ = auto(keep(Cocoa.at(open, i)))
-                Cocoa.remove_at(open, i)
-                break
-            }
-        }
-    }
-    emit(me, "answered", sheet, Cocoa.tag(button), texts.view_of())
+    let tag = Cocoa.tag(button)
+    dismiss(panel)
+    emit(me, "answered", sheet, tag, texts.view_of())
+}
+
+/// Escape with nothing else to take it: a dialog that only tells is closed.
+fn escaped(shade: Obj) needs { Raw } {
+    let .Some(buttons) = hung(shade, c"buttons") else { return }
+    if Cocoa.count(buttons) == 1 { Cocoa.perform_click(Cocoa.at(buttons, 0), .None) }
 }
 
 fn same(a: Obj, b: Obj) -> bool { a.raw == b.raw }
@@ -178,7 +312,7 @@ pub fn Window.choose_folder(w: Window, sheet: i64, prompt: str) needs { Ui } {
     }
 }
 
-/// A sheet ended. Alerts answer from their buttons; only the folder panel is told apart here.
+/// A sheet ended. Only the folder panel is one.
 fn panel_ended(me: Obj, window: Obj) needs { Raw } {
     let .Some(panel) = hung(window, c"panel") else { return }
     if Cocoa.is_visible(panel) { return }
@@ -192,15 +326,18 @@ fn panel_ended(me: Obj, window: Obj) needs { Raw } {
     }
 }
 
+/// Whether a dialog or the folder panel is up.
 pub fn Window.has_sheet(w: Window) -> bool needs { Ui } {
-    objc.with_autorelease_pool() { Cocoa.attached_sheet(w.win) is .Some(_) }
+    objc.with_autorelease_pool() { hung(w.win, c"dialog") is .Some(_) || Cocoa.attached_sheet(w.win) is .Some(_) }
 }
 
-/// The same as pressing the sheet's button (on a folder panel, any button cancels: see `pick_folder`). For tests.
+/// The same as pressing the dialog's button (on a folder panel, any button cancels: see
+/// `pick_folder`). For tests.
 pub fn Window.answer(w: Window, button: u64) -> bool needs { Ui } {
     objc.with_autorelease_pool() {
-        let .Some(sheet) = Cocoa.attached_sheet(w.win) else { return false }
-        if hung(sheet, c"buttons") is .Some(buttons) && button < Cocoa.count(buttons) {
+        if hung(w.win, c"dialog") is .Some(shade) {
+            let .Some(buttons) = hung(shade, c"buttons") else { return false }
+            if button >= Cocoa.count(buttons) { return false }
             Cocoa.perform_click(Cocoa.at(buttons, button), .None)
         } else if hung(w.win, c"panel") is .Some(panel) {
             Cocoa.cancel_panel(panel, .None)
@@ -223,11 +360,11 @@ pub fn Window.pick_folder(w: Window, path: str) -> bool needs { Ui } {
     }
 }
 
-/// The same as typing into the sheet's field. For tests.
+/// The same as typing into the dialog's field. For tests.
 pub fn Window.type_in(w: Window, field: u64, text: str) needs { Ui } {
     objc.with_autorelease_pool() {
-        let .Some(sheet) = Cocoa.attached_sheet(w.win) else { return }
-        if hung(sheet, c"fields") is .Some(fields) && field < Cocoa.count(fields) {
+        let .Some(shade) = hung(w.win, c"dialog") else { return }
+        if hung(shade, c"fields") is .Some(fields) && field < Cocoa.count(fields) {
             Cocoa.set_string_value(Cocoa.at(fields, field), ns(text))
         }
     }

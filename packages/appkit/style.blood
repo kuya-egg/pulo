@@ -1,0 +1,262 @@
+/// The look, in one place: the colours, the type, and the few pieces every part is made of.
+/// Dark only. The only colours are those of state; everything else is a shade of grey.
+namespace appkit
+
+const WINDOW: u64 = 0x08090A
+const SIDEBAR: u64 = 0x0B0C0E
+const CARD: u64 = 0x0F1012
+/// What floats above the rest: the palette.
+const RAISED: u64 = 0x16181B
+const DRAWER: u64 = 0x060708
+const WHITE: u64 = 0xFFFFFF
+const BLACK: u64 = 0x000000
+const TEXT: u64 = 0xF7F8F8
+const SECONDARY: u64 = 0x9BA0A8
+/// Large or decorative text only.
+const FAINT: u64 = 0x6B7079
+const GOOD: u64 = 0x3FB950
+const WARNING: u64 = 0xE5A00D
+const BAD: u64 = 0xF2555A
+/// Hairlines, as parts of white.
+const LINE: f64 = 0.08
+const LINE_STRONG: f64 = 0.14
+/// The selected row.
+const PICKED: f64 = 0.07
+
+@derive(Copy, Eq) enum Font { Regular, Medium, Semibold, Mono }
+
+fn color(hex: u64, alpha: f64) -> Obj needs { Raw } {
+    Cocoa.srgb(Cocoa.color_class(), (hex / 65536).to_f64() / 255.0, (hex / 256 % 256).to_f64() / 255.0, (hex % 256).to_f64() / 255.0, alpha)
+}
+
+fn solid(hex: u64) -> Obj needs { Raw } { color(hex, 1.0) }
+
+/// Geist, which the app brings with it; the system's own where it isn't there.
+fn font(kind: Font, size: f64) -> Obj needs { Raw } {
+    let (name, weight): (str, f64) = match kind {
+        .Regular => ("Geist-Regular", 0.0)
+        .Medium => ("Geist-Medium", 0.23)
+        .Semibold => ("Geist-SemiBold", 0.3)
+        .Mono => ("GeistMono-Regular", 0.0)
+    }
+    let c = Cocoa.font_class()
+    if Cocoa.named_font(c, ns(name), size) is .Some(f) { return f }
+    if kind == .Mono { Cocoa.mono_font(c, size, weight) } else { Cocoa.system_font(c, size, weight) }
+}
+
+/// What a run of text is drawn with. `kern` is the space between letters; `align` 0 left, 1 centre.
+fn attributes(face: Obj, ink: Obj, kern: f64, align: i64) -> Obj needs { Raw } {
+    let dict = new_dict()
+    Cocoa.put(dict, face, ns("NSFont"))
+    Cocoa.put(dict, ink, ns("NSColor"))
+    if kern != 0.0 { Cocoa.put(dict, Cocoa.number(Cocoa.number_class(), kern), ns("NSKern")) }
+    let paragraph = make(Cocoa.paragraph_class())
+    Cocoa.set_text_alignment(paragraph, align)
+    Cocoa.set_line_break(paragraph, 4)
+    Cocoa.put(dict, paragraph, ns("NSParagraphStyle"))
+    dict
+}
+
+fn styled(text: str, face: Obj, ink: Obj, kern: f64, align: i64) -> Obj needs { Raw } {
+    auto(Cocoa.init_attributed(Cocoa.alloc(Cocoa.attributed_class()), ns(text), attributes(face, ink, kern, align)))
+}
+
+/// Text that wraps, can be selected and copied, and takes its width from the window.
+fn paragraph(text: str, face: Font, size: f64, ink: u64) -> Obj needs { Raw } {
+    let field = Cocoa.wrapping_label(Cocoa.field_class(), ns(text))
+    Cocoa.set_font(field, font(face, size))
+    Cocoa.set_text_color(field, solid(ink))
+    Cocoa.set_resistance(field, 250.0, 0)
+    field
+}
+
+/// One line that is cut at the end when there is no room.
+fn caption(text: str, face: Font, size: f64, ink: u64) -> Obj needs { Raw } {
+    let field = Cocoa.label(Cocoa.field_class(), ns(text))
+    Cocoa.set_font(field, font(face, size))
+    Cocoa.set_text_color(field, solid(ink))
+    Cocoa.set_line_break(field, 4)
+    Cocoa.set_resistance(field, 250.0, 0)
+    field
+}
+
+fn layer(v: Obj) -> Obj needs { Raw } {
+    Cocoa.set_wants_layer(v, true)
+    Cocoa.layer(v)
+}
+
+/// Fills `v` and rounds its corners.
+fn surface(v: Obj, ink: Obj, radius: f64) needs { Raw } {
+    let l = layer(v)
+    Cocoa.set_background(l, Cocoa.cg(ink))
+    Cocoa.set_corner_radius(l, radius)
+}
+
+fn edge(v: Obj, ink: Obj) needs { Raw } {
+    let l = layer(v)
+    Cocoa.set_border_color(l, Cocoa.cg(ink))
+    Cocoa.set_border_width(l, 1.0)
+}
+
+fn filled(hex: u64, radius: f64) -> Obj needs { Raw } {
+    let v = plain_view()
+    surface(v, solid(hex), radius)
+    v
+}
+
+/// A hairline, horizontal or vertical; the caller gives it its length.
+fn hairline(vertical: bool) -> Obj needs { Raw } {
+    let v = plain_view()
+    surface(v, color(WHITE, LINE), 0.0)
+    manual(v)
+    pin_size(if vertical { Cocoa.width(v) } else { Cocoa.height(v) }, 1.0)
+    v
+}
+
+fn glyph(name: str, size: f64, weight: f64) -> Obj needs { Raw } {
+    let view = make(Cocoa.image_view_class())
+    Cocoa.set_symbol_configuration(view, Cocoa.symbol_size(Cocoa.symbol_config_class(), size, weight))
+    if symbol(name, "") is .Some(image) { Cocoa.set_image(view, .Some(image)) }
+    view
+}
+
+fn tint(picture: Obj, t: Tint) needs { Raw } {
+    Cocoa.set_tint(picture, .Some(solid(match t {
+        .Plain => SECONDARY
+        .Bright => TEXT
+        .Good => GOOD
+        .Warning => WARNING
+        .Bad => BAD
+        .Quiet => FAINT
+    })))
+}
+
+const SPINNER: f64 = 14.0
+/// How wide the arc's circle is, and how much of it the arc covers. A step's ring is the same one.
+const ARC_WIDE: f64 = 11.0
+const ARC: f64 = 0.7
+
+/// The one sign that something is working: a thin arc that turns.
+fn spinner() -> Obj needs { Raw } {
+    let v = plain_view()
+    manual(v)
+    pin_size(Cocoa.width(v), SPINNER)
+    pin_size(Cocoa.height(v), SPINNER)
+    let ring = make(Cocoa.shape_class())
+    Cocoa.set_frame(ring, objc.CgRect.new(0.0, 0.0, SPINNER, SPINNER))
+    let path = Cocoa.ellipse_path(objc.CgRect.new((SPINNER - ARC_WIDE) / 2.0, (SPINNER - ARC_WIDE) / 2.0, ARC_WIDE, ARC_WIDE), 0)
+    Cocoa.set_path(ring, path)
+    Cocoa.release_path(path)
+    Cocoa.set_fill(ring, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_stroke(ring, Cocoa.cg(solid(TEXT)))
+    Cocoa.set_line_width(ring, 1.5)
+    Cocoa.set_stroke_end(ring, ARC)
+    Cocoa.set_line_cap(ring, ns("round"))
+    Cocoa.set_scale(ring, 2.0)
+    Cocoa.add_sublayer(layer(v), ring)
+    hang(v, c"ring", ring)
+    // It turns once it can be seen.
+    Cocoa.push(spinners(), v)
+    // Said by VoiceOver as what it stands for.
+    Cocoa.set_accessibility(v, ns("Working"))
+    v
+}
+
+/// Gives a scroll view our own thin scrollers: a rounded thumb and no track.
+fn slim_scrollers(scroll: Obj, across: bool) needs { Raw } {
+    let c = scroller_class()
+    Cocoa.set_vertical_scroller(scroll, true)
+    Cocoa.set_scroller(scroll, auto(Cocoa.init_frame(Cocoa.alloc(c), objc.CgRect.new(0.0, 0.0, 12.0, 100.0))))
+    if across {
+        Cocoa.set_horizontal_scroller(scroll, true)
+        Cocoa.set_scroller_across(scroll, auto(Cocoa.init_frame(Cocoa.alloc(c), objc.CgRect.new(0.0, 0.0, 100.0, 12.0))))
+    }
+    Cocoa.set_autohides(scroll, true)
+    Cocoa.set_scroller_style(scroll, 1)
+}
+
+/// The thumb of a scroller, 6 points thick, in the middle of the room for it.
+fn draw_thumb(scroller: Obj) needs { Raw } {
+    let at = Cocoa.part_rect(scroller, 2)
+    let (w, h) = (at.size.width, at.size.height)
+    if w <= 0.0 || h <= 0.0 { return }
+    let all = Cocoa.bounds(scroller)
+    let thin = if all.size.width < all.size.height {
+        objc.CgRect.new(at.origin.x + (w - 6.0) / 2.0, at.origin.y, 6.0, h)
+    } else {
+        objc.CgRect.new(at.origin.x, at.origin.y + (h - 6.0) / 2.0, w, 6.0)
+    }
+    Cocoa.set_fill_now(color(WHITE, LINE_STRONG))
+    Cocoa.fill_path(Cocoa.rounded(Cocoa.path_class(), thin, 3.0, 3.0))
+}
+
+/// Tells `v`'s own class when the pointer comes and goes.
+fn follow_pointer(v: Obj) needs { Raw } {
+    // Entered and exited, while the app is in front, over whatever part of the view shows.
+    let area = auto(Cocoa.init_tracking(Cocoa.alloc(Cocoa.tracking_class()), zero_rect(), 0x241, v, .None))
+    Cocoa.add_tracking(v, area)
+}
+
+/// How high a button is.
+const BUTTON: f64 = 28.0
+
+/// A button of our own look. `look` is "primary" (white), "secondary" (a hairline), "ghost"
+/// (quiet until the pointer is on it) or "danger" (red, for what destroys).
+fn new_button(me: Obj, look: str) -> Obj needs { Raw } {
+    let button = auto(Cocoa.init_frame(Cocoa.alloc(button_class_of_ours()), zero_rect()))
+    Cocoa.set_button_type(button, 7)
+    Cocoa.set_bordered(button, false)
+    Cocoa.set_title(button, ns(""))
+    Cocoa.set_target(button, .Some(me))
+    Cocoa.set_action(button, sel(c"act:"))
+    manual(button)
+    pin_size(Cocoa.height(button), BUTTON)
+    let wide = Cocoa.fixed(Cocoa.width(button), BUTTON)
+    Cocoa.set_active(wide, true)
+    hang(button, c"wide", wide)
+    hang_str(button, c"look", look)
+    let _ = layer(button)
+    follow_pointer(button)
+    button
+}
+
+/// Puts the words or the symbol on a button and makes it as wide as they need.
+fn label_button(button: Obj, title: str, name: str, spoken: str) needs { Raw } {
+    hang_str(button, c"title", title)
+    let wide = if title.is_empty() {
+        Cocoa.set_image_position(button, 1)
+        if symbol(name, spoken) is .Some(image) { Cocoa.set_image(button, .Some(image)) }
+        BUTTON
+    } else {
+        Cocoa.set_image_position(button, 0)
+        Cocoa.set_attributed_title(button, styled(title, font(.Medium, 12.0), solid(TEXT), 0.0, 1))
+        Cocoa.intrinsic(button).width + 22.0
+    }
+    if hung(button, c"wide") is .Some(c) { Cocoa.set_constant(c, wide) }
+    Cocoa.set_accessibility(button, ns(spoken))
+    Cocoa.set_tooltip(button, ns(spoken))
+    paint(button, false)
+}
+
+fn paint(button: Obj, over: bool) needs { Raw } {
+    let look = hung_str(button, c"look")
+    let on = Cocoa.is_enabled(button)
+    let hot = over && on
+    let (back, line, ink) = match look {
+        "primary" => (solid(if hot { 0xDCDDE0 } else { TEXT }), color(WHITE, 0.0), solid(WINDOW))
+        "danger" => (color(BAD, if hot { 0.14 } else { 0.0 }), color(BAD, if hot { 0.6 } else { 0.35 }), solid(BAD))
+        "secondary" => (color(WHITE, if hot { 0.06 } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { LINE }), solid(TEXT))
+        _ => (color(WHITE, if hot { PICKED } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { 0.0 }), solid(if hot { TEXT } else { SECONDARY }))
+    }
+    surface(button, back, 6.0)
+    edge(button, line)
+    let title = hung_str(button, c"title")
+    if title.is_empty() { Cocoa.set_tint(button, .Some(ink)) }
+    else { Cocoa.set_attributed_title(button, styled(title, font(.Medium, 12.0), ink, 0.0, 1)) }
+    Cocoa.set_alpha(button, if on { 1.0 } else { 0.35 })
+}
+
+fn enable(button: Obj, on: bool) needs { Raw } {
+    Cocoa.set_enabled(button, on)
+    paint(button, false)
+}

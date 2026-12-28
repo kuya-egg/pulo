@@ -1,0 +1,427 @@
+/// What frames the content: the top of the sidebar, the header, a page's title over something
+/// that is not a form, and the head of the drawer.
+namespace appkit
+
+fn row_of(spacing: f64) -> Obj needs { Raw } {
+    let stack = make(Cocoa.stack_class())
+    // Fill the width; the usual way leaves the slack at the end.
+    Cocoa.set_distribution(stack, 0)
+    Cocoa.set_alignment(stack, 10)
+    Cocoa.set_spacing(stack, spacing)
+    manual(stack)
+    stack
+}
+
+/// Takes whatever room is left in a row.
+fn slack() -> Obj needs { Raw } {
+    let v = plain_view()
+    manual(v)
+    Cocoa.set_hugging(v, 1.0, 0)
+    let wide = Cocoa.fixed(Cocoa.width(v), 2000.0)
+    Cocoa.set_priority(wide, 50.0)
+    Cocoa.set_active(wide, true)
+    v
+}
+
+/// A name and its buttons at the top of the sidebar, under the window's own buttons.
+@derive(Copy)
+pub struct Brand {
+    priv box: Obj,
+}
+
+/// `search` is the wide button under the name, with its shortcut at the end.
+pub fn App.brand(a: App, title: str, buttons: [Button], search: Button, shortcut: str) -> Brand needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(auto(Cocoa.init_frame(Cocoa.alloc(drag_class()), zero_rect())))
+        pin_size(Cocoa.height(box), 112.0)
+        let row = row_of(2.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 18.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(box), -10.0)
+        pin(Cocoa.center_y(row), Cocoa.bottom(box), -60.0)
+        let name = caption(title, .Semibold, 15.0, TEXT)
+        Cocoa.add_arranged(row, name)
+        Cocoa.add_arranged(row, slack())
+        for b in buttons {
+            let button = new_button(a.me, "ghost")
+            label_button(button, b.title, b.symbol, b.label)
+            Cocoa.set_tag(button, b.id)
+            enable(button, b.enabled)
+            Cocoa.add_arranged(row, button)
+        }
+        let wide = new_button(a.me, "secondary")
+        Cocoa.set_tag(wide, search.id)
+        hang_str(wide, c"title", "")
+        Cocoa.set_image_position(wide, 0)
+        Cocoa.add_subview(box, wide)
+        // It fills the sidebar rather than being as wide as its words.
+        if hung(wide, c"wide") is .Some(own) { Cocoa.set_active(own, false) }
+        pin(Cocoa.leading(wide), Cocoa.leading(box), 10.0)
+        pin(Cocoa.trailing(wide), Cocoa.trailing(box), -10.0)
+        pin(Cocoa.bottom(wide), Cocoa.bottom(box), -8.0)
+        let glass = glyph("magnifyingglass", 11.0, 0.23)
+        tint(glass, .Plain)
+        let words = caption(search.title, .Regular, 12.0, SECONDARY)
+        let keys = caption(shortcut, .Regular, 12.0, FAINT)
+        for v in [glass, words, keys] {
+            manual(v)
+            Cocoa.add_subview(wide, v)
+            pin(Cocoa.center_y(v), Cocoa.center_y(wide), 0.0)
+        }
+        pin(Cocoa.leading(glass), Cocoa.leading(wide), 9.0)
+        pin(Cocoa.leading(words), Cocoa.leading(wide), 28.0)
+        pin(Cocoa.trailing(keys), Cocoa.trailing(wide), -9.0)
+        Cocoa.set_accessibility(wide, ns(search.label))
+        Cocoa.set_tooltip(wide, ns(search.label))
+        paint(wide, false)
+        Brand { box }
+    }
+}
+
+pub fn Brand.view(b: Brand) -> View { View { o: b.box } }
+
+pub fn Brand.set_enabled(b: Brand, id: i64, on: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.view_with_tag(b.box, id) is .Some(button) { enable(button, on) }
+    }
+}
+
+/// The same as clicking the button; false when it is missing or disabled. For tests.
+pub fn Brand.press(b: Brand, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { press(b.box, id) }
+}
+
+fn press(root: Obj, id: i64) -> bool needs { Raw } {
+    if Cocoa.view_with_tag(root, id) is .Some(button) && Cocoa.is_enabled(button) {
+        Cocoa.perform_click(button, .None)
+        true
+    } else {
+        false
+    }
+}
+
+/// What the header says: where one is, how it is doing, and what can be done.
+pub struct Heading {
+    /// The path to here, the last one being the page.
+    crumbs: Vec<str>,
+    /// The state's shape, a `BUSY` arc or "" for no state.
+    symbol: str = "",
+    tint: Tint = .Plain,
+    word: str = "",
+    /// Buttons before the path.
+    leading: Vec<Button> = [],
+    actions: Vec<Button> = [],
+}
+
+@derive(Copy)
+pub struct Header {
+    priv me: Obj,
+    priv box: Obj,
+}
+
+pub fn App.header(a: App) -> Header needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let row = row_of(8.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 20.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(box), -16.0)
+        pin(Cocoa.center_y(row), Cocoa.center_y(box), 0.0)
+        pin_size(Cocoa.height(row), BUTTON)
+
+        let before = row_of(2.0)
+        let parent = caption("", .Regular, 13.0, SECONDARY)
+        let slash = caption("/", .Regular, 13.0, FAINT)
+        let here = caption("", .Medium, 13.0, TEXT)
+        let mark = glyph("circle", 12.0, 0.23)
+        let wheel = spinner()
+        let word = caption("", .Regular, 12.0, SECONDARY)
+        let actions = row_of(8.0)
+        let more = new_button(a.me, "ghost")
+        label_button(more, "More", "", "More actions")
+        Cocoa.set_tag(more, -1)
+        Cocoa.set_action(more, sel(c"more:"))
+        Cocoa.set_hidden(more, true)
+        hang(actions, c"more", more)
+        // The path gives way first, then the word.
+        Cocoa.set_resistance(parent, 240.0, 0)
+        Cocoa.set_resistance(here, 260.0, 0)
+        Cocoa.set_resistance(word, 270.0, 0)
+        for v in [before, parent, slash, here, mark, wheel, word] { Cocoa.add_arranged(row, v) }
+        Cocoa.set_spacing_after(row, 12.0, here)
+        Cocoa.set_spacing_after(row, 6.0, mark)
+        Cocoa.set_spacing_after(row, 6.0, wheel)
+        Cocoa.add_arranged(row, slack())
+        Cocoa.add_arranged(row, actions)
+        for v in [before, slash, mark, wheel, word, parent] { Cocoa.set_hidden(v, true) }
+
+        hang(box, c"before", before)
+        hang(box, c"parent", parent)
+        hang(box, c"slash", slash)
+        hang(box, c"here", here)
+        hang(box, c"mark", mark)
+        hang(box, c"wheel", wheel)
+        hang(box, c"word", word)
+        hang(box, c"actions", actions)
+        hang(box, c"made", new_dict())
+        Header { me: a.me, box }
+    }
+}
+
+pub fn Header.view(h: Header) -> View { View { o: h.box } }
+
+fn say_in(box: Obj, key: std.ffi.CStr, text: str) needs { Raw } {
+    let .Some(field) = hung(box, key) else { return }
+    put_text(field, text)
+    Cocoa.set_tooltip(field, ns(text))
+    Cocoa.set_hidden(field, text.is_empty())
+}
+
+/// Puts `buttons` in a row of the header. A button once made is kept and used again.
+fn fill_buttons(h: Header, row: Obj, buttons: Vec<Button>) needs { Raw } {
+    let made = hung(h.box, c"made") ?? new_dict()
+    let wanted: Vec<Obj> = []
+    // The button that holds what there is no room for stands before the rest.
+    if hung(row, c"more") is .Some(more) { wanted.push(more) }
+    for b in buttons {
+        let look = if b.primary { "primary" } else if b.minor || b.title.is_empty() { "ghost" } else { "secondary" }
+        let key = ns("${b.id} $look ${b.title} ${b.symbol}")
+        let spoken = if b.label.is_empty() { b.title.clone() } else { b.label.clone() }
+        let button = if Cocoa.lookup(made, key) is .Some(v) { v } else {
+            let v = new_button(h.me, look)
+            label_button(v, b.title, b.symbol, spoken)
+            Cocoa.set_tag(v, b.id)
+            hang_str(v, c"spoken", spoken)
+            if b.minor { hang_str(v, c"minor", "1") }
+            Cocoa.put(made, v, key)
+            v
+        }
+        // What it does may be said otherwise now, as Show Logs and Hide Logs are.
+        if hung_str(button, c"spoken") != spoken {
+            hang_str(button, c"spoken", spoken)
+            Cocoa.set_accessibility(button, ns(spoken))
+            Cocoa.set_tooltip(button, ns(spoken))
+        }
+        enable(button, b.enabled)
+        wanted.push(button)
+    }
+    let shown = Cocoa.arranged(row)
+    let as_before = Cocoa.count(shown) == wanted.len()
+    if as_before { for i in 0..wanted.len() { if !same(Cocoa.at(shown, i), wanted[i]) { as_before = false } } }
+    if as_before { return }
+    let old: Vec<Obj> = []
+    for i in 0..Cocoa.count(shown) { old.push(Cocoa.at(shown, i)) }
+    for v in old { Cocoa.remove_from_superview(v) }
+    for v in wanted { Cocoa.add_arranged(row, v) }
+}
+
+/// Shows `s`, changing only what differs.
+pub fn Header.set(h: Header, move s: Heading) needs { Ui } {
+    objc.with_autorelease_pool() {
+        // A state that changed where one is, not one seen on arriving somewhere else.
+        let place = std.text.join(s.crumbs.clone(), "\n")
+        let state = "${s.symbol} ${s.word}"
+        let changed = hung_str(h.box, c"place") == place && hung_str(h.box, c"state") != state
+        hang_str(h.box, c"place", place)
+        hang_str(h.box, c"state", state)
+        let n = s.crumbs.len()
+        let parent = if n > 1 { s.crumbs[n - 2].clone() } else { "" }
+        say_in(h.box, c"parent", parent)
+        if hung(h.box, c"slash") is .Some(v) { Cocoa.set_hidden(v, parent.is_empty()) }
+        say_in(h.box, c"here", if n > 0 { s.crumbs[n - 1].clone() } else { "" })
+        let busy = s.symbol == BUSY
+        if hung(h.box, c"wheel") is .Some(v) {
+            Cocoa.set_hidden(v, !busy)
+        }
+        if hung(h.box, c"mark") is .Some(v) {
+            Cocoa.set_hidden(v, busy || s.symbol.is_empty())
+            if !busy && symbol(s.symbol, "") is .Some(image) { Cocoa.set_image(v, .Some(image)) }
+            tint(v, s.tint)
+        }
+        say_in(h.box, c"word", s.word)
+        if changed && !s.symbol.is_empty() {
+            Cocoa.layout_now(h.box)
+            for key in [c"wheel", c"mark", c"word"] { if hung(h.box, key) is .Some(v) { crossfade(v, 0.15, "status") } }
+            if !busy && hung(h.box, c"mark") is .Some(v) { pulse(v) }
+        }
+        if hung(h.box, c"before") is .Some(row) {
+            Cocoa.set_hidden(row, s.leading.is_empty())
+            fill_buttons(h, row, s.leading.clone())
+        }
+        if hung(h.box, c"actions") is .Some(row) { fill_buttons(h, row, s.actions.clone()) }
+        fit_header(h.box)
+    }
+}
+
+/// The menu of what is behind the More button: the row's lesser buttons.
+fn more_menu(me: Obj, row: Obj) -> Obj needs { Raw } {
+    let menu = submenu_holder("")
+    Cocoa.set_autoenables(menu, false)
+    let buttons = Cocoa.arranged(row)
+    for i in 0..Cocoa.count(buttons) {
+        let button = Cocoa.at(buttons, i)
+        if hung(button, c"minor") is .None { continue }
+        let item = new_menu_item(hung_str(button, c"spoken"), .Some(sel(c"act:")), "")
+        Cocoa.set_target(item, .Some(me))
+        Cocoa.set_tag(item, Cocoa.tag(button))
+        Cocoa.set_enabled(item, Cocoa.is_enabled(button))
+        Cocoa.add_item(menu, item)
+    }
+    menu
+}
+
+/// Keeps every button's words whole: when they don't all fit, the lesser ones go behind More.
+fn fit_header(box: Obj) needs { Raw } {
+    let width = Cocoa.bounds(box).size.width
+    hang_str(box, c"width", "$width")
+    if width <= 0.0 { return }
+    let .Some(row) = hung(box, c"actions") else { return }
+    let .Some(more) = hung(row, c"more") else { return }
+    // What the path to here takes, with the room between its parts.
+    let need = 24.0
+    for key in [c"before", c"parent", c"slash", c"here", c"mark", c"wheel", c"word"] {
+        if hung(box, key) is .Some(v) && !Cocoa.is_hidden(v) { need = need + Cocoa.intrinsic(v).width + 8.0 }
+    }
+    let buttons = Cocoa.arranged(row)
+    let lesser = false
+    for i in 0..Cocoa.count(buttons) {
+        let button = Cocoa.at(buttons, i)
+        if same(button, more) { continue }
+        if hung(button, c"minor") is .Some(_) { lesser = true }
+        if hung(button, c"wide") is .Some(c) { need = need + Cocoa.constant(c) + 8.0 }
+    }
+    let crowded = lesser && need > width - 36.0
+    for i in 0..Cocoa.count(buttons) {
+        let button = Cocoa.at(buttons, i)
+        if same(button, more) { Cocoa.set_hidden(button, !crowded) }
+        else if hung(button, c"minor") is .Some(_) { Cocoa.set_hidden(button, crowded) }
+    }
+}
+
+/// The same as clicking the button, or choosing it from More when it is there; false when it is
+/// missing or disabled. For tests.
+pub fn Header.press(h: Header, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(row) = hung(h.box, c"actions") else { return false }
+        let buttons = Cocoa.arranged(row)
+        for i in 0..Cocoa.count(buttons) {
+            let button = Cocoa.at(buttons, i)
+            if Cocoa.tag(button) != id || !Cocoa.is_hidden(button) { continue }
+            let menu = more_menu(h.me, row)
+            if Cocoa.item_with_tag(menu, id) is .Some(item) && Cocoa.is_enabled(item) {
+                Cocoa.perform_item(menu, Cocoa.index_of_item(menu, item))
+                return true
+            }
+            return false
+        }
+        press(h.box, id)
+    }
+}
+
+/// Content that is not a form, under a page title of its own.
+@derive(Copy)
+pub struct Titled {
+    priv box: Obj,
+}
+
+pub fn App.titled(_a: App, inner: View) -> Titled needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let column = plain_view()
+        manual(column)
+        Cocoa.add_subview(box, column)
+        pin(Cocoa.top(column), Cocoa.top(box), 24.0)
+        pin(Cocoa.bottom(column), Cocoa.bottom(box), -16.0)
+        readable_width(column, box)
+        let title = page_title("")
+        let detail = paragraph("", .Regular, 12.0, SECONDARY)
+        for v in [title, detail, inner.o] {
+            manual(v)
+            Cocoa.add_subview(column, v)
+        }
+        for v in [title, detail] { span(v, column) }
+        pin(Cocoa.top(title), Cocoa.top(column), 0.0)
+        pin(Cocoa.top(detail), Cocoa.bottom(title), 4.0)
+        pin(Cocoa.top(inner.o), Cocoa.bottom(detail), 20.0)
+        // Its words start under the title's: a table keeps a margin of its own.
+        pin(Cocoa.leading(inner.o), Cocoa.leading(column), -6.0)
+        pin(Cocoa.trailing(inner.o), Cocoa.trailing(column), 8.0)
+        pin(Cocoa.bottom(inner.o), Cocoa.bottom(column), 0.0)
+        hang(box, c"title", title)
+        hang(box, c"detail", detail)
+        hang(box, c"inner", inner.o)
+        Titled { box }
+    }
+}
+
+pub fn Titled.view(t: Titled) -> View { View { o: t.box } }
+
+/// The page is another one: its parts come in.
+pub fn Titled.turn(t: Titled) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.layout_now(t.box)
+        if hung(t.box, c"title") is .Some(f) { enter(f, 0.0) }
+        if hung(t.box, c"detail") is .Some(f) { enter(f, 0.0) }
+        if hung(t.box, c"inner") is .Some(v) { enter(v, STAGGER) }
+    }
+}
+
+pub fn Titled.set(t: Titled, title: str, detail: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(t.box, c"title") is .Some(f) { put_title(f, title) }
+        if hung(t.box, c"detail") is .Some(f) { put_text(f, detail) }
+    }
+}
+
+/// Up to 860 wide, with at least 32 at each side, in the middle of `page`.
+fn readable_width(column: Obj, page: Obj) needs { Raw } {
+    pin(Cocoa.center_x(column), Cocoa.center_x(page), 0.0)
+    Cocoa.set_active(Cocoa.at_most(Cocoa.width(column), Cocoa.width(page), -64.0), true)
+    Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.width(column), 860.0), true)
+    let wide = Cocoa.equal(Cocoa.width(column), Cocoa.width(page), -64.0)
+    Cocoa.set_priority(wide, 700.0)
+    Cocoa.set_active(wide, true)
+}
+
+fn page_title(text: str) -> Obj needs { Raw } {
+    let field = paragraph("", .Semibold, 22.0, TEXT)
+    put_title(field, text)
+    field
+}
+
+fn put_title(field: Obj, text: str) needs { Raw } {
+    if read(Cocoa.string_value(field)) == text { return }
+    Cocoa.set_attributed_value(field, styled(text, font(.Semibold, 22.0), solid(TEXT), -0.4, 0))
+}
+
+/// The drawer: a head with a name, the pop-up that picks and a button that closes, over the text.
+pub fn App.drawer(a: App, title: str, pick: Popup, body: LogView, close: Button) -> View needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let row = row_of(8.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 16.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(box), -10.0)
+        pin(Cocoa.top(row), Cocoa.top(box), 6.0)
+        pin_size(Cocoa.height(row), BUTTON)
+        Cocoa.add_arranged(row, caption(title, .Medium, 12.0, SECONDARY))
+        manual(pick.button)
+        Cocoa.set_resistance(pick.button, 260.0, 0)
+        Cocoa.add_arranged(row, pick.button)
+        Cocoa.add_arranged(row, slack())
+        let button = new_button(a.me, "ghost")
+        label_button(button, close.title, close.symbol, close.label)
+        Cocoa.set_tag(button, close.id)
+        Cocoa.add_arranged(row, button)
+        let line = hairline(false)
+        Cocoa.add_subview(box, line)
+        span(line, box)
+        pin(Cocoa.top(line), Cocoa.bottom(row), 6.0)
+        manual(body.scroll)
+        Cocoa.add_subview(box, body.scroll)
+        span(body.scroll, box)
+        pin(Cocoa.top(body.scroll), Cocoa.bottom(line), 0.0)
+        pin(Cocoa.bottom(body.scroll), Cocoa.bottom(box), 0.0)
+        View { o: box }
+    }
+}

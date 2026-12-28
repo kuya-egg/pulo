@@ -10,7 +10,9 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Pulo.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 cp apps/mac/Info.plist "$app/"
-# The icon and the accent colour. The person's own accent colour, if they picked one, wins.
+# The type, with its licence.
+cp -R apps/mac/Fonts "$app/Resources/Fonts"
+# The icon and the accent colour (a grey). The person's own accent colour, if they picked one, wins.
 xcrun actool apps/mac/Pulo.icon apps/mac/Assets.xcassets --compile "$app/Resources" --platform macosx \
   --minimum-deployment-target 15.0 --app-icon Pulo --accent-color AccentColor \
   --output-partial-info-plist "$work/partial.plist" --output-format human-readable-text --errors >"$work/actool.log" 2>&1 ||

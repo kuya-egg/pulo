@@ -1,6 +1,6 @@
-/// A scrolling column in the manner of System Settings: headings over rounded cards of rows, and
-/// one centred message for a page that has nothing yet. Every text wraps, so a narrow window makes
-/// it taller instead of cutting it off.
+/// A scrolling column: a page's title, section labels over rounded cards of rows, a run of steps,
+/// and one centred message for a page that has nothing yet. Every text wraps, so a narrow window
+/// makes it taller instead of cutting it off.
 namespace appkit
 
 /// A button in a row of a form. It sends `Command { id }`, with ids above 0.
@@ -11,38 +11,64 @@ pub struct Button {
     symbol: str = "",
     label: str = "",
     enabled: bool = true,
-    /// The one thing most likely wanted here: filled with the accent colour.
+    /// The one thing most likely wanted here: filled white.
     primary: bool = false,
+    /// One of the header's lesser ones: in the More menu when there is no room for its words.
+    minor: bool = false,
 }
 
-/// What a symbol's colour says. The colours are the system's, so they suit light, dark and
-/// increased contrast. Never the only sign: the symbol and the words say it too.
-@derive(Copy, Eq) pub enum Tint { Plain, Accent, Good, Warning, Bad, Quiet }
+/// What a symbol's colour says; `Bright` is for what is working. Never the only sign: the symbol
+/// and the words say it too.
+@derive(Copy, Eq) pub enum Tint { Plain, Bright, Good, Warning, Bad, Quiet }
 
 /// One row: a symbol, a title over a detail, something short at the end, then buttons.
 pub struct Line {
-    /// An SF Symbol, "" for none, or `BUSY` for a turning wheel.
+    /// An SF Symbol, "" for none, or `BUSY` for a turning arc.
     symbol: str = "",
     tint: Tint = .Plain,
+    /// The state the symbol stands for, said by VoiceOver.
+    spoken: str = "",
     title: str,
     detail: str = "",
     trailing: str = "",
-    /// A larger, bolder row for the message at the top of a page.
+    /// The message at the top of a page: more room, and its buttons drawn as buttons.
     strong: bool = false,
+    /// The title or the detail is an address, a path or a command: monospaced.
+    mono_title: bool = false,
+    mono_detail: bool = false,
+    /// The detail stands beside the title, at a column of its own, where there is room.
+    inline: bool = false,
     buttons: Vec<Button> = [],
 }
 
 pub const BUSY: str = "(busy)"
 
+/// One step of a run, with its mark and the line that joins it to the others.
+pub struct Step {
+    mark: Mark,
+    name: str,
+    detail: str = "",
+    took: str = "",
+    /// The step before is done, so the line down to this one is filled.
+    after: bool = false,
+    first: bool = false,
+    last: bool = false,
+}
+
+@derive(Copy, Eq) pub enum Mark { Waiting, Running, Done, Failed }
+
 pub enum FormItem {
+    /// The page's name, large, over a line about it.
+    Title { text: str, detail: str },
     Heading { text: str },
     /// A name, and at the other side a value that can be selected and copied.
-    Pair { name: str, value: str },
+    Pair { name: str, value: str, mono: bool, buttons: Vec<Button> },
     Row(Line),
+    Step(Step),
     Paragraph { text: str },
-    /// Rows on one rounded background, with lines between them.
+    /// Rows on one rounded background, with hairlines between them.
     Card(Vec<FormItem>),
-    /// A page with nothing on it yet: a large symbol, a title, a text and buttons, centred.
+    /// A page with nothing on it yet: a symbol, a title, a text and buttons, centred.
     Empty(Line),
 }
 
@@ -56,9 +82,7 @@ pub struct Form {
 pub fn App.form(a: App) -> Form needs { Ui } {
     objc.with_autorelease_pool() {
         let scroll = keep(make(Cocoa.scroll_class()))
-        Cocoa.set_vertical_scroller(scroll, true)
-        Cocoa.set_autohides(scroll, true)
-        Cocoa.set_draws_background(scroll, false)
+        quiet_scroll(scroll)
         // Flipped, so that the content starts at the top.
         let page = make(flipped_class())
         manual(page)
@@ -70,20 +94,21 @@ pub fn App.form(a: App) -> Form needs { Ui } {
         let stack = keep(column_stack(8.0))
         manual(stack)
         Cocoa.add_subview(page, stack)
-        // As wide as the window allows, but no wider than is easy to read across.
-        pin(Cocoa.center_x(stack), Cocoa.center_x(page), 0.0)
-        Cocoa.set_active(Cocoa.at_most(Cocoa.width(stack), Cocoa.width(page), -40.0), true)
-        Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.width(stack), 760.0), true)
-        let wide = Cocoa.equal(Cocoa.width(stack), Cocoa.width(page), -40.0)
-        Cocoa.set_priority(wide, 700.0)
-        Cocoa.set_active(wide, true)
-        pin(Cocoa.top(stack), Cocoa.top(page), 20.0)
-        pin(Cocoa.bottom(page), Cocoa.bottom(stack), 24.0)
+        readable_width(stack, page)
+        pin(Cocoa.top(stack), Cocoa.top(page), 24.0)
+        pin(Cocoa.bottom(page), Cocoa.bottom(stack), 32.0)
         Form { me: a.me, scroll, stack }
     }
 }
 
-pub fn Form.view(f: Form) -> View { View { o: f.scroll, fill: true } }
+pub fn Form.view(f: Form) -> View { View { o: f.scroll } }
+
+/// A scroll view with no frame or background of its own.
+fn quiet_scroll(scroll: Obj) needs { Raw } {
+    slim_scrollers(scroll, false)
+    Cocoa.set_draws_background(scroll, false)
+    Cocoa.set_auto_insets(scroll, false)
+}
 
 fn column_stack(spacing: f64) -> Obj needs { Raw } {
     let stack = make(Cocoa.stack_class())
@@ -98,28 +123,24 @@ fn row_stack(alignment: i64) -> Obj needs { Raw } {
     // Fill the width; the usual way leaves the slack at the end.
     Cocoa.set_distribution(stack, 0)
     Cocoa.set_alignment(stack, alignment)
-    Cocoa.set_spacing(stack, 8.0)
+    Cocoa.set_spacing(stack, 12.0)
     stack
 }
-
-fn paragraph(text: str) -> Obj needs { Raw } {
-    let field = Cocoa.wrapping_label(Cocoa.field_class(), ns(text))
-    // Let the width come from the window, not from the longest line.
-    Cocoa.set_resistance(field, 250.0, 0)
-    field
-}
-
-fn secondary(field: Obj) needs { Raw } { Cocoa.set_text_color(field, Cocoa.secondary_color(Cocoa.color_class())) }
 
 /// Replaces the content, keeping the scroll position. Does nothing when it is the same.
 ///
 /// Rows are updated in place when the items are of the same kinds as before, and otherwise taken
 /// from those set aside earlier. That keeps a selection while values change, and it has to: AppKit
 /// (macOS 26 and 27) keeps a little memory for every text field ever made, even once freed.
-pub fn Form.set(f: Form, items: [FormItem]) needs { Ui } {
+pub fn Form.set(f: Form, items: [FormItem]) needs { Ui } { replace(f, items, false) }
+
+/// The same for another page: its parts come in, and nothing about them counts as a change.
+pub fn Form.turn(f: Form, items: [FormItem]) needs { Ui } { replace(f, items, true) }
+
+fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
     objc.with_autorelease_pool() {
         let whole = signature_of(items)
-        if hung(f.stack, c"signature") is .Some(_) && hung_str(f.stack, c"signature") == whole { return }
+        if !turned && hung(f.stack, c"signature") is .Some(_) && hung_str(f.stack, c"signature") == whole { return }
         hang_str(f.stack, c"signature", whole)
         let at = scroll_origin(f.scroll)
 
@@ -157,8 +178,99 @@ pub fn Form.set(f: Form, items: [FormItem]) needs { Ui } {
                 pin(Cocoa.width(row), Cocoa.width(f.stack), 0.0)
             }
         }
+        place_headings(f.stack)
         Cocoa.layout_now(f.scroll)
         scroll_back(f.scroll, at)
+        // What a page shows as it opens had already happened: a poll that follows at once only fills
+        // that in.
+        if turned { hang_str(f.stack, c"opened", "${std.perf.now_ns()}") }
+        let since = std.perf.now_ns().to_i64() - number(hung_str(f.stack, c"opened"))
+        move_changes(f.stack, items, !turned, since > 400_000_000)
+        if turned { come_in(f.stack) }
+    }
+}
+
+/// A label stands nearer to what it is about than to what came before, but for one that heads the
+/// page, which starts where the page does.
+fn place_headings(stack: Obj) needs { Raw } {
+    let shown = Cocoa.arranged(stack)
+    for i in 0..Cocoa.count(shown) {
+        let row = Cocoa.at(shown, i)
+        if hung_str(row, c"shape") != "h" { continue }
+        Cocoa.set_insets(row, objc.CgRect.new(if i == 0 { 0.0 } else { 16.0 }, 0.0, 0.0, 0.0))
+    }
+}
+
+/// A new page's parts come in one after another, a heading with what it heads.
+fn come_in(stack: Obj) needs { Raw } {
+    let shown = Cocoa.arranged(stack)
+    let group: u64 = 0
+    let headed = true
+    for i in 0..Cocoa.count(shown) {
+        let row = Cocoa.at(shown, i)
+        if !headed { group = std.num.min(group + 1, 5) }
+        let shape = hung_str(row, c"shape")
+        headed = shape == "h" || shape == "t"
+        enter(row, group.to_f64() * STAGGER)
+    }
+}
+
+/// Moves what changed since the last time: a state that is another now, a step that finished.
+/// With `live` off it only remembers, as for another page.
+fn move_changes(stack: Obj, items: [FormItem], live: bool, settled: bool) needs { Raw } {
+    let was = if live { hung(stack, c"was") ?? new_dict() } else { new_dict() }
+    let now = new_dict()
+    let shown = Cocoa.arranged(stack)
+    let finished = false
+    for i in 0..items.len() {
+        let row = Cocoa.at(shown, i)
+        if items[i] is .Card(inner) {
+            let .Some(parts) = hung(row, c"parts") else { continue }
+            for j in 0..inner.len() { move_change(Cocoa.at(parts, j), inner[j], was, now, settled, mut finished) }
+        } else {
+            move_change(row, items[i], was, now, settled, mut finished)
+        }
+    }
+    hang(stack, c"was", now)
+}
+
+fn move_change(row: Obj, item: FormItem, was: Obj, now: Obj, settled: bool, mut finished: bool) needs { Raw } {
+    let .Some(parts) = hung(row, c"parts") else { return }
+    match item {
+        .Row(line) => {
+            if line.spoken.is_empty() { return }
+            let (key, state) = ("line ${line.title}", "${line.symbol} ${line.spoken}")
+            Cocoa.put(now, ns(state), ns(key))
+            let before = entry(was, key)
+            if before.is_empty() || before == state { return }
+            crossfade(row, 0.15, "status")
+            pulse(Cocoa.at(parts, 0))
+        }
+        .Step(step) => {
+            let (key, state) = ("step ${step.name}", mark_word(step.mark))
+            Cocoa.put(now, ns(state), ns(key))
+            let before = entry(was, key)
+            if finished && step.after { fill_down(Cocoa.at(parts, 7), 0.125) }
+            finished = false
+            if !settled || before.is_empty() || before == state { return }
+            if step.mark == .Done || step.mark == .Failed {
+                let mark = Cocoa.at(parts, 2)
+                // The circle takes over from the arc where the arc is, and closes.
+                let turning = before == "Running" && hung(Cocoa.at(parts, 3), c"ring") is .Some(_)
+                if hung(mark, c"ring") is .Some(ring) && hung(mark, c"glyph") is .Some(tick) {
+                    if turning && hung(Cocoa.at(parts, 3), c"ring") is .Some(arc) {
+                        let angle = seen(arc, "transform.rotation.z")
+                        Cocoa.set_value(ring, Cocoa.number(Cocoa.number_class(), angle), ns("transform.rotation.z"))
+                    }
+                    draw(mark, ring, tick, if turning { ARC } else { 1.0 })
+                }
+            }
+            if step.mark == .Done {
+                finished = true
+                if !step.last { fill_down(Cocoa.at(parts, 8), 0.0) }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -179,9 +291,15 @@ fn style_of(b: Button) -> str needs { Raw } {
 /// Items with the same shape can show each other's content in the same views.
 fn shape_of(item: FormItem) -> str needs { Raw } {
     match item {
+        .Title { .. } => "t",
         .Heading { .. } => "h",
         .Paragraph { .. } => "p",
-        .Pair { .. } => "v",
+        .Pair { mono, buttons, .. } => {
+            let s = if mono { "vm" } else { "v" }
+            for b in buttons { s.push(style_of(b)) }
+            s
+        }
+        .Step(_) => "s",
         .Row(line) => line_shape("r", line),
         .Empty(line) => line_shape("e", line),
         .Card(rows) => {
@@ -197,11 +315,14 @@ fn line_shape(kind: str, line: Line) -> str needs { Raw } {
     let s = kind.clone()
     if line.symbol == BUSY { s.push("*") } else if symbol(line.symbol, "") is .Some(_) { s.push("!") }
     if !line.detail.is_empty() { s.push("d") }
-    if !line.trailing.is_empty() { s.push("t") }
+    if !line.trailing.is_empty() || !line.spoken.is_empty() { s.push("t") }
+    if line.inline { s.push("i") }
     if line.strong { s.push("s") }
+    if line.mono_title { s.push("m") }
+    if line.mono_detail { s.push("n") }
     for b in line.buttons {
         s.push(style_of(b))
-        // Colouring is not undone reliably, so a filled button is a kind of its own.
+        // A filled button is a kind of its own.
         if b.primary { s.push("+") }
     }
     s
@@ -211,19 +332,20 @@ fn line_shape(kind: str, line: Line) -> str needs { Raw } {
 fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
     let parts = new_list()
     let row = match item {
+        .Title { .. } => title_row(parts),
         .Heading { .. } => {
-            let field = paragraph("")
-            Cocoa.set_font(field, style_font("UICTFontTextStyleHeadline"))
+            let field = paragraph("", .Medium, 12.0, SECONDARY)
             Cocoa.push(parts, field)
-            // A little nearer to what it is about than to what came before.
-            padded(field, 10.0, 2.0, 0.0)
+            // Nearer to what it is about than to what came before.
+            padded(field, 0.0, 0.0, 0.0)
         }
         .Paragraph { .. } => {
-            let field = paragraph("")
+            let field = paragraph("", .Regular, 13.0, SECONDARY)
             Cocoa.push(parts, field)
             field
         }
-        .Pair { .. } => pair_row(parts),
+        .Pair { mono, buttons, .. } => pair_row(me, parts, mono, buttons),
+        .Step(_) => step_row(parts),
         .Row(line) => line_row(me, parts, line),
         .Card(rows) => card(me, parts, rows),
         .Empty(line) => empty_page(me, parts, line),
@@ -232,43 +354,56 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
     row
 }
 
-fn style_font(style: str) -> Obj needs { Raw } { Cocoa.text_style(Cocoa.font_class(), ns(style), new_dict()) }
+fn title_row(parts: Obj) -> Obj needs { Raw } {
+    let column = column_stack(4.0)
+    let title = page_title("")
+    let detail = paragraph("", .Regular, 12.0, SECONDARY)
+    Cocoa.add_arranged(column, title)
+    Cocoa.add_arranged(column, detail)
+    for v in [title, detail] {
+        pin(Cocoa.width(v), Cocoa.width(column), 0.0)
+        Cocoa.push(parts, v)
+    }
+    Cocoa.set_insets(column, objc.CgRect.new(0.0, 0.0, 12.0, 0.0))
+    column
+}
 
 /// `v` in a row of its own with room around it. AppKit's insets are top, left, bottom and right.
 fn padded(v: Obj, top: f64, bottom: f64, sides: f64) -> Obj needs { Raw } {
-    let around = row_stack(10)
+    // From the top: centred, the room above and below would be shared out.
+    let around = row_stack(3)
     Cocoa.set_insets(around, objc.CgRect.new(top, sides, bottom, sides))
     Cocoa.add_arranged(around, v)
     around
 }
 
-/// Rows on one background. Each is built like any other item and keeps its own parts.
+/// Rows on one card. Each is built like any other item and keeps its own parts.
 fn card(me: Obj, parts: Obj, rows: Vec<FormItem>) -> Obj needs { Raw } {
-    let back = make(Cocoa.box_class())
-    Cocoa.set_box_type(back, 4) // custom
-    Cocoa.set_title_position(back, 0)
-    Cocoa.set_border_width(back, 0.0)
-    Cocoa.set_corner_radius(back, 10.0)
-    Cocoa.set_fill(back, Cocoa.card_color(Cocoa.color_class()))
+    let back = plain_view()
+    surface(back, solid(CARD), 10.0)
+    edge(back, color(WHITE, LINE))
     let list = column_stack(0.0)
-    // Lines run to the right edge and start a little in, so rows and the headings line up.
-    Cocoa.set_alignment(list, 6)
     manual(list)
-    let inside = Cocoa.content_view(back)
-    Cocoa.add_subview(inside, list)
-    pin(Cocoa.leading(list), Cocoa.leading(back), 0.0)
-    pin(Cocoa.trailing(list), Cocoa.trailing(back), 0.0)
-    pin(Cocoa.top(list), Cocoa.top(back), 0.0)
-    pin(Cocoa.bottom(list), Cocoa.bottom(back), 0.0)
+    Cocoa.add_subview(back, list)
+    pin(Cocoa.leading(list), Cocoa.leading(back), 1.0)
+    pin(Cocoa.trailing(list), Cocoa.trailing(back), -1.0)
+    pin(Cocoa.top(list), Cocoa.top(back), 1.0)
+    pin(Cocoa.bottom(list), Cocoa.bottom(back), -1.0)
+    let steps = !rows.is_empty() && rows[0] is .Step(_)
+    // A run of steps is one thing, joined by its own line.
+    if steps { Cocoa.set_insets(list, objc.CgRect.new(8.0, 0.0, 8.0, 0.0)) }
     for i in 0..rows.len() {
-        if i > 0 {
-            let line = make(Cocoa.box_class())
-            Cocoa.set_box_type(line, 2) // separator
+        if i > 0 && !steps {
+            let line = hairline(false)
             Cocoa.add_arranged(list, line)
-            pin(Cocoa.width(line), Cocoa.width(list), -14.0)
+            pin(Cocoa.width(line), Cocoa.width(list), 0.0)
         }
         let row = build(me, rows[i])
-        Cocoa.set_insets(row, objc.CgRect.new(9.0, 14.0, 9.0, 12.0))
+        if !steps {
+            Cocoa.set_insets(row, objc.CgRect.new(6.0, 16.0, 6.0, 10.0))
+            let high = Cocoa.at_least_fixed(Cocoa.height(row), 43.0)
+            Cocoa.set_active(high, true)
+        }
         Cocoa.add_arranged(list, row)
         pin(Cocoa.width(row), Cocoa.width(list), 0.0)
         Cocoa.push(parts, row)
@@ -276,19 +411,11 @@ fn card(me: Obj, parts: Obj, rows: Vec<FormItem>) -> Obj needs { Raw } {
     back
 }
 
-/// The symbol, or the wheel, of a line; nothing when it has neither.
+/// The symbol, or the arc, of a line; nothing when it has neither.
 fn line_picture(line: Line, size: f64) -> Option<Obj> needs { Raw } {
-    if line.symbol == BUSY {
-        let wheel = make(Cocoa.progress_class())
-        Cocoa.set_style(wheel, 1) // spinning
-        Cocoa.set_control_size(wheel, 1) // small
-        Cocoa.start_animation(wheel, .None)
-        return .Some(wheel)
-    }
-    let .Some(image) = symbol(line.symbol, "") else { return .None }
-    let picture = Cocoa.image_view(Cocoa.image_view_class(), image)
-    Cocoa.set_symbol_configuration(picture, Cocoa.symbol_size(Cocoa.symbol_config_class(), size, 0.0))
-    .Some(picture)
+    if line.symbol == BUSY { return .Some(spinner()) }
+    if symbol(line.symbol, "") is .None { return .None }
+    .Some(glyph(line.symbol, size, 0.0))
 }
 
 fn dress_picture(picture: Obj, line: Line) needs { Raw } {
@@ -297,33 +424,32 @@ fn dress_picture(picture: Obj, line: Line) needs { Raw } {
     tint(picture, line.tint)
 }
 
-fn tint(picture: Obj, t: Tint) needs { Raw } {
-    let c = Cocoa.color_class()
-    Cocoa.set_tint(picture, .Some(match t {
-        .Plain => Cocoa.secondary_color(c)
-        .Accent => Cocoa.accent_color(c)
-        .Good => Cocoa.green(c)
-        .Warning => Cocoa.orange(c)
-        .Bad => Cocoa.red(c)
-        .Quiet => Cocoa.tertiary_color(c)
-    }))
-}
-
 fn put_text(field: Obj, text: str) needs { Raw } {
     // Leaving an unchanged value alone keeps what the person selected in it.
     if read(Cocoa.string_value(field)) != text { Cocoa.set_string_value(field, ns(text)) }
 }
 
+fn show_text(field: Obj, text: str) needs { Raw } {
+    put_text(field, text)
+    Cocoa.set_hidden(field, text.is_empty())
+}
+
 fn update(row: Obj, item: FormItem) needs { Raw } {
     let .Some(parts) = hung(row, c"parts") else { return }
     match item {
+        .Title { text, detail } => {
+            put_title(Cocoa.at(parts, 0), text)
+            show_text(Cocoa.at(parts, 1), detail)
+        }
         .Heading { text } => put_text(Cocoa.at(parts, 0), text),
         .Paragraph { text } => put_text(Cocoa.at(parts, 0), text),
-        .Pair { name, value } => {
+        .Pair { name, value, buttons, .. } => {
             put_text(Cocoa.at(parts, 0), name)
             put_text(Cocoa.at(parts, 1), value)
             Cocoa.set_accessibility(Cocoa.at(parts, 1), ns("$name: $value"))
+            for i in 0..buttons.len() { dress_button(Cocoa.at(parts, 2 + i), buttons[i], name) }
         }
+        .Step(step) => fill_step(parts, step),
         .Row(line) => fill_line(parts, line),
         .Empty(line) => fill_line(parts, line),
         .Card(rows) => { for i in 0..rows.len() { update(Cocoa.at(parts, i), rows[i]) } }
@@ -334,12 +460,21 @@ fn update(row: Obj, item: FormItem) needs { Raw } {
 fn fill_line(parts: Obj, line: Line) needs { Raw } {
     let next = 0u64
     if line.symbol == BUSY || symbol(line.symbol, "") is .Some(_) {
-        dress_picture(Cocoa.at(parts, next), line)
+        let picture = Cocoa.at(parts, next)
+        dress_picture(picture, line)
+        if !line.spoken.is_empty() { Cocoa.set_accessibility(picture, ns(line.spoken)) }
         next += 1
     }
-    for text in [line.title.clone(), line.detail.clone(), line.trailing.clone()] {
+    for text in [line.title.clone(), line.detail.clone()] {
         if text.is_empty() { continue }
-        put_text(Cocoa.at(parts, next), text)
+        let field = Cocoa.at(parts, next)
+        put_text(field, text)
+        // Where it stands depends on how long the words are.
+        if line.inline { Cocoa.set_needs_layout(Cocoa.superview(field), true) }
+        next += 1
+    }
+    if !line.trailing.is_empty() || !line.spoken.is_empty() {
+        show_text(Cocoa.at(parts, next), line.trailing)
         next += 1
     }
     for b in line.buttons {
@@ -350,14 +485,12 @@ fn fill_line(parts: Obj, line: Line) needs { Raw } {
 
 fn dress_button(button: Obj, b: Button, row_title: str) needs { Raw } {
     let spoken = if !b.label.is_empty() { b.label.clone() } else if !b.title.is_empty() { b.title.clone() } else { b.symbol.clone() }
-    let style = style_of(b)
-    if style != "i" { Cocoa.set_title(button, ns(if b.title.is_empty() { spoken } else { b.title })) }
-    if style != "t" && symbol(b.symbol, if style == "i" { spoken } else { "" }) is .Some(image) { Cocoa.set_image(button, .Some(image)) }
+    let title = if style_of(b) == "i" { "" } else if b.title.is_empty() { spoken.clone() } else { b.title.clone() }
     Cocoa.set_tag(button, b.id)
     Cocoa.set_enabled(button, b.enabled)
+    label_button(button, title, b.symbol, spoken)
     // Which row the button belongs to, said as well as shown.
     Cocoa.set_accessibility(button, ns("$spoken, $row_title"))
-    Cocoa.set_tooltip(button, ns(spoken))
 }
 
 fn signature_of(items: [FormItem]) -> str {
@@ -369,9 +502,17 @@ fn signature_of(items: [FormItem]) -> str {
 fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
     for item in items {
         match item {
+            .Title { text, detail } => { add(mut s, "t"); add(mut s, text); add(mut s, detail) }
             .Heading { text } => { add(mut s, "h"); add(mut s, text) }
             .Paragraph { text } => { add(mut s, "p"); add(mut s, text) }
-            .Pair { name, value } => { add(mut s, "v"); add(mut s, name); add(mut s, value) }
+            .Pair { name, value, mono, buttons } => {
+                add(mut s, "v $mono"); add(mut s, name); add(mut s, value)
+                for b in buttons { add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.symbol) }
+            }
+            .Step(x) => {
+                let mark: u64 = match x.mark { .Waiting => 0, .Running => 1, .Done => 2, .Failed => 3 }
+                add(mut s, "s $mark ${x.first} ${x.last} ${x.after}"); add(mut s, x.name); add(mut s, x.detail); add(mut s, x.took)
+            }
             .Row(line) => { add(mut s, "r"); sign_line(mut s, line) }
             .Empty(line) => { add(mut s, "e"); sign_line(mut s, line) }
             .Card(rows) => { add(mut s, "["); sign(mut s, rows.view_of()); add(mut s, "]") }
@@ -380,9 +521,9 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
 }
 
 fn sign_line(mut s: std.bytes.Bytes, line: Line) {
-    let color: u64 = match line.tint { .Plain => 0, .Accent => 1, .Good => 2, .Warning => 3, .Bad => 4, .Quiet => 5 }
-    add(mut s, "$color ${line.strong}")
-    for part in [line.symbol.clone(), line.title.clone(), line.detail.clone(), line.trailing.clone()] { add(mut s, part) }
+    let shade: u64 = match line.tint { .Plain => 0, .Bright => 1, .Good => 2, .Warning => 3, .Bad => 4, .Quiet => 5 }
+    add(mut s, "$shade ${line.strong} ${line.mono_title} ${line.mono_detail} ${line.inline}")
+    for part in [line.symbol.clone(), line.spoken.clone(), line.title.clone(), line.detail.clone(), line.trailing.clone()] { add(mut s, part) }
     for b in line.buttons {
         add(mut s, "${b.id} ${b.enabled} ${b.primary}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label)
     }
@@ -393,107 +534,277 @@ fn add(mut s: std.bytes.Bytes, part: str) {
     s.push_byte(31)
 }
 
-fn pair_row(parts: Obj) -> Obj needs { Raw } {
-    let row = row_stack(12)
+fn pair_row(me: Obj, parts: Obj, mono: bool, buttons: Vec<Button>) -> Obj needs { Raw } {
+    // Both in the middle of the row's height.
+    let row = row_stack(10)
     Cocoa.set_spacing(row, 24.0)
-    let left = paragraph("")
+    let left = paragraph("", .Regular, 13.0, SECONDARY)
     Cocoa.set_selectable(left, false)
     // The name keeps its width and the value wraps.
     Cocoa.set_hugging(left, 600.0, 0)
     Cocoa.set_resistance(left, 740.0, 0)
     Cocoa.add_arranged(row, left)
-    let right = paragraph("")
-    secondary(right)
+    let right = paragraph("", if mono { .Mono } else { .Regular }, if mono { 12.0 } else { 13.0 }, TEXT)
     Cocoa.set_text_alignment(right, 2)
     Cocoa.set_hugging(right, 1.0, 0)
     Cocoa.add_arranged(row, right)
     Cocoa.push(parts, left)
     Cocoa.push(parts, right)
+    add_buttons(me, parts, row, buttons, "ghost")
     row
+}
+
+const STEP: f64 = 36.0
+
+/// A mark in a column of its own with the line above and below it, the step's name, and how long it
+/// took at the other end. Parts: above, below, mark, arc, name, detail, time.
+fn step_row(parts: Obj) -> Obj needs { Raw } {
+    let row = plain_view()
+    let above = hairline(true)
+    let below = hairline(true)
+    let done_above = filled_line()
+    let done_below = filled_line()
+    let mark = mark_view()
+    let wheel = spinner()
+    let texts = column_stack(2.0)
+    let name = paragraph("", .Regular, 13.0, TEXT)
+    let detail = paragraph("", .Mono, 12.0, SECONDARY)
+    let took = caption("", .Mono, 12.0, SECONDARY)
+    for v in [above, below, done_above, done_below, mark, wheel, texts, took] {
+        manual(v)
+        Cocoa.add_subview(row, v)
+    }
+    Cocoa.add_arranged(texts, name)
+    Cocoa.add_arranged(texts, detail)
+    pin(Cocoa.width(name), Cocoa.width(texts), 0.0)
+    pin(Cocoa.width(detail), Cocoa.width(texts), 0.0)
+    // The mark stands by the name, however far the detail runs.
+    for v in [mark, wheel] {
+        pin(Cocoa.center_x(v), Cocoa.leading(row), 24.0)
+        pin(Cocoa.center_y(v), Cocoa.top(row), STEP / 2.0)
+    }
+    for v in [above, below, done_above, done_below] { pin(Cocoa.center_x(v), Cocoa.leading(row), 24.0) }
+    for v in [above, done_above] {
+        pin(Cocoa.top(v), Cocoa.top(row), 0.0)
+        pin(Cocoa.bottom(v), Cocoa.top(row), STEP / 2.0 - 10.0)
+    }
+    for v in [below, done_below] {
+        pin(Cocoa.top(v), Cocoa.top(row), STEP / 2.0 + 10.0)
+        pin(Cocoa.bottom(v), Cocoa.bottom(row), 0.0)
+    }
+    pin(Cocoa.leading(texts), Cocoa.leading(row), 44.0)
+    pin(Cocoa.top(texts), Cocoa.top(row), 10.0)
+    pin(Cocoa.bottom(row), Cocoa.bottom(texts), 10.0)
+    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(texts), Cocoa.leading(took), -12.0), true)
+    let wide = Cocoa.equal(Cocoa.trailing(texts), Cocoa.leading(took), -12.0)
+    Cocoa.set_priority(wide, 700.0)
+    Cocoa.set_active(wide, true)
+    pin(Cocoa.trailing(took), Cocoa.trailing(row), -16.0)
+    pin(Cocoa.center_y(took), Cocoa.top(row), STEP / 2.0)
+    Cocoa.set_resistance(took, 1000.0, 0)
+    Cocoa.set_hugging(took, 750.0, 0)
+    for v in [above, below, mark, wheel, name, detail, took, done_above, done_below] { Cocoa.push(parts, v) }
+    row
+}
+
+/// The part of a step's line that is behind it.
+fn filled_line() -> Obj needs { Raw } {
+    let v = hairline(true)
+    surface(v, color(WHITE, 0.24), 0.0)
+    v
+}
+
+const MARK: f64 = 16.0
+
+/// A step's mark, drawn as one stroke: a ring, then a tick or a cross inside it.
+fn mark_view() -> Obj needs { Raw } {
+    let v = plain_view()
+    manual(v)
+    pin_size(Cocoa.width(v), MARK)
+    pin_size(Cocoa.height(v), MARK)
+    let ring = make(Cocoa.shape_class())
+    Cocoa.set_frame(ring, objc.CgRect.new(0.0, 0.0, MARK, MARK))
+    Cocoa.set_fill(ring, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_line_width(ring, 1.5)
+    Cocoa.set_line_cap(ring, ns("round"))
+    Cocoa.set_scale(ring, 2.0)
+    Cocoa.add_sublayer(layer(v), ring)
+    hang(v, c"ring", ring)
+    // The tick or the cross, on its own so that it can be drawn while the circle stays.
+    let glyph = make(Cocoa.shape_class())
+    Cocoa.set_frame(glyph, objc.CgRect.new(0.0, 0.0, MARK, MARK))
+    Cocoa.set_fill(glyph, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_line_width(glyph, 1.5)
+    Cocoa.set_line_cap(glyph, ns("round"))
+    Cocoa.set_scale(glyph, 2.0)
+    Cocoa.add_sublayer(layer(v), glyph)
+    hang(v, c"glyph", glyph)
+    Cocoa.set_accessibility_element(v, true)
+    v
+}
+
+fn mark_word(m: Mark) -> str {
+    match m { .Waiting => "Waiting", .Running => "Running", .Done => "Done", .Failed => "Failed" }
+}
+
+fn set_mark(v: Obj, m: Mark) needs { Raw } {
+    Cocoa.set_accessibility(v, ns(mark_word(m)))
+    let .Some(ring) = hung(v, c"ring") else { return }
+    let .Some(glyph) = hung(v, c"glyph") else { return }
+    let ink = Cocoa.cg(match m { .Done => solid(GOOD), .Failed => solid(BAD), _ => solid(FAINT) })
+    let path = Cocoa.new_path()
+    // The arc's own circle.
+    Cocoa.add_ellipse(path, 0, objc.CgRect.new((MARK - ARC_WIDE) / 2.0, (MARK - ARC_WIDE) / 2.0, ARC_WIDE, ARC_WIDE))
+    Cocoa.set_path(ring, path)
+    Cocoa.release_path(path)
+    Cocoa.set_stroke(ring, ink)
+    let inside = Cocoa.new_path()
+    if m == .Done {
+        Cocoa.move_to(inside, 0, 5.4, 8.2)
+        Cocoa.line_to(inside, 0, 7.3, 6.3)
+        Cocoa.line_to(inside, 0, 10.6, 9.9)
+    } else if m == .Failed {
+        Cocoa.move_to(inside, 0, 6.0, 6.0)
+        Cocoa.line_to(inside, 0, 10.0, 10.0)
+        Cocoa.move_to(inside, 0, 10.0, 6.0)
+        Cocoa.line_to(inside, 0, 6.0, 10.0)
+    }
+    Cocoa.set_path(glyph, inside)
+    Cocoa.release_path(inside)
+    Cocoa.set_stroke(glyph, ink)
+}
+
+fn fill_step(parts: Obj, step: Step) needs { Raw } {
+    Cocoa.set_hidden(Cocoa.at(parts, 0), step.first)
+    Cocoa.set_hidden(Cocoa.at(parts, 1), step.last)
+    Cocoa.set_hidden(Cocoa.at(parts, 7), step.first || !step.after)
+    Cocoa.set_hidden(Cocoa.at(parts, 8), step.last || step.mark != .Done)
+    let mark = Cocoa.at(parts, 2)
+    let running = step.mark == .Running
+    Cocoa.set_hidden(mark, running)
+    Cocoa.set_hidden(Cocoa.at(parts, 3), !running)
+    set_mark(mark, step.mark)
+    let title = Cocoa.at(parts, 4)
+    put_text(title, step.name)
+    Cocoa.set_text_color(title, solid(if step.mark == .Waiting { SECONDARY } else { TEXT }))
+    show_text(Cocoa.at(parts, 5), step.detail)
+    show_text(Cocoa.at(parts, 6), step.took)
 }
 
 fn line_row(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
     let row = row_stack(10)
-    if line.strong { Cocoa.set_spacing(row, 12.0) }
-    if line_picture(line, if line.strong { 22.0 } else { 15.0 }) is .Some(picture) {
+    if line_picture(line, if line.strong { 16.0 } else { 13.0 }) is .Some(picture) {
         Cocoa.add_arranged(row, picture)
-        pin_size(Cocoa.width(picture), if line.strong { 28.0 } else { 20.0 })
+        if line.symbol != BUSY { pin_size(Cocoa.width(picture), 18.0) }
         Cocoa.push(parts, picture)
     }
-    let texts = column_stack(2.0)
+    let texts = if line.inline { fit_view() } else { column_stack(1.0) }
     // A stack has a hugging of its own; this makes the texts take the slack, so ends line up.
-    Cocoa.set_stack_hugging(texts, 1.0, 0)
+    if !line.inline { Cocoa.set_stack_hugging(texts, 1.0, 0) }
+    // As high as its words, so that they can stand in the middle of the row.
+    if !line.inline { Cocoa.set_stack_hugging(texts, 750.0, 1) }
     Cocoa.set_resistance(texts, 250.0, 0)
+    if line.inline { Cocoa.set_hugging(texts, 1.0, 0) }
     Cocoa.add_arranged(row, texts)
     // The insets alone give way when only the texts are tall.
-    Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(texts), if line.strong { 24.0 } else { 18.0 }), true)
-    let top_line = paragraph("")
-    if line.strong { Cocoa.set_font(top_line, style_font("UICTFontTextStyleHeadline")) }
-    Cocoa.add_arranged(texts, top_line)
-    pin(Cocoa.width(top_line), Cocoa.width(texts), 0.0)
+    Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(texts), if line.strong { 28.0 } else { 12.0 }), true)
+    let top_line = paragraph("", if line.mono_title { .Mono } else if line.strong || !line.detail.is_empty() { .Medium } else { .Regular }, if line.mono_title { 12.0 } else { 13.0 }, TEXT)
+    put_words(texts, top_line, line.inline, c"name")
     Cocoa.push(parts, top_line)
     if !line.detail.is_empty() {
-        let under = paragraph("")
-        secondary(under)
-        Cocoa.set_font(under, style_font("UICTFontTextStyleSubhead"))
-        Cocoa.add_arranged(texts, under)
-        pin(Cocoa.width(under), Cocoa.width(texts), 0.0)
+        let under = paragraph("", if line.mono_detail { .Mono } else { .Regular }, 12.0, SECONDARY)
+        put_words(texts, under, line.inline, c"detail")
         Cocoa.push(parts, under)
     }
-    if !line.trailing.is_empty() {
-        let end = Cocoa.label(Cocoa.field_class(), ns(""))
-        secondary(end)
+    if !line.trailing.is_empty() || !line.spoken.is_empty() {
+        let end = caption("", .Regular, 12.0, SECONDARY)
         Cocoa.set_resistance(end, 1000.0, 0)
         Cocoa.set_hugging(end, 750.0, 0)
         Cocoa.add_arranged(row, end)
         Cocoa.push(parts, end)
     }
-    add_buttons(me, parts, row, line)
+    add_buttons(me, parts, row, line.buttons.clone(), if line.strong { "secondary" } else { "ghost" })
     row
 }
 
-fn add_buttons(me: Obj, parts: Obj, row: Obj, line: Line) needs { Raw } {
-    for b in line.buttons {
-        let button = if style_of(b) == "i" && symbol(b.symbol, b.label) is .Some(image) {
-            Cocoa.image_button(Cocoa.button_class(), image, me, sel(c"act:"))
-        } else {
-            Cocoa.button(Cocoa.button_class(), ns(b.title), me, sel(c"act:"))
-        }
-        if b.primary { Cocoa.set_bezel_color(button, Cocoa.accent_color(Cocoa.color_class())) }
-        // Texts wrap before a button gets cut.
-        Cocoa.set_resistance(button, 1000.0, 0)
-        Cocoa.set_hugging(button, 750.0, 0)
-        Cocoa.add_arranged(row, button)
+/// Where a title column ends and the detail beside it starts.
+const COLUMN: f64 = 128.0
+
+/// A title and a detail on one line where there is room, and one under the other where not. It
+/// places them itself, as often as the window changes its width.
+fn fit_view() -> Obj needs { Raw } {
+    let v = auto(Cocoa.init_frame(Cocoa.alloc(fit_class()), zero_rect()))
+    let high = Cocoa.fixed(Cocoa.height(v), 17.0)
+    Cocoa.set_active(high, true)
+    hang(v, c"high", high)
+    v
+}
+
+fn put_words(texts: Obj, field: Obj, inline: bool, key: std.ffi.CStr) needs { Raw } {
+    if !inline {
+        Cocoa.add_arranged(texts, field)
+        pin(Cocoa.width(field), Cocoa.width(texts), 0.0)
+        return
+    }
+    Cocoa.add_subview(texts, field)
+    hang(texts, key, field)
+}
+
+fn fit(v: Obj) needs { Raw } {
+    let .Some(name) = hung(v, c"name") else { return }
+    let .Some(detail) = hung(v, c"detail") else { return }
+    let room = Cocoa.bounds(v).size.width
+    let named = Cocoa.cell_size(Cocoa.cell_of(name)).width
+    let column = if named + 16.0 > COLUMN { named + 16.0 } else { COLUMN }
+    let one = column + Cocoa.cell_size(Cocoa.cell_of(detail)).width <= room
+    if one {
+        Cocoa.set_frame(name, objc.CgRect.new(0.0, 0.0, column - 8.0, 17.0))
+        Cocoa.set_frame(detail, objc.CgRect.new(column, 1.0, room - column, 16.0))
+    } else {
+        Cocoa.set_frame(name, objc.CgRect.new(0.0, 0.0, room, 17.0))
+        Cocoa.set_frame(detail, objc.CgRect.new(0.0, 19.0, room, 16.0))
+    }
+    let height = if one { 17.0 } else { 35.0 }
+    if hung(v, c"high") is .Some(c) && Cocoa.constant(c) != height { Cocoa.set_constant(c, height) }
+}
+
+fn add_buttons(me: Obj, parts: Obj, row: Obj, buttons: Vec<Button>, look: str) needs { Raw } {
+    if buttons.is_empty() { return }
+    let group = row_stack(10)
+    Cocoa.set_spacing(group, if look == "ghost" { 2.0 } else { 8.0 })
+    for b in buttons {
+        let button = new_button(me, if b.primary { "primary" } else { look })
+        Cocoa.add_arranged(group, button)
         Cocoa.push(parts, button)
     }
+    // Texts wrap before a button gets cut.
+    Cocoa.set_resistance(group, 1000.0, 0)
+    Cocoa.set_stack_hugging(group, 750.0, 0)
+    Cocoa.add_arranged(row, group)
 }
 
 fn empty_page(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
     let page = column_stack(8.0)
     Cocoa.set_alignment(page, 9) // centred
-    Cocoa.set_insets(page, objc.CgRect.new(90.0, 40.0, 40.0, 40.0))
-    if line_picture(line, 44.0) is .Some(picture) {
+    Cocoa.set_insets(page, objc.CgRect.new(96.0, 40.0, 40.0, 40.0))
+    if line_picture(line, 28.0) is .Some(picture) {
         Cocoa.add_arranged(page, picture)
-        Cocoa.set_spacing_after(page, 14.0, picture)
+        Cocoa.set_spacing_after(page, 16.0, picture)
         Cocoa.push(parts, picture)
     }
-    let title = paragraph("")
-    Cocoa.set_font(title, style_font("UICTFontTextStyleTitle2"))
+    let title = paragraph("", .Semibold, 15.0, TEXT)
     Cocoa.set_text_alignment(title, 1)
     Cocoa.add_arranged(page, title)
     Cocoa.push(parts, title)
     if !line.detail.is_empty() {
-        let under = paragraph("")
-        secondary(under)
+        let under = paragraph("", .Regular, 13.0, SECONDARY)
         Cocoa.set_text_alignment(under, 1)
         Cocoa.add_arranged(page, under)
-        Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.width(under), 380.0), true)
-        Cocoa.set_spacing_after(page, 16.0, under)
+        Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.width(under), 360.0), true)
+        Cocoa.set_spacing_after(page, 20.0, under)
         Cocoa.push(parts, under)
     }
-    let row = row_stack(10)
-    add_buttons(me, parts, row, line)
-    Cocoa.add_arranged(page, row)
+    add_buttons(me, parts, page, line.buttons.clone(), "secondary")
     page
 }
 

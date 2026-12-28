@@ -1,43 +1,16 @@
-/// The window: title, toolbar, and a split into sidebar, content and a bottom part that can hide.
+/// The window: a sidebar, a header over the content, and a drawer at the bottom that can hide.
+/// The title bar is see-through and the parts run under it, with the Mac's own window buttons
+/// over the sidebar.
 namespace appkit
 
-/// Something that can be put in a window. `fill` says whether it wants all the room there is.
+/// Something that can be put in a window.
 @derive(Copy)
 pub struct View {
     priv o: Obj,
-    priv fill: bool,
-}
-
-/// Stacks views top to bottom: controls such as pop-ups keep their height, the rest share what is left
-/// (give one). Make each column once.
-pub fn App.column(_a: App, views: [View]) -> View needs { Ui } {
-    objc.with_autorelease_pool() {
-        let box = keep(plain_view())
-        let above = Cocoa.top(box)
-        let gap = 0.0
-        for v in views {
-            manual(v.o)
-            Cocoa.add_subview(box, v.o)
-            pin(Cocoa.top(v.o), above, if v.fill { gap } else { gap + 8.0 })
-            if v.fill {
-                pin(Cocoa.leading(v.o), Cocoa.leading(box), 0.0)
-                pin(Cocoa.trailing(v.o), Cocoa.trailing(box), 0.0)
-                gap = 0.0
-            } else {
-                pin(Cocoa.leading(v.o), Cocoa.leading(box), 20.0)
-                Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(v.o), Cocoa.trailing(box), -20.0), true)
-                gap = 2.0
-            }
-            above = Cocoa.bottom(v.o)
-        }
-        pin(above, Cocoa.bottom(box), 0.0)
-        View { o: box, fill: true }
-    }
 }
 
 pub struct WindowSpec {
     title: str = "",
-    subtitle: str = "",
     width: f64 = 960.0,
     height: f64 = 640.0,
     min_width: f64 = 680.0,
@@ -46,114 +19,297 @@ pub struct WindowSpec {
     autosave: str = "",
 }
 
+const SIDE_WIDTH: f64 = 240.0
+const HEADER: f64 = 52.0
+const DRAWER_HEIGHT: f64 = 220.0
+/// The room the window's close, minimise and zoom buttons take at the top left.
+const LIGHTS: f64 = 68.0
+
 @derive(Copy)
 pub struct Window {
     priv me: Obj,
     priv win: Obj,
-    priv side_item: Obj,
-    priv bottom_item: Obj,
-    priv side: Obj,
-    priv content: Obj,
-    priv lower: Obj,
 }
 
-/// A part of a split: its view controller and the plain view that `set_*` fills.
-fn part() -> (Obj, Obj) needs { Raw } {
-    let box = keep(plain_view())
-    let vc = make(Cocoa.controller_class())
-    Cocoa.set_view(vc, box)
-    (vc, box)
+/// A plain view, added to `parent`, laid out by constraints.
+fn part_of(parent: Obj) -> Obj needs { Raw } {
+    let v = plain_view()
+    manual(v)
+    Cocoa.add_subview(parent, v)
+    v
+}
+
+fn span(v: Obj, over: Obj) needs { Raw } {
+    pin(Cocoa.leading(v), Cocoa.leading(over), 0.0)
+    pin(Cocoa.trailing(v), Cocoa.trailing(over), 0.0)
+}
+
+fn cover(v: Obj, over: Obj) needs { Raw } {
+    span(v, over)
+    pin(Cocoa.top(v), Cocoa.top(over), 0.0)
+    pin(Cocoa.bottom(v), Cocoa.bottom(over), 0.0)
 }
 
 pub fn App.window(a: App, spec: WindowSpec) -> Window needs { Ui } {
     objc.with_autorelease_pool() {
-        let side = part()
-        let content = part()
-        let lower = part()
-
-        // The content column: main part over the bottom part.
-        let column = make(Cocoa.split_class())
-        Cocoa.set_vertical(Cocoa.split_view(column), false)
-        let top_item = Cocoa.split_item(Cocoa.split_item_class(), content.0)
-        Cocoa.set_min_thickness(top_item, 260.0)
-        Cocoa.add_split_item(column, top_item)
-        let bottom_item = keep(Cocoa.split_item(Cocoa.split_item_class(), lower.0))
-        Cocoa.set_min_thickness(bottom_item, 100.0)
-        Cocoa.set_can_collapse(bottom_item, true)
-        Cocoa.set_holding(bottom_item, 260.0)
-        let preferred = Cocoa.fixed(Cocoa.height(lower.1), 200.0)
-        // Above the holding priority, so it starts this tall; far below dragging, which wins.
-        Cocoa.set_priority(preferred, 300.0)
-        Cocoa.set_active(preferred, true)
-        Cocoa.add_split_item(column, bottom_item)
-        Cocoa.set_collapsed(bottom_item, true)
-
-        let split = make(Cocoa.split_class())
-        let side_item = keep(Cocoa.sidebar_item(Cocoa.split_item_class(), side.0))
-        Cocoa.set_min_thickness(side_item, 220.0)
-        Cocoa.set_max_thickness(side_item, 340.0)
-        Cocoa.add_split_item(split, side_item)
-        let main_item = Cocoa.split_item(Cocoa.split_item_class(), column)
-        Cocoa.set_min_thickness(main_item, 420.0)
-        Cocoa.add_split_item(split, main_item)
-
-        // Titled, closable, miniaturizable, resizable, content under the toolbar.
+        // Titled, closable, miniaturizable, resizable, content under the title bar.
         let frame = objc.CgRect.new(0.0, 0.0, spec.width, spec.height)
         let win = keep(Cocoa.init_window(Cocoa.alloc(Cocoa.window_class()), frame, 32783, 2, false))
         Cocoa.set_released_when_closed(win, false)
-        Cocoa.set_content_controller(win, split)
+        Cocoa.set_titlebar_transparent(win, true)
+        Cocoa.set_title_visibility(win, 1)
+        Cocoa.set_titlebar_separator(win, 1)
+        Cocoa.set_window_color(win, solid(WINDOW))
+        // Rows and buttons come and go; Tab has to find them.
+        Cocoa.set_recalculates_keys(win, true)
+
+        let root = plain_view()
+        surface(root, solid(WINDOW), 0.0)
+        Cocoa.set_content_view(win, root)
+        // Everything but a dialog, which covers it.
+        let body = part_of(root)
+        cover(body, root)
+
+        let side = part_of(body)
+        surface(side, solid(SIDEBAR), 0.0)
+        let side_lead = Cocoa.equal(Cocoa.leading(side), Cocoa.leading(body), 0.0)
+        Cocoa.set_active(side_lead, true)
+        pin_size(Cocoa.width(side), SIDE_WIDTH)
+        pin(Cocoa.top(side), Cocoa.top(body), 0.0)
+        pin(Cocoa.bottom(side), Cocoa.bottom(body), 0.0)
+        let side_top = part_of(side)
+        span(side_top, side)
+        pin(Cocoa.top(side_top), Cocoa.top(side), 0.0)
+        let side_list = part_of(side)
+        span(side_list, side)
+        pin(Cocoa.top(side_list), Cocoa.bottom(side_top), 0.0)
+        pin(Cocoa.bottom(side_list), Cocoa.bottom(side), -8.0)
+        let edge_line = hairline(true)
+        Cocoa.add_subview(side, edge_line)
+        pin(Cocoa.trailing(edge_line), Cocoa.trailing(side), 0.0)
+        pin(Cocoa.top(edge_line), Cocoa.top(side), 0.0)
+        pin(Cocoa.bottom(edge_line), Cocoa.bottom(side), 0.0)
+
+        let main = part_of(body)
+        pin(Cocoa.leading(main), Cocoa.trailing(side), 0.0)
+        pin(Cocoa.trailing(main), Cocoa.trailing(body), 0.0)
+        pin(Cocoa.top(main), Cocoa.top(body), 0.0)
+        pin(Cocoa.bottom(main), Cocoa.bottom(body), 0.0)
+
+        // Empty parts of the header drag the window.
+        let head = auto(Cocoa.init_frame(Cocoa.alloc(drag_class()), zero_rect()))
+        manual(head)
+        Cocoa.add_subview(main, head)
+        span(head, main)
+        pin(Cocoa.top(head), Cocoa.top(main), 0.0)
+        pin_size(Cocoa.height(head), HEADER)
+        let under = hairline(false)
+        Cocoa.add_subview(head, under)
+        span(under, head)
+        pin(Cocoa.bottom(under), Cocoa.bottom(head), 0.0)
+        let slot = part_of(head)
+        let lead = Cocoa.equal(Cocoa.leading(slot), Cocoa.leading(head), 0.0)
+        Cocoa.set_active(lead, true)
+        pin(Cocoa.trailing(slot), Cocoa.trailing(head), 0.0)
+        pin(Cocoa.top(slot), Cocoa.top(head), 0.0)
+        pin(Cocoa.bottom(slot), Cocoa.bottom(head), 0.0)
+
+        let content = part_of(main)
+        let drawer = part_of(main)
+        span(content, main)
+        span(drawer, main)
+        pin(Cocoa.top(content), Cocoa.bottom(head), 0.0)
+        pin(Cocoa.bottom(content), Cocoa.top(drawer), 0.0)
+        let below = Cocoa.equal(Cocoa.bottom(drawer), Cocoa.bottom(main), DRAWER_HEIGHT)
+        Cocoa.set_active(below, true)
+        let tall = Cocoa.fixed(Cocoa.height(drawer), DRAWER_HEIGHT)
+        // Gives way before the content gets too small to use.
+        Cocoa.set_priority(tall, 490.0)
+        Cocoa.set_active(tall, true)
+        Cocoa.set_active(Cocoa.at_most(Cocoa.top(content), Cocoa.bottom(drawer), -HEADER - 160.0), true)
+
+        surface(drawer, solid(DRAWER), 0.0)
+        let lower = part_of(drawer)
+        cover(lower, drawer)
+        let grip = auto(Cocoa.init_frame(Cocoa.alloc(grip_class()), zero_rect()))
+        manual(grip)
+        Cocoa.add_subview(drawer, grip)
+        span(grip, drawer)
+        pin(Cocoa.top(grip), Cocoa.top(drawer), 0.0)
+        pin_size(Cocoa.height(grip), 6.0)
+        hang(grip, c"tall", tall)
+        hang(grip, c"below", below)
+        hang(grip, c"drawer", drawer)
+        let top_line = hairline(false)
+        Cocoa.add_subview(drawer, top_line)
+        span(top_line, drawer)
+        pin(Cocoa.top(top_line), Cocoa.top(drawer), 0.0)
+        Cocoa.set_hidden(drawer, true)
+
+        hang(win, c"root", root)
+        hang(win, c"body", body)
+        hang(win, c"side", side)
+        hang(win, c"side_lead", side_lead)
+        hang(win, c"side_top", side_top)
+        hang(win, c"side_list", side_list)
+        hang(win, c"header", slot)
+        hang(win, c"header_lead", lead)
+        hang(win, c"content", content)
+        hang(win, c"drawer", drawer)
+        hang(win, c"below", below)
+        hang(win, c"tall", tall)
+        hang(win, c"lower", lower)
+
         Cocoa.set_content_size(win, objc.CgSize.new(spec.width, spec.height))
         Cocoa.set_content_min(win, objc.CgSize.new(spec.min_width, spec.min_height))
         Cocoa.set_title(win, ns(spec.title))
-        Cocoa.set_subtitle(win, ns(spec.subtitle))
-        Cocoa.set_toolbar_style(win, 3)
         Cocoa.set_delegate(win, a.me)
         Cocoa.center(win)
         if !spec.autosave.is_empty() { let _ = Cocoa.set_autosave(win, ns(spec.autosave)) }
-        Window { me: a.me, win, side_item, bottom_item, side: side.1, content: content.1, lower: lower.1 }
+        place_lights(win)
+        Window { me: a.me, win }
     }
 }
 
-/// Replaces what `box` shows.
-fn fill(box: Obj, v: View) needs { Raw } {
+/// Where the Mac's close, minimise and zoom buttons start.
+const LIGHTS_AT: f64 = 18.0
+
+/// Puts the window's own buttons on the header's middle line, in a title bar made that high.
+fn place_lights(win: Obj) needs { Raw } {
+    // Full screen has its own title bar, which comes down from the top.
+    if Cocoa.style_mask(win) & 16384 != 0 { return }
+    let .Some(first) = Cocoa.standard_button(win, 0) else { return }
+    let bar = Cocoa.superview(first)
+    let around = Cocoa.superview(bar)
+    let size = Cocoa.layer_frame(first).size
+    let at = Cocoa.layer_frame(first).origin
+    let y = (HEADER - size.height) / 2.0
+    if Cocoa.layer_frame(around).size.height == HEADER && at.y == y && at.x == LIGHTS_AT { return }
+    let all = Cocoa.layer_frame(win).size
+    Cocoa.set_frame(around, objc.CgRect.new(0.0, all.height - HEADER, all.width, HEADER))
+    Cocoa.set_frame(bar, objc.CgRect.new(0.0, 0.0, all.width, HEADER))
+    for i in 0..3u64 {
+        if Cocoa.standard_button(win, i) is .Some(b) { Cocoa.set_frame(b, objc.CgRect.new(LIGHTS_AT + i.to_f64() * 20.0, y, size.width, size.height)) }
+    }
+}
+
+/// The list in the sidebar, once it has one.
+fn side_table(win: Obj) -> Option<Obj> needs { Raw } {
+    let .Some(box) = hung(win, c"side_list") else { return .None }
+    let inside = Cocoa.subviews(box)
+    if Cocoa.count(inside) == 0 { return .None }
+    .Some(Cocoa.document(Cocoa.at(inside, 0)))
+}
+
+/// The header's row of parts, once it has one.
+fn header_box(win: Obj) -> Option<Obj> needs { Raw } {
+    let .Some(slot) = hung(win, c"header") else { return .None }
+    let inside = Cocoa.subviews(slot)
+    if Cocoa.count(inside) == 0 { return .None }
+    .Some(Cocoa.at(inside, 0))
+}
+
+/// What AppKit does not keep right by itself when the window changes size.
+fn arrange_window(win: Obj) needs { Raw } {
+    place_lights(win)
+    if header_box(win) is .Some(box) { fit_header(box) }
+    if side_table(win) is .Some(table) {
+        hang_str(win, c"list_height", "${Cocoa.bounds(Cocoa.superview(table)).size.height}")
+        size_rows(table)
+        mark_row(table, false)
+    }
+}
+
+/// The same, when something has changed without a notice.
+fn settle_window(win: Obj) needs { Raw } {
+    place_lights(win)
+    if header_box(win) is .Some(box) && hung_str(box, c"width") != "${Cocoa.bounds(box).size.width}" { fit_header(box) }
+    if side_table(win) is .Some(table) && hung_str(win, c"list_height") != "${Cocoa.bounds(Cocoa.superview(table)).size.height}" { arrange_window(win) }
+}
+
+/// Replaces what a part of the window shows.
+fn fill(win: Obj, key: std.ffi.CStr, v: View) needs { Raw } {
+    let .Some(box) = hung(win, key) else { return }
     empty(box)
     manual(v.o)
     Cocoa.add_subview(box, v.o)
-    // Below the toolbar, which the window's content runs under.
-    pin(Cocoa.top(v.o), Cocoa.top(Cocoa.safe_area(box)), 0.0)
-    pin(Cocoa.leading(v.o), Cocoa.leading(box), 0.0)
-    pin(Cocoa.trailing(v.o), Cocoa.trailing(box), 0.0)
-    if v.fill {
-        pin(Cocoa.bottom(v.o), Cocoa.bottom(box), 0.0)
-    }
+    cover(v.o, box)
 }
 
-pub fn Window.set_sidebar(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.side, v) } }
-pub fn Window.set_content(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.content, v) } }
-pub fn Window.set_bottom(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.lower, v) } }
+/// The top of the sidebar.
+pub fn Window.set_sidebar_top(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"side_top", v) } }
+/// What fills the rest of the sidebar.
+pub fn Window.set_sidebar(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"side_list", v) } }
+pub fn Window.set_header(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"header", v) } }
+pub fn Window.set_content(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"content", v) } }
+pub fn Window.set_bottom(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"lower", v) } }
 
 pub fn Window.set_sidebar_visible(w: Window, visible: bool) needs { Ui } {
-    objc.with_autorelease_pool() { Cocoa.set_collapsed(w.side_item, !visible) }
+    objc.with_autorelease_pool() {
+        // Moved out of the window rather than squeezed, which what is in it would not stand.
+        if hung(w.win, c"side_lead") is .Some(c) { Cocoa.set_constant(c, if visible { 0.0 } else { -SIDE_WIDTH }) }
+        if hung(w.win, c"side") is .Some(side) { Cocoa.set_hidden(side, !visible) }
+        // The header then starts under the window's buttons, so it steps aside for them.
+        if hung(w.win, c"header_lead") is .Some(c) { Cocoa.set_constant(c, if visible { 0.0 } else { LIGHTS }) }
+    }
 }
 
 pub fn Window.sidebar_visible(w: Window) -> bool needs { Ui } {
-    objc.with_autorelease_pool() { !Cocoa.is_collapsed(w.side_item) }
+    objc.with_autorelease_pool() {
+        if hung(w.win, c"side") is .Some(side) { !Cocoa.is_hidden(side) } else { false }
+    }
 }
 
-/// The bottom part starts hidden.
+/// The bottom part starts hidden. It slides up over its place and down out of it; with Reduce
+/// Motion it fades in, and is gone at once.
 pub fn Window.set_bottom_visible(w: Window, visible: bool) needs { Ui } {
-    objc.with_autorelease_pool() { Cocoa.set_collapsed(w.bottom_item, !visible) }
+    objc.with_autorelease_pool() {
+        let .Some(drawer) = hung(w.win, c"drawer") else { return }
+        if (hung_str(w.win, c"open") == "1") == visible { return }
+        hang_str(w.win, c"open", if visible { "1" } else { "" })
+        let height = if hung(w.win, c"tall") is .Some(t) { Cocoa.constant(t) } else { DRAWER_HEIGHT }
+        // How far below its place it is drawn now.
+        let l = layer(drawer)
+        let now = if moving(l, "shift") { seen(l, "transform.translation.y") } else { 0.0 }
+        if hung(w.win, c"below") is .Some(c) { Cocoa.set_constant(c, if visible { 0.0 } else { height }) }
+        // Not to be taken away: it is wanted, or about to be asked to go again.
+        hang_str(drawer, c"then", "")
+        Cocoa.set_hidden(drawer, false)
+        Cocoa.layout_now(Cocoa.superview(drawer))
+        if reduced() {
+            if visible { fade(drawer, 0.0, 1.0, 0.15, 0.0, "drawer") } else { Cocoa.set_hidden(drawer, true) }
+            return
+        }
+        // Up is positive here. Where it was, seen from where it is now.
+        let from = now + if visible { -height } else { height }
+        if by_key() {
+            ease(l, "transform.translation.y", "shift", from, 0.0, 0.1, 0.0)
+            note("drawer", 0.1, 0.0)
+        } else {
+            spring(l, "transform.translation.y", "shift", from, 0.0, 0.25)
+            note("drawer", 0.25, 0.0)
+        }
+        if !visible { later(w.win, drawer, "hide", if by_key() { 0.1 } else { 0.3 }) }
+    }
 }
 
 pub fn Window.bottom_visible(w: Window) -> bool needs { Ui } {
-    objc.with_autorelease_pool() { !Cocoa.is_collapsed(w.bottom_item) }
+    objc.with_autorelease_pool() { hung_str(w.win, c"open") == "1" }
 }
 
-pub fn Window.set_title(w: Window, title: str, subtitle: str) needs { Ui } {
-    objc.with_autorelease_pool() {
-        Cocoa.set_title(w.win, ns(title))
-        Cocoa.set_subtitle(w.win, ns(subtitle))
-    }
+/// The drawer's edge was dragged by `by` points, down being positive.
+fn resize_drawer(grip: Obj, by: f64) needs { Raw } {
+    let .Some(tall) = hung(grip, c"tall") else { return }
+    let .Some(drawer) = hung(grip, c"drawer") else { return }
+    // As high as it is now, which the window may have made less than was asked.
+    let now = Cocoa.bounds(drawer).size.height
+    let room = Cocoa.bounds(Cocoa.superview(drawer)).size.height - HEADER - 160.0
+    let next = if now - by > room { room } else if now - by < 100.0 { 100.0 } else { now - by }
+    Cocoa.set_constant(tall, next)
+}
+
+pub fn Window.set_title(w: Window, title: str) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_title(w.win, ns(title)) }
 }
 
 /// Sets the size of what is inside the frame, as dragging the corner would.
@@ -172,7 +328,7 @@ pub fn Window.visible(w: Window) -> bool needs { Ui } { objc.with_autorelease_po
 /// The number `screencapture -l` takes. Below 1 until the window was first shown.
 pub fn Window.number(w: Window) -> i64 needs { Ui } { objc.with_autorelease_pool() { Cocoa.window_number(w.win) } }
 
-/// Draws the whole window, frame and all, into a PNG file. Materials behind it are not drawn.
+/// Draws the whole window into a PNG file.
 pub fn Window.snapshot(w: Window, path: str) -> bool needs { Ui } {
     objc.with_autorelease_pool() {
         let frame = Cocoa.superview(Cocoa.content_view(w.win))
@@ -183,83 +339,43 @@ pub fn Window.snapshot(w: Window, path: str) -> bool needs { Ui } {
     }
 }
 
-/// One thing in the toolbar. Buttons send `Command { id }`; ids are above 0.
-pub enum ToolbarItem {
-    Button { id: i64, symbol: str, label: str, tooltip: str },
-    /// The standard button that shows and hides the sidebar.
-    Sidebar,
-    /// The line between the sidebar's part of the toolbar and the content's.
-    Divider,
-    Space,
-}
-
-pub fn Window.set_toolbar(w: Window, items: [ToolbarItem]) needs { Ui } {
+/// The same as pressing a key: "return", "escape", "up", "down", "command-l" or "command-k". For
+/// tests.
+pub fn Window.press_key(w: Window, name: str) needs { Ui } {
     objc.with_autorelease_pool() {
-        let order = new_list()
-        let made = new_dict()
-        for item in items {
-            match item {
-                .Button { id, symbol, label, tooltip } => {
-                    let name = ns("c$id")
-                    let button = auto(Cocoa.init_toolbar_item(Cocoa.alloc(Cocoa.toolbar_item_class()), name))
-                    Cocoa.set_tag(button, id)
-                    Cocoa.set_target(button, .Some(w.me))
-                    Cocoa.set_action(button, sel(c"act:"))
-                    Cocoa.set_bordered(button, true)
-                    // Otherwise AppKit enables it again by itself.
-                    Cocoa.set_autovalidates(button, false)
-                    dress(button, symbol, label, tooltip)
-                    Cocoa.put(made, button, name)
-                    Cocoa.push(order, name)
-                }
-                .Sidebar => Cocoa.push(order, ns("NSToolbarToggleSidebarItem")),
-                .Divider => Cocoa.push(order, ns("NSToolbarSidebarTrackingSeparatorItemIdentifier")),
-                .Space => Cocoa.push(order, ns("NSToolbarFlexibleSpaceItem")),
-            }
+        let (text, code, held): (str, u16, u64) = match name {
+            "return" => ("\r", 36, 0)
+            "command-l" => ("l", 37, 1048576)
+            "command-k" => ("k", 40, 1048576)
+            "up" => ("\u{f700}", 126, 0)
+            "down" => ("\u{f701}", 125, 0)
+            _ => ("\u{1b}", 53, 0)
         }
-        let bar = auto(Cocoa.init_identifier(Cocoa.alloc(Cocoa.toolbar_class()), ns("main")))
-        hang(bar, c"items", made)
-        hang(bar, c"order", order)
-        Cocoa.set_display_mode(bar, 2)
-        Cocoa.set_delegate(bar, w.me)
-        Cocoa.set_toolbar(w.win, bar)
-        hang(w.win, c"items", made)
+        let event = Cocoa.key_event(Cocoa.event_class(), 10, objc.CgPoint.zero(), held, 0.0, Cocoa.window_number(w.win), .None, ns(text), ns(text), false, code)
+        // A shortcut goes to the menus by way of the app's own queue.
+        if held != 0 { Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), event, false) }
+        else if !Cocoa.equivalent(w.win, event) { Cocoa.send_window_event(w.win, event) }
     }
 }
 
-fn dress(button: Obj, name: str, label: str, tooltip: str) needs { Raw } {
-    Cocoa.set_label(button, ns(label))
-    Cocoa.set_palette_label(button, ns(label))
-    Cocoa.set_tooltip(button, ns(tooltip))
-    // The label is what a screen reader says for the symbol.
-    if symbol(name, label) is .Some(image) { Cocoa.set_image(button, .Some(image)) }
-}
-
-fn toolbar_item(w: Window, id: i64) -> Option<Obj> needs { Raw } {
-    let .Some(items) = hung(w.win, c"items") else { return .None }
-    Cocoa.lookup(items, ns("c$id"))
-}
-
-/// Changes a toolbar button that `set_toolbar` made.
-pub fn Window.set_toolbar_item(w: Window, id: i64, symbol: str, label: str, tooltip: str) needs { Ui } {
+/// The same as clicking the button with this tag with the pointer: what is at its middle gets the
+/// click. False when something else is there. For tests.
+pub fn Window.click(w: Window, id: i64) -> bool needs { Ui } {
     objc.with_autorelease_pool() {
-        if toolbar_item(w, id) is .Some(button) { dress(button, symbol, label, tooltip) }
-    }
-}
-
-pub fn Window.set_toolbar_enabled(w: Window, id: i64, enabled: bool) needs { Ui } {
-    objc.with_autorelease_pool() {
-        if toolbar_item(w, id) is .Some(button) { Cocoa.set_enabled(button, enabled) }
-    }
-}
-
-/// The same as clicking the toolbar button; false when it is missing or disabled. For tests.
-pub fn Window.press_toolbar(w: Window, id: i64) -> bool needs { Ui } {
-    objc.with_autorelease_pool() {
-        if toolbar_item(w, id) is .Some(button) && Cocoa.is_enabled(button) {
-            Cocoa.send_action(Cocoa.shared_app(Cocoa.app_class()), sel(c"act:"), .Some(w.me), .Some(button))
-        } else {
-            false
-        }
+        let .Some(root) = hung(w.win, c"root") else { return false }
+        let .Some(button) = Cocoa.view_with_tag(root, id) else { return false }
+        let size = Cocoa.bounds(button).size
+        let at = Cocoa.convert_to(button, objc.CgPoint.new(size.width / 2.0, size.height / 2.0), .None)
+        let frame = Cocoa.superview(Cocoa.content_view(w.win))
+        // The button itself, or a word that lies on it.
+        if !(Cocoa.hit(frame, objc.CgPoint.new(at.x, at.y)) is .Some(got) && Cocoa.descends(got, button)) { return false }
+        let number = Cocoa.window_number(w.win)
+        let c = Cocoa.event_class()
+        let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 0.0)
+        let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 1.0)
+        // The button takes the release from the queue while it follows the press.
+        Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
+        Cocoa.send_window_event(w.win, down)
+        true
     }
 }

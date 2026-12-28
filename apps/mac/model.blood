@@ -254,7 +254,7 @@ fn what_can(m: Model) -> Can {
         .Project { id } => {
             if project_at(m, id) is .None { return Can {} }
             let asking = (m.flights.any { f => f.project == id && f.call is .Trust })
-            Can { create: up && trusted(m, id) && !creating(m, id), trust: up && !trusted(m, id) && !asking }
+            Can { create: can_create(m), trust: up && !trusted(m, id) && !asking }
         }
         .Workspace { id } => {
             let .Some(i) = ws_at(m, id) else { return Can {} }
@@ -263,7 +263,7 @@ fn what_can(m: Model) -> Can {
             let ok = idle && trusted(m, w.project)
             let running = w.status == "ready" || w.status == "degraded"
             Can {
-                create: up && trusted(m, w.project) && !creating(m, w.project)
+                create: can_create(m)
                 open: (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
                 copy_path: w.path != "" && w.status != "creating" && w.status != "destroying"
                 copy_url: up && running && (w.services.any { s => s.address != "" })
@@ -277,9 +277,12 @@ fn what_can(m: Model) -> Can {
                 stop_program: idle && (w.programs.any { p => p.status == "running" })
             }
         }
-        _ => Can {}
+        _ => Can { create: can_create(m) }
     }
 }
+
+/// Whether a workspace can be made of some project, wherever one is looking.
+fn can_create(m: Model) -> bool { m.link is .Up && (m.projects.any { p => p.trusted && !creating(m, p.id) }) }
 
 fn creating(m: Model, project: i64) -> bool { (m.flights.any { f => f.project == project && f.call is .Create }) }
 

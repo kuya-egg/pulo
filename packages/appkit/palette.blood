@@ -1,0 +1,152 @@
+/// The palette: a field to type in over a list of results, on a card in the upper part of the
+/// window. What is typed comes back as `Typed`, the arrows as `Moved`, Return and a click as
+/// `Picked`, and Escape or a click beside the card as `Dismissed`. What it lists is the caller's.
+namespace appkit
+
+const PALETTE_WIDE: f64 = 600.0
+const PALETTE_FIELD: f64 = 52.0
+const PALETTE_ROW: f64 = 36.0
+/// How many results show at once; the rest are scrolled to.
+const PALETTE_ROWS: u64 = 9
+
+@derive(Copy)
+pub struct Palette {
+    priv shade: Obj,
+    priv card: Obj,
+    priv field: Obj,
+    priv list: Sidebar,
+    priv none: Obj,
+    /// How high the results are, and how far down the card starts.
+    priv high: Obj,
+    priv top: Obj,
+}
+
+/// The palette, made once and put on the window each time it is asked for.
+pub fn App.palette(a: App, placeholder: str) -> Palette needs { Ui } {
+    objc.with_autorelease_pool() {
+        let shade = keep(auto(Cocoa.init_frame(Cocoa.alloc(shade_class()), zero_rect())))
+        surface(shade, color(BLACK, 0.4), 0.0)
+        manual(shade)
+        let card = filled(RAISED, 12.0)
+        edge(card, color(WHITE, LINE_STRONG))
+        manual(card)
+        Cocoa.add_subview(shade, card)
+        pin(Cocoa.center_x(card), Cocoa.center_x(shade), 0.0)
+        pin_size(Cocoa.width(card), PALETTE_WIDE)
+        let top = Cocoa.equal(Cocoa.top(card), Cocoa.top(shade), 120.0)
+        Cocoa.set_active(top, true)
+
+        let glass = glyph("magnifyingglass", 14.0, 0.23)
+        tint(glass, .Quiet)
+        manual(glass)
+        Cocoa.add_subview(card, glass)
+        let field = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+        Cocoa.set_bezeled(field, false)
+        Cocoa.set_draws_background(field, false)
+        Cocoa.set_focus_ring(field, 1)
+        Cocoa.set_font(field, font(.Regular, 15.0))
+        Cocoa.set_text_color(field, solid(TEXT))
+        Cocoa.set_placeholder_text(Cocoa.cell_of(field), styled(placeholder, font(.Regular, 15.0), solid(FAINT), 0.0, 0))
+        Cocoa.set_single_line(Cocoa.cell_of(field), true)
+        Cocoa.set_delegate(field, a.me)
+        Cocoa.set_accessibility(field, ns(placeholder))
+        manual(field)
+        Cocoa.add_subview(card, field)
+        pin(Cocoa.leading(glass), Cocoa.leading(card), 18.0)
+        pin(Cocoa.center_y(glass), Cocoa.top(card), PALETTE_FIELD / 2.0)
+        pin(Cocoa.leading(field), Cocoa.leading(card), 44.0)
+        pin(Cocoa.trailing(field), Cocoa.trailing(card), -16.0)
+        pin(Cocoa.center_y(field), Cocoa.top(card), PALETTE_FIELD / 2.0)
+        let line = hairline(false)
+        Cocoa.add_subview(card, line)
+        span(line, card)
+        pin(Cocoa.top(line), Cocoa.top(card), PALETTE_FIELD)
+
+        let list = a.results(PALETTE_LIST)
+        manual(list.scroll)
+        Cocoa.add_subview(card, list.scroll)
+        span(list.scroll, card)
+        pin(Cocoa.top(list.scroll), Cocoa.top(card), PALETTE_FIELD + 7.0)
+        pin(Cocoa.bottom(list.scroll), Cocoa.bottom(card), -7.0)
+        let high = Cocoa.fixed(Cocoa.height(list.scroll), PALETTE_ROW)
+        Cocoa.set_active(high, true)
+        let none = caption("", .Regular, 13.0, SECONDARY)
+        manual(none)
+        Cocoa.add_subview(card, none)
+        pin(Cocoa.leading(none), Cocoa.leading(card), 18.0)
+        Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(none), Cocoa.trailing(card), -18.0), true)
+        pin(Cocoa.center_y(none), Cocoa.center_y(list.scroll), 0.0)
+        hang(shade, c"card", card)
+        hang(shade, c"field", field)
+        hang(shade, c"buttons", new_list())
+        hang(shade, c"fields", new_list())
+        hang(shade, c"me", a.me)
+        Palette { shade: shade, card: card, field: field, list: list, none: keep(none), high: keep(high), top: keep(top) }
+    }
+}
+
+/// Puts the palette on the window, empty, with the keyboard in its field.
+pub fn Window.open_palette(w: Window, p: Palette) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(root) = hung(w.win, c"root") else { return }
+        Cocoa.set_recalculates_keys(w.win, false)
+        // It may still be on its way out from the last time.
+        hang_str(p.shade, c"then", "")
+        unhang(p.shade, c"gone")
+        Cocoa.set_accessibility_hidden(p.shade, false)
+        Cocoa.set_alpha(p.shade, 1.0)
+        Cocoa.remove_from_superview(p.shade)
+        Cocoa.add_subview(root, p.shade)
+        cover(p.shade, root)
+        Cocoa.set_constant(p.top, (Cocoa.bounds(root).size.height * 0.18).floor())
+        hang(w.win, c"dialog", p.shade)
+        if hung(w.win, c"body") is .Some(behind) { Cocoa.set_accessibility_hidden(behind, true) }
+        if Cocoa.first_responder(w.win) is .Some(before) { hang(p.shade, c"focus", before) }
+        Cocoa.set_string_value(p.field, ns(""))
+        Cocoa.layout_now(p.shade)
+        let _ = Cocoa.make_first_responder(w.win, p.field)
+        // Asked for with a key, it is there almost at once.
+        let seconds = if by_key() { 0.1 } else { 0.16 }
+        hang_str(p.shade, c"quick", if by_key() { "1" } else { "" })
+        fade(p.shade, 0.0, 1.0, seconds, 0.0, "dialog-in")
+        scale(p.card, 0.98, 1.0, seconds, "dialog-in", false)
+    }
+}
+
+/// Takes the palette, or a dialog, off the window.
+pub fn Window.dismiss(w: Window) needs { Ui } {
+    objc.with_autorelease_pool() { dismiss(w.win) }
+}
+
+/// Shows `rows` with the one at `picked` selected; with none, says `nothing`.
+pub fn Palette.set(p: Palette, rows: [SideRow], picked: u64, nothing: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        put_text(p.none, nothing)
+        Cocoa.set_hidden(p.none, !rows.is_empty())
+        let shown = std.num.max(std.num.min(rows.len(), PALETTE_ROWS), 1)
+        Cocoa.set_constant(p.high, shown.to_f64() * PALETTE_ROW)
+        Cocoa.layout_now(p.card)
+        p.list.set_rows(rows)
+        if picked < rows.len() {
+            p.list.select(.Some(picked))
+            Cocoa.scroll_row_to_visible(p.list.table, picked.to_i64())
+        } else {
+            p.list.select(.None)
+        }
+    }
+}
+
+/// The same as typing into the field. For tests.
+pub fn Palette.type_text(p: Palette, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_string_value(p.field, ns(text))
+        if hung(p.shade, c"me") is .Some(me) { emit(me, "typed", 0, 0, [text.clone()]) }
+    }
+}
+
+/// The same as clicking the result at `row`. For tests.
+pub fn Palette.click(p: Palette, row: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(p.shade, c"me") is .Some(me) { emit(me, "picked", PALETTE_LIST, row.to_i64(), []) }
+    }
+}

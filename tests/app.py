@@ -19,7 +19,7 @@ APP = os.path.join(W.ROOT, "dist", "Pulo.app", "Contents", "MacOS", "Pulo")
 SHOTS = os.path.abspath(sys.argv[2]) if sys.argv[1:2] == ["--shots"] else None
 W.ENV.update(PULO_FIRST_PORT="45000")
 # As in apps/mac/view.blood.
-NEW, ADD, COPY_PATH, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TRUST, START_STOP = 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16
+NEW, ADD, COPY_PATH, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TRUST, START_STOP, SIDEBAR, PALETTE = 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18
 OPEN_APP, COPY_SERVICE, STOP_PROGRAM = 1000, 3000, 5000
 
 
@@ -59,6 +59,21 @@ class App:
             assert time.time() < end, "never showed %r without %r:\n%s" % (texts, without, screen)
             time.sleep(0.03)
 
+    def motions(self):
+        """What started moving since the last call: (kind, milliseconds, milliseconds before)."""
+        return [(k, int(ms), int(wait)) for k, ms, wait in (l.split() for l in self.tell("motions").splitlines())]
+
+    def kinds(self):
+        return {k for k, _, _ in self.motions()}
+
+    def moving(self):
+        """What is moving now, as drawn: (animations, opacity, offset, scale, stroke, y)."""
+        out = []
+        for line in self.tell("moving").splitlines():
+            keys, opacity, shift, scale, stroke, _, y = line.split()
+            out.append((set(keys.strip(",").split(",")), int(opacity) / 100, int(shift) / 100, int(scale) / 100, int(stroke) / 100, int(y)))
+        return out
+
     def shot(self, name):
         if SHOTS:
             os.makedirs(SHOTS, exist_ok=True)
@@ -70,6 +85,155 @@ class App:
 def memory(pid):
     out = subprocess.run(["/usr/bin/footprint", str(pid)], capture_output=True, text=True, timeout=10).stdout
     return next((line.split("Footprint:")[1].split("(")[0].strip() for line in out.splitlines() if "Footprint:" in line), "?")
+
+
+def cpu_seconds(pid):
+    said = subprocess.run(["/bin/ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+    total = 0.0
+    for part in said.split(":"):
+        total = total * 60 + float(part)
+    return total
+
+
+def motion_story(app):
+    """With a ready workspace on the window: what moves, when it doesn't, and what idle costs."""
+    app.motions()
+    app.do("row This Mac")
+    assert {"select", "enter"} <= app.kinds(), "another page didn't come in"
+    time.sleep(2.5)  # several polls
+    again = app.kinds() & {"select", "enter", "status", "row-in", "row-out", "draw"}
+    assert not again, "polling moved: %s" % again
+
+    # A second change half way starts from where the first has got to. Rows close together glide.
+    app.do("row agent-1")
+    time.sleep(0.6)
+    app.do("slow 20")
+    highlight = lambda: [y for keys, _, _, _, _, y in app.moving() if keys == {"shift"}]
+    app.do("row notes")
+    time.sleep(1.2)
+    before = highlight()
+    app.do("row agent-1")
+    after = highlight()
+    assert len(before) == 1 and len(after) == 1 and abs(before[0] - after[0]) <= 6, "the highlight jumped: %s %s" % (before, after)
+    time.sleep(0.8)
+    later = highlight()
+    assert later[0] > after[0], "the highlight didn't turn back: %s %s" % (after, later)
+    entering = [o for keys, o, _, _, _, _ in app.moving() if {"shift", "opacity"} <= keys]
+    assert entering and all(o < 1 for o in entering), "the page wasn't part way in: %s" % entering
+    app.do("slow 1")
+    time.sleep(5)  # what was started slowed runs out
+    app.motions()
+    app.do("row This Mac")  # far down: faded there, not glided
+    said = app.motions()
+    assert ("select", 120, 0) in said and not highlight(), "%s %s" % (said, app.moving())
+    assert max(wait + ms for k, ms, wait in said if k == "enter") <= 200, "a new page must be readable in 200 ms: %s" % said
+    time.sleep(0.5)
+
+    app.do("reduce on")
+    app.motions()
+    app.do("row agent-1")
+    assert {"select", "enter"} <= app.kinds()
+    assert all(t == 0 and c == 1 for _, _, t, c, _, _ in app.moving()), "something moved with Reduce Motion: %s" % app.moving()
+    app.do("menu %d" % REMOVE)
+    app.see("Sheet: Remove agent-1?")
+    assert all(t == 0 and c == 1 for _, _, t, c, _, _ in app.moving())
+    app.do("key escape")
+    app.do("reduce off")
+    time.sleep(0.4)
+
+    app.motions()
+    app.do("click %d" % LOGS)  # a real press and release, over the see-through title bar
+    app.see("Log web:")
+    said = app.motions()
+    assert {"press", "release", "drawer"} <= {k for k, _, _ in said}, said
+    assert ("drawer", 250, 0) in said, said
+    time.sleep(0.6)
+    app.do("key command-l")
+    app.see(without=["Log web"])
+    assert ("drawer", 100, 0) in app.motions(), "⌘L must be quick"
+    app.do("menu %d" % REMOVE)
+    app.see("Sheet: Remove agent-1?")
+    assert ("dialog-in", 160, 0) in app.motions()
+    app.do("key escape")
+    app.see("Sheet: \n")
+    assert ("dialog-out", 110, 0) in app.motions()
+
+    time.sleep(2)
+    app.do("activate")
+    app.do("rest 12000")
+    time.sleep(1)
+    used, began = cpu_seconds(app.p.pid), time.time()
+    time.sleep(8)
+    share = (cpu_seconds(app.p.pid) - used) / (time.time() - began)
+    time.sleep(3)
+    assert app.moving() == [], "idle, yet moving: %s" % app.moving()
+    print("        idle CPU: %.1f%%" % (share * 100), flush=True)
+    assert share < 0.03, "idle CPU %.1f%%" % (share * 100)
+    W.say("motions start when something changes, turn from where they are, and only fade with Reduce Motion")
+
+
+def palette_story(app):
+    """With a ready workspace on the window: the ⌘K palette, opened, searched, used and put away."""
+    closed = "Sheet: \n"
+    app.motions()
+    app.do("key command-k")
+    screen = app.see("Sheet: Palette", "* Open App", "- Stop", "- agent-1  notes", "- Add Project…")
+    assert "- Start  " not in screen and "- Trust" not in screen, "offers what can't be done:\n%s" % screen
+    assert ("dialog-in", 100, 0) in app.motions(), "opened with a key it must be quick"
+    app.shot("palette")
+    app.do("menu %d" % RESET)  # a sheet: the menus do nothing behind it
+    app.see("notes · Ready", without=["Resetting"])
+    app.do("search sto")
+    app.see("Search: sto", "* Stop")
+    app.shot("palette-filtered")
+    app.do("search zzzz")
+    app.see("No results")
+    app.shot("palette-empty")
+    app.do("key return")  # nothing to run
+    app.see("Sheet: Palette")
+    app.do("key escape")
+    app.see(closed)
+
+    app.do("click %d" % PALETTE)  # the sidebar's search button, by the pointer
+    app.see("Sheet: Palette")
+    app.do("key command-k")
+    app.see(closed)
+
+    app.do("menu %d" % PALETTE)
+    app.do("search this mac")
+    app.see("* This Mac")
+    app.do("key return")
+    app.see(closed, "This Mac  Pulo uses")
+    app.do("menu %d" % PALETTE)
+    app.do("search agent")
+    app.see("* agent-1  notes")
+    app.do("key return")
+    app.see(closed, "agent-1  notes · Ready")
+
+    app.do("menu %d" % PALETTE)
+    app.do("search re")
+    first = next(l for l in app.see("Search: re").splitlines() if l.startswith("* "))
+    app.do("key down")
+    app.see("Search: re", without=[first])
+    app.do("key up")
+    app.see(first)
+    app.do("search show logs")
+    app.see("* Show Logs")
+    app.do("result 0")
+    app.see(closed, "Log web:")
+    app.do("menu %d" % PALETTE)
+    app.do("search hide logs")
+    app.do("key return")
+    app.see(closed, without=["Log web"])
+
+    app.do("menu %d" % PALETTE)
+    app.do("search remove")
+    app.see("* Remove…")
+    app.do("key return")
+    app.see("Sheet: Remove agent-1?")  # removing still asks
+    app.do("key escape")
+    app.see(closed, "agent-1  notes · Ready")
+    W.say("the palette opens, filters, runs, goes places and closes")
 
 
 def story():
@@ -91,9 +255,6 @@ def story():
     app.do("folder " + W.REPO)
     app.see("haven't been approved", "setup: npm ci", "app web: node server.js", "Can: trust")
     app.shot("not-approved")
-    app.do("light")
-    app.shot("not-approved-light")
-    app.do("dark")
     app.cannot("toolbar %d" % NEW)
     app.do("press %d" % TRUST)
     app.see("No workspaces in notes yet.", "Can: create")
@@ -104,12 +265,19 @@ def story():
     app.do("toolbar %d" % NEW)
     app.see("Sheet: New Workspace")
     app.shot("new")
+    app.do("key escape")
+    app.see("Sheet: \n", "No workspaces in notes yet.")
+    app.do("toolbar %d" % NEW)
+    app.see("Sheet: New Workspace")
     began = time.time()
+    app.motions()
     app.do("answer 0")
     app.see("Creating", "Copy the code", ">1   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
+    said = app.kinds()
+    assert {"row-in", "draw", "fill", "status"} <= said, "a creation must show its steps finishing: %s" % said
     w = json.loads(W.pulo("show", "agent-1", "--json"))
     port, address = w["apps"][0]["port"], w["services"][0]["address"]
     assert W.NOTES in W.get(port)[1], "npm and node were not found by a daemon the app started"
@@ -132,25 +300,33 @@ def story():
     assert "listening on port" in app.tell("logtext")
     W.pulo("run", "agent-1", "--", "echo", "hello from an agent")
     app.see("run-", "hello from an agent")
-    app.shot("ready")
-    app.do("light")
-    app.shot("ready-light")
-    if SHOTS:  # The accent colour only shows in the active window.
+    if SHOTS:  # The window's buttons only have their colours while it is in front.
         app.do("activate")
-        app.shot("active-light")
+    app.shot("ready")
+    app.do("menu %d" % SIDEBAR)
+    app.shot("sidebar-hidden")
+    app.do("toolbar %d" % SIDEBAR)  # the header's button, there while the sidebar is away
+    app.cannot("toolbar %d" % OPEN_APP)
     app.do("log 3")
     app.see("Log run-", "\nhello from an agent")
     app.do("menu %d" % LOGS)
     app.see(without=["Log web", "Log run-"])
 
+    palette_story(app)
+    motion_story(app)
+
     # Wrecked by the agent, reset by the person in Terminal: the app follows.
+    app.motions()
     W.psql(url, "drop table notes")
     app.see("Problem", "unhealthy")
-    app.shot("degraded-light")
-    app.do("dark")
+    assert {"status", "pulse"} <= app.kinds()
     app.shot("degraded")
     reset = subprocess.Popen([W.PULO, "reset", "agent-1"], env=W.ENV, cwd=W.REPO, stdout=subprocess.DEVNULL)
     app.see("Resetting", "Can: ", without=["Can: create open copy_path copy_url stop"])
+    app.do("close")
+    time.sleep(0.2)
+    assert not [m for m in app.moving() if {"spin", "breathe"} & m[0]], "an arc turns in a closed window"
+    app.do("reopen")
     app.cannot("toolbar %d" % RESET)
     app.shot("resetting")
     assert reset.wait(20) == 0
@@ -188,6 +364,10 @@ def story():
     app.do("size 700 460")
     app.do("row agent-1")
     app.shot("small")
+    app.do("toolbar %d" % LOGS)  # behind More at this width
+    app.see("Log web:")
+    app.do("toolbar %d" % LOGS)
+    app.see(without=["Log web"])
     app.do("size 960 640")
     app.do("row This Mac")
     app.do("row agent-1")
@@ -198,6 +378,12 @@ def story():
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     app.shot("remove")
+    app.do("key return")  # removing is never what Return does
+    app.see("Sheet: Remove agent-1?")
+    app.do("key escape")
+    app.see("Sheet: \n", "notes · Ready")
+    app.do("menu %d" % REMOVE)
+    app.see("Sheet: Remove agent-1?")
     # The agent goes on writing while the question is open.
     with open(os.path.join(w["path"], "later.txt"), "w") as f:
         f.write("more work\n")
@@ -235,11 +421,13 @@ def story():
     app.see("notes · Ready")
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
+    app.motions()
     app.do("answer 0")
     app.see("No workspaces in notes yet.", ">0 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")
+    assert "row-out" in app.kinds()
     W.say("quitting left the workspace running; removing it after a second look worked")
 
     # An app that can't start: the failing step and its reason are shown.
@@ -255,6 +443,11 @@ def story():
     app.do("answer 0")
     app.see("notes · Failed", "Create failed: The app web exited.", "the port is taken", "then press Start", "[xmark] Start apps", seconds=30)
     app.shot("failed")
+    app.do("row notes")
+    time.sleep(0.6)
+    app.motions()
+    app.do("row broken")
+    assert not app.kinds() & {"draw", "fill", "status"}, "a page that opens must not replay what had happened"
     W.say("a failure names its step, reason and next move")
     app.p.stdin.write("quit\n")
     app.p.wait(5)

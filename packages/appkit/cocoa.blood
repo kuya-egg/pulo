@@ -20,9 +20,6 @@ pub extern service Cocoa {
     @objc_class("NSAppearance") fn appearance_class() -> objc.ObjcClass
     @objc_class("NSWindow") fn window_class() -> objc.ObjcClass
     @objc_class("NSView") fn view_class() -> objc.ObjcClass
-    @objc_class("NSViewController") fn controller_class() -> objc.ObjcClass
-    @objc_class("NSSplitViewController") fn split_class() -> objc.ObjcClass
-    @objc_class("NSSplitViewItem") fn split_item_class() -> objc.ObjcClass
     @objc_class("NSScrollView") fn scroll_class() -> objc.ObjcClass
     @objc_class("NSStackView") fn stack_class() -> objc.ObjcClass
     @objc_class("NSTableView") fn table_class() -> objc.ObjcClass
@@ -37,17 +34,12 @@ pub extern service Cocoa {
     @objc_class("NSImageView") fn image_view_class() -> objc.ObjcClass
     @objc_class("NSFont") fn font_class() -> objc.ObjcClass
     @objc_class("NSColor") fn color_class() -> objc.ObjcClass
-    @objc_class("NSToolbar") fn toolbar_class() -> objc.ObjcClass
-    @objc_class("NSToolbarItem") fn toolbar_item_class() -> objc.ObjcClass
     @objc_class("NSMenu") fn menu_class() -> objc.ObjcClass
     @objc_class("NSMenuItem") fn menu_item_class() -> objc.ObjcClass
-    @objc_class("NSAlert") fn alert_class() -> objc.ObjcClass
     @objc_class("NSOpenPanel") fn open_panel_class() -> objc.ObjcClass
     @objc_class("NSWorkspace") fn workspace_class() -> objc.ObjcClass
     @objc_class("NSURL") fn url_class() -> objc.ObjcClass
     @objc_class("NSPasteboard") fn pasteboard_class() -> objc.ObjcClass
-    @objc_class("NSBox") fn box_class() -> objc.ObjcClass
-    @objc_class("NSProgressIndicator") fn progress_class() -> objc.ObjcClass
     @objc_class("NSImageSymbolConfiguration") fn symbol_config_class() -> objc.ObjcClass
 
     // Objects, strings and collections.
@@ -99,26 +91,17 @@ pub extern service Cocoa {
     // Windows and layout.
     @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Obj, move frame: objc.CgRect, style: u64, backing: u64, later: bool) -> Obj
     @objc("setReleasedWhenClosed:") fn set_released_when_closed(w: Obj, yes: bool)
-    @objc("setContentViewController:") fn set_content_controller(w: Obj, c: Obj)
     @objc("setContentSize:") fn set_content_size(w: Obj, move size: objc.CgSize)
     @objc("setContentMinSize:") fn set_content_min(w: Obj, move size: objc.CgSize)
     @objc("center") fn center(w: Obj)
     @objc("setFrameAutosaveName:") fn set_autosave(w: Obj, name: Obj) -> bool
     @objc("setTitle:") fn set_title(o: Obj, title: Obj)
-    @objc("setSubtitle:") fn set_subtitle(w: Obj, subtitle: Obj)
-    @objc("setToolbarStyle:") fn set_toolbar_style(w: Obj, style: i64)
-    @objc("setToolbar:") fn set_toolbar(w: Obj, bar: Obj)
     @objc("makeKeyAndOrderFront:") fn show(w: Obj, sender: Option<Obj>)
     @objc("performClose:") fn perform_close(w: Obj, sender: Option<Obj>)
     @objc("isVisible") fn is_visible(w: Obj) -> bool
     @objc("windowNumber") fn window_number(w: Obj) -> i64
     @objc("window") fn window_of(o: Obj) -> Obj
-    @objc("window") fn window_of_alert(alert: Obj) -> Obj
-    @objc("sheetParent") fn sheet_parent(w: Obj) -> Option<Obj>
     @objc("attachedSheet") fn attached_sheet(w: Obj) -> Option<Obj>
-    @objc("endSheet:") fn end_sheet(w: Obj, sheet: Obj)
-    @objc("orderOut:") fn order_out(w: Obj, sender: Option<Obj>)
-    @objc("setInitialFirstResponder:") fn set_first_responder(w: Obj, v: Obj)
     @objc("makeFirstResponder:") fn make_first_responder(w: Obj, v: Obj) -> bool
     @objc("setNextKeyView:") fn set_next_key(v: Obj, next: Obj)
     @objc("contentView") fn content_view(o: Obj) -> Obj
@@ -129,18 +112,6 @@ pub extern service Cocoa {
     @objc("representationUsingType:properties:") fn image_data(rep: Obj, kind: u64, properties: Obj) -> Option<Obj>
     @objc("writeToFile:atomically:") fn write_file(data: Obj, path: Obj, atomically: bool) -> bool
 
-    @objc("sidebarWithViewController:") fn sidebar_item(c: objc.ObjcClass, vc: Obj) -> Obj
-    @objc("splitViewItemWithViewController:") fn split_item(c: objc.ObjcClass, vc: Obj) -> Obj
-    @objc("addSplitViewItem:") fn add_split_item(split: Obj, item: Obj)
-    @objc("splitView") fn split_view(split: Obj) -> Obj
-    @objc("setVertical:") fn set_vertical(split: Obj, vertical: bool)
-    @objc("setMinimumThickness:") fn set_min_thickness(item: Obj, value: f64)
-    @objc("setMaximumThickness:") fn set_max_thickness(item: Obj, value: f64)
-    @objc("setCanCollapse:") fn set_can_collapse(item: Obj, yes: bool)
-    @objc("setCollapsed:") fn set_collapsed(item: Obj, yes: bool)
-    @objc("isCollapsed") fn is_collapsed(item: Obj) -> bool
-    @objc("setHoldingPriority:") fn set_holding(item: Obj, priority: f32)
-    @objc("setView:") fn set_view(vc: Obj, v: Obj)
 
     @objc("addSubview:") fn add_subview(v: Obj, child: Obj)
     @objc("removeFromSuperview") fn remove_from_superview(v: Obj)
@@ -149,7 +120,6 @@ pub extern service Cocoa {
     @objc("setFrame:") fn set_frame(v: Obj, move frame: objc.CgRect)
     @objc("layoutSubtreeIfNeeded") fn layout_now(v: Obj)
     @objc("setTranslatesAutoresizingMaskIntoConstraints:") fn set_autoresizing(v: Obj, yes: bool)
-    @objc("safeAreaLayoutGuide") fn safe_area(v: Obj) -> Obj
     @objc("leadingAnchor") fn leading(v: Obj) -> Obj
     @objc("trailingAnchor") fn trailing(v: Obj) -> Obj
     @objc("topAnchor") fn top(v: Obj) -> Obj
@@ -180,23 +150,9 @@ pub extern service Cocoa {
     /// `NSEdgeInsets` is four doubles, as a rectangle is: top, left, bottom, right.
     @objc("setEdgeInsets:") fn set_insets(stack: Obj, move insets: objc.CgRect)
 
-    @objc("setBoxType:") fn set_box_type(box: Obj, kind: u64)
-    @objc("setTitlePosition:") fn set_title_position(box: Obj, position: u64)
-    @objc("setBorderWidth:") fn set_border_width(box: Obj, value: f64)
-    @objc("setCornerRadius:") fn set_corner_radius(box: Obj, value: f64)
-    @objc("setFillColor:") fn set_fill(box: Obj, color: Obj)
-    @objc("quaternarySystemFillColor") fn card_color(c: objc.ObjcClass) -> Obj
-    @objc("setControlSize:") fn set_control_size(o: Obj, size: u64)
-    @objc("startAnimation:") fn start_animation(wheel: Obj, sender: Option<Obj>)
     @objc("configurationWithPointSize:weight:") fn symbol_size(c: objc.ObjcClass, points: f64, weight: f64) -> Obj
     @objc("setSymbolConfiguration:") fn set_symbol_configuration(picture: Obj, configuration: Obj)
     @objc("setContentTintColor:") fn set_tint(o: Obj, color: Option<Obj>)
-    @objc("setBezelColor:") fn set_bezel_color(button: Obj, color: Obj)
-    @objc("controlAccentColor") fn accent_color(c: objc.ObjcClass) -> Obj
-    @objc("systemGreenColor") fn green(c: objc.ObjcClass) -> Obj
-    @objc("systemOrangeColor") fn orange(c: objc.ObjcClass) -> Obj
-    @objc("systemRedColor") fn red(c: objc.ObjcClass) -> Obj
-    @objc("tertiaryLabelColor") fn tertiary_color(c: objc.ObjcClass) -> Obj
 
     @objc("setDocumentView:") fn set_document(scroll: Obj, v: Obj)
     @objc("documentView") fn document(scroll: Obj) -> Obj
@@ -224,7 +180,6 @@ pub extern service Cocoa {
     @objc("setSortDescriptors:") fn set_sort_descriptors(table: Obj, list: Obj)
     @objc("setColumnAutoresizingStyle:") fn set_column_resizing(table: Obj, style: u64)
     @objc("setAllowsMultipleSelection:") fn set_multiple(table: Obj, yes: bool)
-    @objc("setUsesAlternatingRowBackgroundColors:") fn set_striped(table: Obj, yes: bool)
     @objc("setDataSource:") fn set_data_source(o: Obj, source: Obj)
     @objc("setDelegate:") fn set_delegate(o: Obj, delegate: Obj)
     @objc("noteNumberOfRowsChanged") fn rows_changed(table: Obj)
@@ -256,26 +211,18 @@ pub extern service Cocoa {
     // Controls and text.
     @objc("labelWithString:") fn label(c: objc.ObjcClass, text: Obj) -> Obj
     @objc("wrappingLabelWithString:") fn wrapping_label(c: objc.ObjcClass, text: Obj) -> Obj
-    @objc("buttonWithTitle:target:action:") fn button(c: objc.ObjcClass, title: Obj, target: Obj, action: objc.ObjcSel) -> Obj
-    @objc("buttonWithImage:target:action:") fn image_button(c: objc.ObjcClass, image: Obj, target: Obj, action: objc.ObjcSel) -> Obj
-    @objc("imageViewWithImage:") fn image_view(c: objc.ObjcClass, image: Obj) -> Obj
     @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(c: objc.ObjcClass, name: Obj, description: Obj) -> Option<Obj>
     @objc("setImage:") fn set_image(o: Obj, image: Option<Obj>)
     @objc("setAccessibilityLabel:") fn set_accessibility(o: Obj, label: Obj)
     @objc("setStringValue:") fn set_string_value(o: Obj, value: Obj)
     @objc("stringValue") fn string_value(o: Obj) -> Obj
-    @objc("setPlaceholderString:") fn set_placeholder(o: Obj, value: Obj)
     @objc("setSelectable:") fn set_selectable(o: Obj, yes: bool)
     @objc("setEditable:") fn set_editable(o: Obj, yes: bool)
     @objc("setAlignment:") fn set_text_alignment(o: Obj, alignment: i64)
     @objc("setLineBreakMode:") fn set_line_break(o: Obj, mode: u64)
     @objc("setFont:") fn set_font(o: Obj, font: Obj)
     @objc("setTextColor:") fn set_text_color(o: Obj, color: Obj)
-    @objc("preferredFontForTextStyle:options:") fn text_style(c: objc.ObjcClass, style: Obj, options: Obj) -> Obj
     @objc("monospacedSystemFontOfSize:weight:") fn mono_font(c: objc.ObjcClass, size: f64, weight: f64) -> Obj
-    @objc("smallSystemFontSize") fn small_size(c: objc.ObjcClass) -> f64
-    @objc("secondaryLabelColor") fn secondary_color(c: objc.ObjcClass) -> Obj
-    @objc("labelColor") fn label_color(c: objc.ObjcClass) -> Obj
     @objc("setTag:") fn set_tag(o: Obj, tag: i64)
     @objc("tag") fn tag(o: Obj) -> i64
     @objc("setTarget:") fn set_target(o: Obj, target: Option<Obj>)
@@ -309,12 +256,7 @@ pub extern service Cocoa {
     @objc("setRichText:") fn set_rich(view: Obj, yes: bool)
 
     // Toolbar and menus.
-    @objc("initWithItemIdentifier:") fn init_toolbar_item(o: Obj, id: Obj) -> Obj
-    @objc("setLabel:") fn set_label(o: Obj, label: Obj)
-    @objc("setPaletteLabel:") fn set_palette_label(o: Obj, label: Obj)
     @objc("setBordered:") fn set_bordered(o: Obj, yes: bool)
-    @objc("setAutovalidates:") fn set_autovalidates(o: Obj, yes: bool)
-    @objc("setDisplayMode:") fn set_display_mode(bar: Obj, mode: u64)
     @objc("initWithTitle:") fn init_menu(o: Obj, title: Obj) -> Obj
     @objc("initWithTitle:action:keyEquivalent:") fn init_menu_item(o: Obj, title: Obj, action: Option<objc.ObjcSel>, key: Obj) -> Obj
     @objc("separatorItem") fn separator(c: objc.ObjcClass) -> Obj
@@ -329,11 +271,6 @@ pub extern service Cocoa {
     @objc("performActionForItemAtIndex:") fn perform_item(menu: Obj, i: i64)
 
     // Sheets, panels and the system.
-    @objc("setMessageText:") fn set_message(alert: Obj, text: Obj)
-    @objc("setInformativeText:") fn set_informative(alert: Obj, text: Obj)
-    @objc("addButtonWithTitle:") fn add_alert_button(alert: Obj, title: Obj) -> Obj
-    @objc("setAccessoryView:") fn set_accessory(alert: Obj, v: Obj)
-    @objc("layout") fn layout_alert(alert: Obj)
     @objc("beginSheetModalForWindow:completionHandler:") fn begin_sheet(o: Obj, parent: Obj, handler: Option<Obj>)
     @objc("openPanel") fn open_panel(c: objc.ObjcClass) -> Obj
     @objc("setCanChooseDirectories:") fn set_directories(panel: Obj, yes: bool)
@@ -356,6 +293,200 @@ pub extern service Cocoa {
     @objc("setString:forType:") fn set_pasted(board: Obj, text: Obj, kind: Obj) -> bool
     @objc("stringForType:") fn pasted(board: Obj, kind: Obj) -> Option<Obj>
 
+    // Layers, colours, type and drawing: what the look is made of.
+    @objc_class("NSNumber") fn number_class() -> objc.ObjcClass
+    @objc_class("NSMutableParagraphStyle") fn paragraph_class() -> objc.ObjcClass
+    @objc_class("NSAttributedString") fn attributed_class() -> objc.ObjcClass
+    @objc_class("CAShapeLayer") fn shape_class() -> objc.ObjcClass
+    @objc_class("CABasicAnimation") fn animation_class() -> objc.ObjcClass
+    @objc_class("NSTrackingArea") fn tracking_class() -> objc.ObjcClass
+    @objc_class("NSCursor") fn cursor_class() -> objc.ObjcClass
+    @objc_class("NSTableHeaderView") fn header_class() -> objc.ObjcClass
+    @objc_class("NSTableRowView") fn row_view_class() -> objc.ObjcClass
+
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn srgb(c: objc.ObjcClass, r: f64, g: f64, b: f64, a: f64) -> Obj
+    /// The CGColor of a colour, which layers take.
+    @objc("CGColor") fn cg(color: Obj) -> Obj
+    @objc("setFill") fn set_fill_now(color: Obj)
+    @objc("setWantsLayer:") fn set_wants_layer(v: Obj, yes: bool)
+    @objc("layer") fn layer(v: Obj) -> Obj
+    @objc("setBackgroundColor:") fn set_background(layer: Obj, color: Obj)
+    @objc("setBackgroundColor:") fn set_window_color(w: Obj, color: Obj)
+    @objc("setBorderColor:") fn set_border_color(layer: Obj, color: Obj)
+    @objc("setBorderWidth:") fn set_border_width(layer: Obj, value: f64)
+    @objc("setCornerRadius:") fn set_corner_radius(layer: Obj, value: f64)
+    @objc("setFillColor:") fn set_fill(layer: Obj, color: Obj)
+    @objc("setStrokeColor:") fn set_stroke(layer: Obj, color: Obj)
+    @objc("setLineWidth:") fn set_line_width(layer: Obj, value: f64)
+    @objc("setStrokeEnd:") fn set_stroke_end(layer: Obj, value: f64)
+    @objc("setLineCap:") fn set_line_cap(layer: Obj, cap: Obj)
+    @objc("setContentsScale:") fn set_scale(layer: Obj, value: f64)
+    @objc("setPath:") fn set_path(layer: Obj, path: Obj)
+    @objc("addSublayer:") fn add_sublayer(layer: Obj, child: Obj)
+    fn ellipse_path(move r: objc.CgRect, transform: u64) -> Obj = "CGPathCreateWithEllipseInRect"
+    fn release_path(path: Obj) = "CGPathRelease"
+    fn fill_rect(move r: objc.CgRect) = "NSRectFill"
+    @objc("animationWithKeyPath:") fn basic_animation(c: objc.ObjcClass, path: Obj) -> Obj
+    @objc("setFromValue:") fn set_from(animation: Obj, value: Obj)
+    @objc("setToValue:") fn set_to(animation: Obj, value: Obj)
+    @objc("setDuration:") fn set_duration(animation: Obj, seconds: f64)
+    @objc("setRepeatCount:") fn set_repeats(animation: Obj, count: f32)
+    @objc("setRemovedOnCompletion:") fn set_keep(animation: Obj, removed: bool)
+    @objc("addAnimation:forKey:") fn add_animation(layer: Obj, animation: Obj, key: Obj)
+    @objc("animationForKey:") fn animation(layer: Obj, key: Obj) -> Option<Obj>
+    @objc("numberWithDouble:") fn number(c: objc.ObjcClass, value: f64) -> Obj
+    @objc("fontWithName:size:") fn named_font(c: objc.ObjcClass, name: Obj, size: f64) -> Option<Obj>
+    @objc("systemFontOfSize:weight:") fn system_font(c: objc.ObjcClass, size: f64, weight: f64) -> Obj
+    @objc("initWithString:attributes:") fn init_attributed(o: Obj, text: Obj, attributes: Obj) -> Obj
+    @objc("setAttributedTitle:") fn set_attributed_title(button: Obj, title: Obj)
+    @objc("setAttributedStringValue:") fn set_attributed_value(field: Obj, value: Obj)
+    @objc("drawAtPoint:withAttributes:") fn draw_text(text: Obj, move at: objc.CgPoint, attributes: Obj)
+    @objc("setAlphaValue:") fn set_alpha(v: Obj, value: f64)
+    @objc("setHidden:") fn set_hidden(v: Obj, yes: bool)
+    @objc("isHidden") fn is_hidden(v: Obj) -> bool
+    @objc("intrinsicContentSize") fn intrinsic(v: Obj) -> objc.CgSize
+    @objc("setConstant:") fn set_constant(constraint: Obj, value: f64)
+    @objc("constant") fn constant(constraint: Obj) -> f64
+    @objc("constraintGreaterThanOrEqualToConstant:") fn at_least_fixed(a: Obj, value: f64) -> Obj
+    @objc("setButtonType:") fn set_button_type(button: Obj, kind: u64)
+    @objc("setImagePosition:") fn set_image_position(button: Obj, position: u64)
+    @objc("initWithRect:options:owner:userInfo:") fn init_tracking(o: Obj, move rect: objc.CgRect, options: u64, owner: Obj, info: Option<Obj>) -> Obj
+    @objc("addTrackingArea:") fn add_tracking(v: Obj, area: Obj)
+    @objc("resizeUpDownCursor") fn resize_cursor(c: objc.ObjcClass) -> Obj
+    @objc("addCursorRect:cursor:") fn add_cursor(v: Obj, move r: objc.CgRect, cursor: Obj)
+
+    // The window's own frame.
+    @objc("setContentView:") fn set_content_view(w: Obj, v: Obj)
+    @objc("setTitlebarAppearsTransparent:") fn set_titlebar_transparent(w: Obj, yes: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(w: Obj, visibility: i64)
+    @objc("setTitlebarSeparatorStyle:") fn set_titlebar_separator(w: Obj, style: i64)
+    @objc("performWindowDragWithEvent:") fn drag_window(w: Obj, event: Obj)
+    @objc("performZoom:") fn zoom(w: Obj, sender: Option<Obj>)
+    @objc("firstResponder") fn first_responder(w: Obj) -> Option<Obj>
+    @objc("clickCount") fn click_count(event: Obj) -> i64
+    @objc("deltaY") fn delta_y(event: Obj) -> f64
+    @objc("keyCode") fn key_code(event: Obj) -> u16
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:") fn key_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, text: Obj, plain: Obj, repeat: bool, code: u16) -> Obj
+    @objc("performKeyEquivalent:") fn equivalent(w: Obj, event: Obj) -> bool
+    @objc("sendEvent:") fn send_window_event(w: Obj, event: Obj)
+
+    // Scrolling, lists and fields.
+    @objc_class("NSScroller") fn plain_scroller_class() -> objc.ObjcClass
+    @objc_class("NSBezierPath") fn path_class() -> objc.ObjcClass
+    @objc("setVerticalScroller:") fn set_scroller(scroll: Obj, scroller: Obj)
+    @objc("setHorizontalScroller:") fn set_scroller_across(scroll: Obj, scroller: Obj)
+    @objc("rectForPart:") fn part_rect(scroller: Obj, part: u64) -> objc.CgRect
+    @objc("bezierPathWithRoundedRect:xRadius:yRadius:") fn rounded(c: objc.ObjcClass, move r: objc.CgRect, x: f64, y: f64) -> Obj
+    @objc("fill") fn fill_path(path: Obj)
+    @objc("setCornerView:") fn set_corner(table: Obj, v: Option<Obj>)
+    @c_symbol("appkit_thumb") fn thumb_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgRect) -> ()>
+    @objc("headerView") fn header_of(table: Obj) -> Option<Obj>
+    @objc("setNeedsDisplay:") fn redraw(v: Obj, yes: bool)
+    @objc("setAutorecalculatesKeyViewLoop:") fn set_recalculates_keys(w: Obj, yes: bool)
+    @objc("recalculateKeyViewLoop") fn recalculate_keys(w: Obj)
+    @objc("setScrollerStyle:") fn set_scroller_style(scroll: Obj, style: i64)
+    @objc("setAutomaticallyAdjustsContentInsets:") fn set_auto_insets(scroll: Obj, yes: bool)
+    @objc("setFocusRingType:") fn set_focus_ring(v: Obj, kind: u64)
+    @objc("setSelectionHighlightStyle:") fn set_highlight_style(table: Obj, style: i64)
+    @objc("setIntercellSpacing:") fn set_intercell(table: Obj, move size: objc.CgSize)
+    @objc("rectOfRow:") fn row_rect(table: Obj, row: i64) -> objc.CgRect
+    @objc("noteHeightOfRowsWithIndexesChanged:") fn heights_changed(table: Obj, indexes: Obj)
+    @objc("addSubview:positioned:relativeTo:") fn add_subview_below(v: Obj, child: Obj, place: i64, of: Option<Obj>)
+    @objc("tableView") fn table_of(header: Obj) -> Obj
+    @objc("headerRectOfColumn:") fn header_rect(header: Obj, column: i64) -> objc.CgRect
+    @objc("title") fn title_of(column: Obj) -> Obj
+    @objc("key") fn sort_key(descriptor: Obj) -> Obj
+    @objc("ascending") fn ascending(descriptor: Obj) -> bool
+    @objc("setBezeled:") fn set_bezeled(field: Obj, yes: bool)
+    @objc("cell") fn cell_of(control: Obj) -> Obj
+    @objc("setPlaceholderAttributedString:") fn set_placeholder_text(cell: Obj, value: Obj)
+    @objc("setUsesSingleLineMode:") fn set_single_line(cell: Obj, yes: bool)
+    @objc("currentEditor") fn current_editor(field: Obj) -> Option<Obj>
+    @objc("setAccessibilityHidden:") fn set_accessibility_hidden(v: Obj, yes: bool)
+
+    @c_symbol("appkit_height") fn height_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> f64>
+    @c_symbol("appkit_row_view") fn row_view_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> Option<Obj>>
+    @c_symbol("appkit_entered") fn entered_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_exited") fn exited_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_drag") fn drag_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_resize") fn resize_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_cursor") fn cursor_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
+    @c_symbol("appkit_ignore") fn ignore_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_key") fn key_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_columns") fn columns_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgRect) -> ()>
+    @c_symbol("appkit_never") fn never_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>
+
+    // Motion.
+    @objc_class("CASpringAnimation") fn spring_class() -> objc.ObjcClass
+    @objc_class("CATransition") fn transition_class() -> objc.ObjcClass
+    @objc_class("CAMediaTimingFunction") fn timing_class() -> objc.ObjcClass
+    @objc_class("CATransaction") fn transaction_class() -> objc.ObjcClass
+    @objc_class("NSAnimationContext") fn animation_context_class() -> objc.ObjcClass
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(workspace: Obj) -> bool
+    @objc("currentEvent") fn current_event(app: Obj) -> Option<Obj>
+    @objc("type") fn event_type(event: Obj) -> u64
+    @objc("presentationLayer") fn presentation(layer: Obj) -> Option<Obj>
+    @objc("valueForKeyPath:") fn value_at(o: Obj, path: Obj) -> Option<Obj>
+    @objc("doubleValue") fn double(number: Obj) -> f64
+    @objc("setSpeed:") fn set_speed(animation: Obj, speed: f32)
+    @objc("setBeginTime:") fn set_begin(animation: Obj, time: f64)
+    @objc("convertTime:fromLayer:") fn layer_time(layer: Obj, time: f64, from: Option<Obj>) -> f64
+    fn media_time() -> f64 = "CACurrentMediaTime"
+    @objc("setFillMode:") fn set_fill_mode(animation: Obj, mode: Obj)
+    @objc("setTimingFunction:") fn set_timing(animation: Obj, timing: Obj)
+    @objc("functionWithName:") fn timing(c: objc.ObjcClass, name: Obj) -> Obj
+    @objc("setStiffness:") fn set_stiffness(animation: Obj, value: f64)
+    @objc("setDamping:") fn set_damping(animation: Obj, value: f64)
+    @objc("settlingDuration") fn settling(animation: Obj) -> f64
+    @objc("animation") fn transition(c: objc.ObjcClass) -> Obj
+    @objc("setAutoreverses:") fn set_autoreverses(animation: Obj, yes: bool)
+    @objc("removeAnimationForKey:") fn remove_animation(layer: Obj, key: Obj)
+    @objc("animationKeys") fn animation_keys(layer: Obj) -> Option<Obj>
+    @objc("sublayers") fn sublayers(layer: Obj) -> Option<Obj>
+    @objc("frame") fn layer_frame(o: Obj) -> objc.CgRect
+    @objc("anchorPoint") fn anchor(layer: Obj) -> objc.CgPoint
+    @objc("isFlipped") fn flipped(v: Obj) -> bool
+    @objc("isHiddenOrHasHiddenAncestor") fn hidden_or_under(v: Obj) -> bool
+    @objc("window") fn window_if_any(v: Obj) -> Option<Obj>
+    @objc("occlusionState") fn occlusion(w: Obj) -> u64
+    @objc("flush") fn flush(c: objc.ObjcClass)
+    @objc("beginGrouping") fn begin_grouping(c: objc.ObjcClass)
+    @objc("endGrouping") fn end_grouping(c: objc.ObjcClass)
+    @objc("currentContext") fn current_context(c: objc.ObjcClass) -> Obj
+    fn new_path() -> Obj = "CGPathCreateMutable"
+    fn add_ellipse(path: Obj, transform: u64, move r: objc.CgRect) = "CGPathAddEllipseInRect"
+    fn move_to(path: Obj, transform: u64, x: f64, y: f64) = "CGPathMoveToPoint"
+    fn line_to(path: Obj, transform: u64, x: f64, y: f64) = "CGPathAddLineToPoint"
+
+    // Views of our own.
+    @objc("setValue:forKeyPath:") fn set_value(o: Obj, value: Obj, path: Obj)
+    @objc("setAccessibilityElement:") fn set_accessibility_element(v: Obj, yes: bool)
+    @objc("setNeedsLayout:") fn set_needs_layout(v: Obj, yes: bool)
+    @objc("cellSize") fn cell_size(cell: Obj) -> objc.CgSize
+    fn class_named(name: Obj) -> Obj = "NSClassFromString"
+    fn send_super(@ptr receiver: [u64], selector: objc.ObjcSel, argument: u64) = "objc_msgSendSuper"
+    fn send_super_at(@ptr receiver: [u64], selector: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> = "objc_msgSendSuper"
+    @objc("standardWindowButton:") fn standard_button(w: Obj, which: u64) -> Option<Obj>
+    @objc("styleMask") fn style_mask(w: Obj) -> u64
+    @objc("rowViewAtRow:makeIfNecessary:") fn row_view_at(table: Obj, row: i64, make_it: bool) -> Option<Obj>
+    @objc("hitTest:") fn hit(v: Obj, move at: objc.CgPoint) -> Option<Obj>
+    @objc("convertPoint:toView:") fn convert_to(v: Obj, move at: objc.CgPoint, to: Option<Obj>) -> objc.CgPoint
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:") fn mouse_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, number: i64, clicks: i64, pressure: f32) -> Obj
+
+    @c_symbol("appkit_press") fn press_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_fit") fn fit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
+    @c_symbol("appkit_resized") fn resized_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_hit") fn hit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgPoint) -> Option<Obj>>
+
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(menu: Obj, item: Option<Obj>, move at: objc.CgPoint, v: Obj) -> bool
+    @c_symbol("appkit_more") fn more_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_clicked") fn clicked_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_typed") fn typed_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_command") fn command_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, objc.ObjcSel) -> bool>
+    @c_symbol("appkit_beside") fn beside_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    fn selector_name(selector: objc.ObjcSel) -> Obj = "NSStringFromSelector"
+    @objc("scrollRowToVisible:") fn scroll_row_to_visible(table: Obj, row: i64)
+    @objc("isDescendantOf:") fn descends(v: Obj, of: Obj) -> bool
     @c_symbol("appkit_act") fn act_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_double") fn double_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_answer") fn answer_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
@@ -365,8 +496,6 @@ pub extern service Cocoa {
     @c_symbol("appkit_selectable") fn selectable_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> bool>
     @c_symbol("appkit_selected") fn selected_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_sorted") fn sorted_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Option<Obj>) -> ()>
-    @c_symbol("appkit_item") fn item_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, bool) -> Option<Obj>>
-    @c_symbol("appkit_items") fn items_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> Obj>
     @c_symbol("appkit_should_close") fn close_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>
     @c_symbol("appkit_sheet_ended") fn ended_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_chose") fn chose_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, u64) -> bool>

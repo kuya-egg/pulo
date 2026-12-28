@@ -14,6 +14,26 @@ fn flipped_class() -> objc.ObjcClass needs { Raw } {
     if objc.Runtime.get_class(c"AppKitFlipped") is .Some(c) { c } else { Cocoa.view_class() }
 }
 
+fn class_or(name: std.ffi.CStr, plain: objc.ObjcClass) -> objc.ObjcClass needs { Raw } {
+    if objc.Runtime.get_class(name) is .Some(c) { c } else { plain }
+}
+
+fn button_class_of_ours() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitButton", Cocoa.button_class()) }
+fn drag_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitDrag", Cocoa.view_class()) }
+fn grip_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitGrip", Cocoa.view_class()) }
+fn shade_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitShade", Cocoa.view_class()) }
+fn columns_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitColumns", Cocoa.header_class()) }
+fn row_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitRow", Cocoa.row_view_class()) }
+fn scroller_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitScroller", Cocoa.plain_scroller_class()) }
+
+fn fit_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitFit", Cocoa.view_class()) }
+
+/// Runs the parent class's own `selector` on `me`, for the few methods that only add to it.
+fn call_super(me: Obj, parent: str, selector: std.ffi.CStr, argument: u64) needs { Raw } {
+    let receiver: Vec<u64> = [me.raw, Cocoa.class_named(ns(parent)).raw]
+    Cocoa.send_super(receiver, sel(selector), argument)
+}
+
 fn method<F>(c: objc.ObjcClass, name: std.ffi.CStr, f: std.ffi.CFn<F>, types: std.ffi.CStr) needs { Raw } {
     let _ = Cocoa.add_method(c, sel(name), f.raw(), types)
 }
@@ -22,7 +42,11 @@ fn method<F>(c: objc.ObjcClass, name: std.ffi.CStr, f: std.ffi.CFn<F>, types: st
 fn register() needs { Raw } {
     if Cocoa.new_class(Cocoa.object_class(), c"AppKitController", 0) is .Some(c) {
         method(c, c"act:", Cocoa.act_callback(), c"v@:@")
+        method(c, c"more:", Cocoa.more_callback(), c"v@:@")
         method(c, c"doubled:", Cocoa.double_callback(), c"v@:@")
+        method(c, c"clicked:", Cocoa.clicked_callback(), c"v@:@")
+        method(c, c"controlTextDidChange:", Cocoa.typed_callback(), c"v@:@")
+        method(c, c"control:textView:doCommandBySelector:", Cocoa.command_callback(), c"B@:@@:")
         method(c, c"answer:", Cocoa.answer_callback(), c"v@:@")
         method(c, c"numberOfRowsInTableView:", Cocoa.rows_callback(), c"q@:@")
         method(c, c"tableView:viewForTableColumn:row:", Cocoa.cell_callback(), c"@@:@@q")
@@ -30,19 +54,62 @@ fn register() needs { Raw } {
         method(c, c"tableView:shouldSelectRow:", Cocoa.selectable_callback(), c"B@:@q")
         method(c, c"tableViewSelectionDidChange:", Cocoa.selected_callback(), c"v@:@")
         method(c, c"tableView:sortDescriptorsDidChange:", Cocoa.sorted_callback(), c"v@:@@")
-        method(c, c"toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:", Cocoa.item_callback(), c"@@:@@B")
-        method(c, c"toolbarDefaultItemIdentifiers:", Cocoa.items_callback(), c"@@:@")
-        method(c, c"toolbarAllowedItemIdentifiers:", Cocoa.items_callback(), c"@@:@")
+        method(c, c"tableView:heightOfRow:", Cocoa.height_callback(), c"d@:@q")
+        method(c, c"tableView:rowViewForRow:", Cocoa.row_view_callback(), c"@@:@q")
         method(c, c"windowShouldClose:", Cocoa.close_callback(), c"B@:@")
         method(c, c"windowDidEndSheet:", Cocoa.ended_callback(), c"v@:@")
         method(c, c"panel:validateURL:error:", Cocoa.chose_callback(), c"B@:@@^@")
         method(c, c"applicationShouldTerminate:", Cocoa.terminate_callback(), c"Q@:@")
         method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Cocoa.reopen_callback(), c"B@:@B")
+        for name in [c"windowDidResize:", c"windowDidExitFullScreen:", c"windowDidBecomeKey:"] { method(c, name, Cocoa.resized_callback(), c"v@:@") }
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.table_class(), c"AppKitTable", 0) is .Some(c) {
         method(c, c"copy:", Cocoa.copy_callback(), c"v@:@")
         method(c, c"menuForEvent:", Cocoa.menu_callback(), c"@@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.button_class(), c"AppKitButton", 0) is .Some(c) {
+        method(c, c"mouseEntered:", Cocoa.entered_callback(), c"v@:@")
+        method(c, c"mouseExited:", Cocoa.exited_callback(), c"v@:@")
+        method(c, c"mouseDown:", Cocoa.press_callback(), c"v@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitDrag", 0) is .Some(c) {
+        method(c, c"mouseDown:", Cocoa.drag_callback(), c"v@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitGrip", 0) is .Some(c) {
+        method(c, c"mouseDown:", Cocoa.ignore_callback(), c"v@:@")
+        method(c, c"mouseDragged:", Cocoa.resize_callback(), c"v@:@")
+        method(c, c"resetCursorRects", Cocoa.cursor_callback(), c"v@:")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitShade", 0) is .Some(c) {
+        // Nothing behind it gets the pointer.
+        for name in [c"mouseDragged:", c"mouseUp:", c"rightMouseDown:", c"scrollWheel:"] { method(c, name, Cocoa.ignore_callback(), c"v@:@") }
+        method(c, c"mouseDown:", Cocoa.beside_callback(), c"v@:@")
+        method(c, c"keyDown:", Cocoa.key_callback(), c"v@:@")
+        method(c, c"hitTest:", Cocoa.hit_callback(), c"@@:{CGPoint=dd}")
+        method(c, c"acceptsFirstResponder", Cocoa.flipped_callback(), c"B@:")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.header_class(), c"AppKitColumns", 0) is .Some(c) {
+        method(c, c"drawRect:", Cocoa.columns_callback(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.row_view_class(), c"AppKitRow", 0) is .Some(c) {
+        // Never the accent colour: a selected row is grey, in front or not.
+        method(c, c"isEmphasized", Cocoa.never_callback(), c"B@:")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.plain_scroller_class(), c"AppKitScroller", 0) is .Some(c) {
+        method(c, c"drawRect:", Cocoa.thumb_callback(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitFit", 0) is .Some(c) {
+        method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
+        method(c, c"layout", Cocoa.fit_callback(), c"v@:")
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.view_class(), c"AppKitFlipped", 0) is .Some(c) {
@@ -59,6 +126,51 @@ fn register() needs { Raw } {
         } else {
             emit(me, "command", Cocoa.tag(sender), 0, [])
         }
+    }
+}
+
+/// The More button: its menu opens under it.
+@c_fn("appkit_more") pub fn on_more(me: Obj, _cmd: objc.ObjcSel, button: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let menu = more_menu(me, Cocoa.superview(button))
+        let _ = Cocoa.pop_up(menu, .None, objc.CgPoint.new(0.0, BUTTON + 4.0), button)
+    }
+}
+
+@c_fn("appkit_clicked") pub fn on_clicked(me: Obj, _cmd: objc.ObjcSel, table: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        // Only the palette's list answers a single click; `double` has its own.
+        let row = Cocoa.clicked_row(table)
+        if row >= 0 { emit(me, "picked", Cocoa.tag(table), row, []) }
+    }
+}
+
+@c_fn("appkit_typed") pub fn on_typed(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
+    provide { Cocoa, objc.Runtime } { emit(me, "typed", 0, 0, [read(Cocoa.string_value(notification_object(note)))]) }
+}
+
+/// The keys the palette's field leaves to the list.
+@c_fn("appkit_command") pub fn on_command(me: Obj, _cmd: objc.ObjcSel, _field: Obj, _editor: Obj, action: objc.ObjcSel) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        match read(Cocoa.selector_name(action)) {
+            "moveUp:" => emit(me, "moved", -1, 0, [])
+            "moveDown:" => emit(me, "moved", 1, 0, [])
+            "insertNewline:" => emit(me, "picked", PALETTE_LIST, -1, [])
+            "cancelOperation:" => emit(me, "dismissed", 0, 0, [])
+            _ => { return false }
+        }
+        true
+    }
+}
+
+/// A click beside the palette's card puts it away; a dialog stays.
+@c_fn("appkit_beside") pub fn on_beside(shade: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let .Some(card) = hung(shade, c"card") else { return }
+        let .Some(me) = hung(shade, c"me") else { return }
+        let at = Cocoa.convert_point(card, Cocoa.event_location(event), .None)
+        let size = Cocoa.bounds(card).size
+        if at.x < 0.0 || at.y < 0.0 || at.x > size.width || at.y > size.height { emit(me, "dismissed", 0, 0, []) }
     }
 }
 
@@ -91,7 +203,7 @@ fn register() needs { Raw } {
 }
 
 @c_fn("appkit_selectable") pub fn on_selectable(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> bool {
-    provide { Cocoa, objc.Runtime } { !is_header(table, row) }
+    provide { Cocoa, objc.Runtime } { !is_header(table, row) && !above_bottom_row(table) }
 }
 
 @c_fn("appkit_selected") pub fn on_selected(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
@@ -99,7 +211,8 @@ fn register() needs { Raw } {
         let table = notification_object(note)
         let row = Cocoa.selected_row(table)
         // `quiet` is set while the program itself changes the selection.
-        if hung(table, c"quiet") is .None && row >= 0 && !is_header(table, row) {
+        if hung(table, c"quiet") is .None { mark_row(table, true) }
+        if hung(table, c"quiet") is .None && hung(table, c"results") is .None && row >= 0 && !is_header(table, row) {
             emit(me, "selected", Cocoa.tag(table), origin(table, row), [])
         }
     }
@@ -107,16 +220,6 @@ fn register() needs { Raw } {
 
 @c_fn("appkit_sorted") pub fn on_sorted(_me: Obj, _cmd: objc.ObjcSel, table: Obj, _old: Option<Obj>) {
     provide { Cocoa, objc.Runtime } { arrange(table) }
-}
-
-@c_fn("appkit_item") pub fn on_item(_me: Obj, _cmd: objc.ObjcSel, bar: Obj, id: Obj, _now: bool) -> Option<Obj> {
-    provide { Cocoa, objc.Runtime } {
-        if hung(bar, c"items") is .Some(items) { Cocoa.lookup(items, id) } else { .None }
-    }
-}
-
-@c_fn("appkit_items") pub fn on_items(_me: Obj, _cmd: objc.ObjcSel, bar: Obj) -> Obj {
-    provide { Cocoa, objc.Runtime } { hung(bar, c"order") ?? new_list() }
 }
 
 @c_fn("appkit_should_close") pub fn on_should_close(me: Obj, _cmd: objc.ObjcSel, _window: Obj) -> bool {
@@ -168,3 +271,98 @@ fn register() needs { Raw } {
 }
 
 @c_fn("appkit_flipped") pub fn on_flipped(_me: Obj, _cmd: objc.ObjcSel) -> bool { true }
+
+@c_fn("appkit_height") pub fn on_height(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> f64 {
+    provide { Cocoa, objc.Runtime } {
+        if hung(table, c"columns") is .Some(_) { return 32.0 }
+        if hung(table, c"results") is .Some(_) { return PALETTE_ROW }
+        let .Some(rows) = hung(table, c"rows") else { return ROW }
+        if row < 0 || row.to_u64() >= Cocoa.count(rows) || text_at(Cocoa.at(rows, row.to_u64()), 8) != "b" { return ROW }
+        bottom_height(table, Cocoa.count(rows))
+    }
+}
+
+@c_fn("appkit_row_view") pub fn on_row_view(_me: Obj, _cmd: objc.ObjcSel, table: Obj, _row: i64) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        if hung(table, c"columns") is .None { return .None }
+        .Some(auto(Cocoa.init_frame(Cocoa.alloc(row_class()), zero_rect())))
+    }
+}
+
+@c_fn("appkit_entered") pub fn on_entered(button: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        crossfade(button, 0.12, "hover")
+        paint(button, true)
+    }
+}
+
+@c_fn("appkit_exited") pub fn on_exited(button: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        crossfade(button, 0.12, "hover")
+        paint(button, false)
+    }
+}
+
+/// A pressed button is a little smaller for as long as it is held.
+@c_fn("appkit_press") pub fn on_press(button: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let on = Cocoa.is_enabled(button)
+        if on { scale(button, 1.0, 0.97, 0.08, "press", true) }
+        // Returns when the button is let go of, so what has started must be on its way first.
+        Cocoa.flush(Cocoa.transaction_class())
+        call_super(button, "NSButton", c"mouseDown:", event.raw)
+        if on { scale(button, 0.97, 1.0, 0.12, "release", false) }
+    }
+}
+
+@c_fn("appkit_fit") pub fn on_fit(v: Obj, _cmd: objc.ObjcSel) {
+    provide { Cocoa, objc.Runtime } {
+        call_super(v, "NSView", c"layout", 0)
+        fit(v)
+    }
+}
+
+@c_fn("appkit_resized") pub fn on_resized(_me: Obj, _cmd: objc.ObjcSel, note: Obj) {
+    provide { Cocoa, objc.Runtime } { arrange_window(notification_object(note)) }
+}
+
+/// A dialog on its way out lets the pointer through to what is behind it.
+@c_fn("appkit_hit") pub fn on_hit(shade: Obj, _cmd: objc.ObjcSel, at: objc.CgPoint) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        if hung(shade, c"gone") is .Some(_) { return .None }
+        let receiver: Vec<u64> = [shade.raw, Cocoa.class_named(ns("NSView")).raw]
+        Cocoa.send_super_at(receiver, sel(c"hitTest:"), objc.CgPoint.new(at.x, at.y))
+    }
+}
+
+/// The empty part of a header moves the window; twice zooms it, as a title bar would.
+@c_fn("appkit_drag") pub fn on_drag(view: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let win = Cocoa.window_of(view)
+        if Cocoa.click_count(event) == 2 { Cocoa.zoom(win, .None) } else { Cocoa.drag_window(win, event) }
+    }
+}
+
+@c_fn("appkit_resize") pub fn on_resize(grip: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } { resize_drawer(grip, Cocoa.delta_y(event)) }
+}
+
+@c_fn("appkit_cursor") pub fn on_cursor(grip: Obj, _cmd: objc.ObjcSel) {
+    provide { Cocoa, objc.Runtime } { Cocoa.add_cursor(grip, Cocoa.bounds(grip), Cocoa.resize_cursor(Cocoa.cursor_class())) }
+}
+
+@c_fn("appkit_ignore") pub fn on_ignore(_view: Obj, _cmd: objc.ObjcSel, _event: Obj) {}
+
+@c_fn("appkit_key") pub fn on_key(shade: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } { if Cocoa.key_code(event) == 53 { escaped(shade) } }
+}
+
+@c_fn("appkit_columns") pub fn on_columns(head: Obj, _cmd: objc.ObjcSel, _dirty: objc.CgRect) {
+    provide { Cocoa, objc.Runtime } { draw_columns(head) }
+}
+
+@c_fn("appkit_thumb") pub fn on_thumb(scroller: Obj, _cmd: objc.ObjcSel, _dirty: objc.CgRect) {
+    provide { Cocoa, objc.Runtime } { draw_thumb(scroller) }
+}
+
+@c_fn("appkit_never") pub fn on_never(_view: Obj, _cmd: objc.ObjcSel) -> bool { false }
