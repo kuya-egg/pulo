@@ -2,6 +2,8 @@
 namespace daemon
 
 const LEAST_MEMORY_MB: i64 = 1024
+/// The least macOS runs in, and the usual for a job.
+const MAC_MEMORY_MB: i64 = 4096
 /// A terabyte: more than this left free would refuse every island on any Mac.
 const MOST_KEEP_FREE_MB: i64 = 1048576
 /// A week.
@@ -9,14 +11,16 @@ const MOST_IDLE_MINUTES: i64 = 10080
 
 /// `memory_mb` is for all running islands' VMs together, `cpus` the most cores one of them may
 /// have, `keep_free_mb` what the disk must have left to make an island, and `idle_minutes` how long
-/// after its last agent left an island is stopped, 0 for never.
-@derive(Copy, std.Json) struct Settings { memory_mb: i64, cpus: i64, keep_free_mb: i64, idle_minutes: i64 }
+/// after its last agent left an island is stopped, 0 for never. `ci_mac_memory_mb` is what the VM of
+/// a macOS CI job gets; it counts in `memory_mb`.
+@derive(Copy, std.Json) struct Settings { memory_mb: i64, cpus: i64, keep_free_mb: i64, idle_minutes: i64, ci_mac_memory_mb: i64 }
 @derive(Copy, std.Json) struct Most { memory_mb: i64, cpus: i64 }
 @derive(std.Json) struct SettingsShown {
     memory_mb: i64
     cpus: i64
     keep_free_mb: i64
     idle_minutes: i64
+    ci_mac_memory_mb: i64
     usual: Settings
     most: Most
     /// Only after a change: the running islands that are over the new limits.
@@ -29,6 +33,7 @@ const MOST_IDLE_MINUTES: i64 = 10080
     cpus: Option<i64> = .None
     keep_free_mb: Option<i64> = .None
     idle_minutes: Option<i64> = .None
+    ci_mac_memory_mb: Option<i64> = .None
 }
 
 fn most(m: MacShown) -> Most { Most { memory_mb: std.num.max(m.memory / MIB, LEAST_MEMORY_MB), cpus: std.num.max(m.cpus, 1i64) } }
@@ -36,7 +41,7 @@ fn most(m: MacShown) -> Most { Most { memory_mb: std.num.max(m.memory / MIB, LEA
 /// Half the Mac's memory, two cores a VM, 10 GB of disk and 10 minutes.
 fn usual(m: MacShown) -> Settings {
     let top = most(m)
-    Settings { memory_mb: std.num.max(top.memory_mb / 2, LEAST_MEMORY_MB), cpus: std.num.min(top.cpus, 2i64), keep_free_mb: 10240, idle_minutes: 10 }
+    Settings { memory_mb: std.num.max(top.memory_mb / 2, LEAST_MEMORY_MB), cpus: std.num.min(top.cpus, 2i64), keep_free_mb: 10240, idle_minutes: 10, ci_mac_memory_mb: MAC_MEMORY_MB }
 }
 
 fn settings(home: str) -> Settings needs { Sys, std.sys.Clock, std.sys.Fs } fails { Oops } {
@@ -49,6 +54,7 @@ fn settings(home: str) -> Settings needs { Sys, std.sys.Clock, std.sys.Fs } fail
             "cpus" => { s.cpus = value }
             "keep_free_mb" => { s.keep_free_mb = value }
             "idle_minutes" => { s.idle_minutes = value }
+            "ci_mac_memory_mb" => { s.ci_mac_memory_mb = value }
             _ => {}
         }
     }
@@ -60,7 +66,7 @@ fn settings_shown(home: str, over: Option<Vec<str>>) -> SettingsShown needs { Sy
     let m = mac()
     SettingsShown {
         memory_mb: s.memory_mb, cpus: s.cpus, keep_free_mb: s.keep_free_mb, idle_minutes: s.idle_minutes
-        usual: usual(m), most: most(m), running_over: over.clone()
+        ci_mac_memory_mb: s.ci_mac_memory_mb, usual: usual(m), most: most(m), running_over: over.clone()
     }
 }
 
@@ -78,6 +84,7 @@ fn change_settings(home: str, b: SettingsBody) -> SettingsShown
     if b.cpus is .Some(v) { allowed("cpus", v, 1, top.cpus)?; changes.push(("cpus", v)) }
     if b.keep_free_mb is .Some(v) { allowed("keep_free_mb", v, 0, MOST_KEEP_FREE_MB)?; changes.push(("keep_free_mb", v)) }
     if b.idle_minutes is .Some(v) { allowed("idle_minutes", v, 0, MOST_IDLE_MINUTES)?; changes.push(("idle_minutes", v)) }
+    if b.ci_mac_memory_mb is .Some(v) { allowed("ci_mac_memory_mb", v, MAC_MEMORY_MB, std.num.max(top.memory_mb, MAC_MEMORY_MB))?; changes.push(("ci_mac_memory_mb", v)) }
     let db = open(home)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate { tx =>

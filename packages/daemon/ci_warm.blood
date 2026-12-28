@@ -154,7 +154,7 @@ fn make_warm(home: str, lib: str, id: i64, parent: i32, stand_in: str)
 fn disk_bytes(path: str) -> i64 needs { std.sys.Process } { kilobytes("/usr/bin/du", ["-k", path.clone()], 0) }
 
 /// `GET /v1/ci-setup`: what is ready, and what it takes.
-fn ci_machine(home: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+fn ci_machine(home: str) -> http.Response needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     let base = ci.base_disk("$home/ci")
     let ready = exists(base)
     let owners = projects(home)?
@@ -166,11 +166,15 @@ fn ci_machine(home: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std
     }
     let making = ""
     if warm_maker(home)? is .Some((id, _, _)) { for p in owners { if p.id == id { making = p.name.clone() } } }
-    http.Response.json(200, client.CiMachine { ready: ready, base_bytes: if ready { disk_bytes(base) } else { 0 }, warm: move warm, making: move making })
+    let mac = mac_plan(home)?
+    http.Response.json(200, client.CiMachine { ready: ready, base_bytes: if ready { disk_bytes(base) } else { 0 }, warm: move warm, making: move making
+        mac_ready: mac.how == "ready", mac_setup: mac.how.clone(), mac_need_mb: mac.need_mb.to_i64(), mac_free_mb: free_bytes(home) / MIB
+        mac_bytes: if mac.how == "ready" { disk_bytes("${ci.mac_dir("$home/ci")}/base") } else { 0 }
+    })
 }
 
 /// `DELETE /v1/ci-setup/warm`: none is kept, or made until the next run.
-fn clear_warm(home: str) -> http.Response needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+fn clear_warm(home: str) -> http.Response needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     let _ = end_warm(home)?
     let _ = change(home, "UPDATE ci_warm SET wanted = 0", [])?
     for (file, _, _) in warm_files(home) { let _ = try std.sys.Fs.remove(file) }

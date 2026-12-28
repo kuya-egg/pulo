@@ -1,0 +1,256 @@
+/// What only a macOS VM needs: its hardware, its first start, and installing macOS on it.
+namespace vz
+
+/// Files in the VM's folder.
+pub struct MacMachine {
+    /// The kind of Mac it was installed as, and its auxiliary storage (the boot settings).
+    pub model: str
+    pub auxiliary: str
+    /// Who the machine is. A copy of a machine gets a new one: "".
+    pub identifier: str = ""
+}
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// The object of class `cls` saved as data in the file at `path`.
+fn saved(cls: objc.ObjcClass, path: str) -> Obj needs { Vz } fails { Failed } {
+    let p = text(path)?
+    defer Vz.release(p)
+    let .Some(data) = Vz.init_contents(Vz.alloc(Vz.data_class()), p) else { fail Failed { why: "can't read $path" } }
+    defer Vz.release(data)
+    let .Some(o) = Vz.init_from_data(Vz.alloc(cls), data) else { fail Failed { why: "$path doesn't hold what it should" } }
+    o
+}
+
+fn keep(o: Obj, path: str) needs { Vz } fails { Failed } {
+    let p = text(path)?
+    defer Vz.release(p)
+    if !Vz.save(Vz.data(o), p, true) { fail Failed { why: "can't write $path" } }
+}
+
+/// The parts of the settings a macOS VM has in place of a kernel.
+fn configure_mac(config: Obj, m: MacMachine) needs { Vz } fails { Failed } {
+    let model = saved(Vz.model_class(), m.model)?
+    defer Vz.release(model)
+    let identifier = if m.identifier == "" { Vz.init(Vz.alloc(Vz.identifier_class())) } else { saved(Vz.identifier_class(), m.identifier)? }
+    defer Vz.release(identifier)
+    let url = file_url(m.auxiliary)?
+    defer Vz.release(url)
+    let auxiliary = Vz.open_auxiliary(Vz.alloc(Vz.auxiliary_class()), url)
+    defer Vz.release(auxiliary)
+    let platform = Vz.init(Vz.alloc(Vz.platform_class()))
+    defer Vz.release(platform)
+    Vz.set_hardware(platform, model)
+    Vz.set_identifier(platform, identifier)
+    Vz.set_auxiliary(platform, auxiliary)
+    Vz.set_platform(config, platform)
+    let loader = Vz.init(Vz.alloc(Vz.mac_loader_class()))
+    defer Vz.release(loader)
+    Vz.set_loader(config, loader)
+
+    // macOS wants a screen, a keyboard and a pointer, seen or not.
+    let displays = new_array()
+    defer Vz.release(displays)
+    give(displays, Vz.init_display(Vz.alloc(Vz.display_class()), 1920, 1200, 80))
+    let graphics = Vz.init(Vz.alloc(Vz.graphics_class()))
+    Vz.set_displays(graphics, displays)
+    let screens = new_array()
+    defer Vz.release(screens)
+    give(screens, graphics)
+    Vz.set_graphics(config, screens)
+    let keyboards = new_array()
+    defer Vz.release(keyboards)
+    give(keyboards, Vz.init(Vz.alloc(Vz.keyboard_class())))
+    Vz.set_keyboards(config, keyboards)
+    let pointers = new_array()
+    defer Vz.release(pointers)
+    give(pointers, Vz.init(Vz.alloc(Vz.trackpad_class())))
+    Vz.set_pointers(config, pointers)
+}
+
+/// The first start of a newly installed macOS: it makes the account `user`, logs it in and turns SSH
+/// on, instead of asking someone. `Started` or `StartFailed` follows.
+pub fn Vm.start_first(m: Vm, user: str, password: str) needs { Vz, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let account = Vz.init(Vz.alloc(Vz.provisioning_class()))
+    let name = text(user)?
+    let secret = text(password)?
+    Vz.set_full_name(account, name)
+    Vz.set_username(account, name)
+    Vz.set_password(account, secret)
+    Vz.set_auto_login(account, true)
+    Vz.set_remote_login(account, true)
+    let options = Vz.init(Vz.alloc(Vz.options_class()))
+    if !Vz.set_provisioning(options, account, .None) { fail Failed { why: "macOS refused the guest's account" } }
+    let vm = m.vm
+    let out = m.news_out
+    let work = Vz.work() {
+        let done = Vz.on_done() { error => started(error, out) }
+        Vz.start_with(vm, options, done)
+        objc.block_release(move done)
+    }
+    Vz.queue_sync(m.queue, work)
+    objc.block_release(move work)
+    Vz.release(options)
+    Vz.release(account)
+    Vz.release(secret)
+    Vz.release(name)
+}
+
+/// Whether the VM is off, as after the guest shut itself down.
+pub fn Vm.is_off(m: Vm) -> bool needs { Vz, objc.BlockRuntime } fails { Failed } {
+    let vm = m.vm
+    let ends = new_pipe()?
+    let to = ends[1]
+    let work = Vz.work() { send(to, 1, Vz.state(vm).to_u32(), 0) }
+    Vz.queue_sync(m.queue, work)
+    objc.block_release(move work)
+    let got = heard(ends[0], 1000)?
+    let _ = Vz.close(ends[0])
+    let _ = Vz.close(ends[1])
+    // Stopped, or stopped with an error.
+    got is .Some((_, value)) && (value == 0 || value == 3)
+}
+
+fn new_pipe() -> Vec<i32> needs { Vz } fails { Failed } {
+    let ends: Vec<i32> = [0, 0]
+    let _ = Vz.pipe(mut ends) catch { std.os.Errno { code } => { fail Failed { why: "pipe: errno $code" } } }
+    ends
+}
+
+/// The next `[kind, value]` on `fd` as `send` writes it, `value` in both numbers, if one comes in time.
+fn heard(fd: i32, timeout_ms: i32) -> Option<(u8, u64)> needs { Vz } fails { Failed } {
+    let fds: Vec<PollFd> = [PollFd { fd: fd, events: 1, revents: 0 }]
+    let n = Vz.poll(mut fds, 1, timeout_ms) catch { std.os.Errno { code } => { if code != 4 { fail Failed { why: "poll: errno $code" } }; 0i32 } }
+    if n <= 0 { return .None }
+    let b: Vec<u8> = Vec.filled<u8>(9, 0)
+    let got = Vz.read(fd, mut b) catch { std.os.Errno { code } => { fail Failed { why: "VM events: errno $code" } } }
+    if got != 9 { return .None }
+    .Some((b[0], read_u32(b, 1).to_u64() + read_u32(b, 5).to_u64() * 4294967296))
+}
+
+/// Says on `out` that an image arrived, keeping it, or why it didn't.
+fn answer(image: Option<Obj>, error: Option<Obj>, out: i32) needs { Vz, std.sys.Stdio } {
+    if image is .Some(i) {
+        let kept = Vz.retain(i).raw
+        send(out, 1, (kept % 4294967296).to_u32(), (kept / 4294967296).to_i64().to_i32())
+    } else {
+        complain(error)
+        send(out, 2, 0, 0)
+    }
+}
+
+fn complain(error: Option<Obj>) needs { Vz, std.sys.Stdio } {
+    if error is .Some(e) { std.sys.Stdio.eprintln("macOS: ${Vz.utf8(Vz.describe(e)) ?? "unknown error"}") }
+}
+
+fn image_from(ends: Vec<i32>, why: str) -> Obj needs { Vz } fails { Failed } {
+    let got = heard(ends[0], 120000)?
+    let _ = Vz.close(ends[0])
+    let _ = Vz.close(ends[1])
+    let .Some((1, raw)) = got else { fail Failed { why: why.clone() } }
+    Obj { raw: raw }
+}
+
+/// Where Apple has the newest macOS that runs in a VM on this Mac.
+pub fn latest_image_url() -> str needs { Vz, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let ends = new_pipe()?
+    let to = ends[1]
+    let done = Vz.on_connect() { image, error => answer(image, error, to) }
+    Vz.fetch_latest(Vz.restore_class(), done)
+    objc.block_release(move done)
+    let image = image_from(ends, "Apple didn't say which macOS can be installed; check the network")?
+    let out = (Vz.utf8(Vz.absolute(Vz.url(image))) ?? "").clone()
+    Vz.release(image)
+    out
+}
+
+/// macOS being installed from a restore image into a new machine.
+pub linear struct Install {
+    priv vm: Vm
+    priv installer: Obj
+    priv done_in: i32
+    priv done_out: i32
+}
+
+/// Makes `m`'s files for the restore image at `image` and starts installing onto `disk`, an empty
+/// file of the size the guest is to see, with at least `cpus` and `memory_mb`.
+pub fn Install.start(image: str, m: MacMachine, disk: str, cpus: u64, memory_mb: u64) -> Install
+    needs { Vz, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let ends = new_pipe()?
+    let to = ends[1]
+    let url = file_url(image)?
+    defer Vz.release(url)
+    let loaded = Vz.on_connect() { found, error => answer(found, error, to) }
+    Vz.load_image(Vz.restore_class(), url, loaded)
+    objc.block_release(move loaded)
+    let restore = image_from(ends, "$image isn't a restore image that can be installed")?
+    defer Vz.release(restore)
+    let .Some(wanted) = Vz.requirements(restore) else { fail Failed { why: "no hardware model in $image works on this Mac" } }
+    let model = Vz.hardware_model(wanted)
+    keep(model, m.model)?
+    let identifier = Vz.init(Vz.alloc(Vz.identifier_class()))
+    defer Vz.release(identifier)
+    keep(identifier, m.identifier)?
+    let at = file_url(m.auxiliary)?
+    defer Vz.release(at)
+    // 1 is `AllowOverwrite`.
+    let .Some(auxiliary) = Vz.create_auxiliary(Vz.alloc(Vz.auxiliary_class()), at, model, 1, .None) else {
+        fail Failed { why: "can't make ${m.auxiliary}" }
+    }
+    Vz.release(auxiliary)
+    let config = Config {
+        mac: .Some(MacMachine { model: m.model.clone(), auxiliary: m.auxiliary.clone(), identifier: m.identifier.clone() })
+        cpus: std.num.max(cpus, Vz.min_cpus(wanted)), memory_mb: std.num.max(memory_mb, Vz.min_memory(wanted) / 1048576)
+    }
+    config.disks.push(Disk { path: disk.clone(), read_only: false })
+    let vm = Vm.open(config)?
+    let done = new_pipe() catch { Failed { why } => { Vm.close(move vm); fail Failed { why: why } } }
+    let out = done[1]
+    let machine = vm.vm
+    let got = new_pipe() catch { Failed { why } => { Vm.close(move vm); fail Failed { why: why } } }
+    let back = got[1]
+    let work = Vz.work() {
+        let installer = Vz.init_installer(Vz.alloc(Vz.installer_class()), machine, url)
+        send(back, 1, (installer.raw % 4294967296).to_u32(), (installer.raw / 4294967296).to_i64().to_i32())
+        let ended = Vz.on_done() { error => complain(error); send(out, if error is .Some(_) { 2u8 } else { 1u8 }, 0, 0) }
+        Vz.install(installer, ended)
+        objc.block_release(move ended)
+    }
+    Vz.queue_sync(vm.queue, work)
+    objc.block_release(move work)
+    let installer = try image_from(got, "the installer didn't start")
+    match installer {
+        .Ok(i) => Install { vm: vm, installer: i, done_in: done[0], done_out: done[1] }
+        .Err(e) => { Vm.close(move vm); fail e }
+    }
+}
+
+/// Whether it has ended, waiting up to `timeout_ms`: `true` for installed; fails when it didn't work.
+pub fn Install.wait(i: Install, timeout_ms: i32) -> bool needs { Vz } fails { Failed } {
+    let got = heard(i.done_in, timeout_ms)?
+    if got is .Some((kind, _)) {
+        if kind != 1 { fail Failed { why: "macOS did not install" } }
+        return true
+    }
+    false
+}
+
+/// How far it is, in percent.
+pub fn Install.percent(i: Install) -> u64 needs { Vz } { (Vz.fraction(Vz.progress(i.installer)) * 100.0).to_u64() }
+
+/// Lets go of the VM, cancelling an install that is under way and waiting for it to end: leaving at
+/// once would leave the gigabytes it unpacked in the temporary folder.
+pub fn Install.close(move i: Install, ended: bool) needs { Vz, objc.BlockRuntime } {
+    if !ended {
+        Vz.cancel(Vz.progress(i.installer))
+        let _ = try heard(i.done_in, 120000)
+    }
+    let Install { vm, installer, done_in, done_out } = i
+    let work = Vz.work() { Vz.release(installer) }
+    Vz.queue_sync(vm.queue, work)
+    objc.block_release(move work)
+    Vm.close(move vm)
+    let _ = Vz.close(done_in)
+    let _ = Vz.close(done_out)
+}

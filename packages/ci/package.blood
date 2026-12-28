@@ -1,4 +1,4 @@
-/// Runs one command in a Linux VM of its own, made from a base disk and deleted afterwards.
+/// Runs one command in a Linux or macOS VM of its own, made from a base disk and deleted afterwards.
 Package {
     name: "ci"
     caps: [.Clock, .Env, .Fs, .Process]
@@ -9,5 +9,5 @@ Package {
         Dep { name: "wire" }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["clonefile", "close", "creat", "flock", "getppid", "open", "poll", "read", "rename", "unlink", "write"] }
+    ffi: Ffi { symbols: ["accept", "arc4random_uniform", "bind", "clonefile", "close", "creat", "flock", "getppid", "listen", "open", "poll", "read", "rename", "socket", "unlink", "write"] }
 }

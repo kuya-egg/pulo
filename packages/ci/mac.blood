@@ -1,0 +1,689 @@
+/// The disks macOS jobs start from. The base is a macOS VM with Xcode, made once by `setup_mac` in
+/// Pulo's folder (`ci/macos`); it is only ever cloned after that.
+/// `prepare_mac` makes our disk from a clone of it: the base plus act, Node.js and `mac_agent`, which does in
+/// a job's VM what `apps/job` does in a Linux one. These are the only VMs with a network card behind
+/// NAT and with SSH, and nothing of a project is ever in them; a job's VM has neither (`Job.mac`).
+namespace ci
+
+const ACT_VERSION: str = "v0.2.99"
+const ACT_SHA256: str = "53e650238211e6af86458c252e896dac30497eb16fecf08dd7fef4d9ce6eec5b"
+/// Node.js, which actions written in JavaScript are run with; GitHub's runners have it.
+const NODE_VERSION: str = "v24.24.0"
+const NODE_SHA256: str = "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+/// The base's disk, which takes only what is written.
+const MAC_DISK_BYTES: u64 = 100000000000
+const MAC_CPUS: u64 = 4
+const MAC_MB: u64 = 4096
+/// The disk making the base needs beyond what is to be kept free: with a download (the image, what
+/// macOS unpacks and the base), and from a base that is already here.
+const DOWNLOAD_NEEDS_MB: u64 = 52000
+const REUSE_NEEDS_MB: u64 = 5000
+
+/// What making the base takes, said before it starts.
+pub const MAC_SETUP: str = "`pulo ci setup --mac` downloads about 26 GB (macOS from Apple), takes about an hour, needs about 60 GB of free disk while it works and keeps about 35 GB, and copies this Mac's Xcode into the VM once you agree to its licence"
+
+/// Builds and runs a test, to see that the Xcode in the VM works.
+const CHECK_XCODE: str = r#"set -eo pipefail
+rm -rf /tmp/pulo-check && mkdir -p /tmp/pulo-check/Sources/C /tmp/pulo-check/Tests/CTests && cd /tmp/pulo-check
+printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "C", targets: [.target(name: "C"), .testTarget(name: "CTests", dependencies: ["C"])])\n' > Package.swift
+echo 'public let two = 2' > Sources/C/C.swift
+printf 'import XCTest\nimport C\nfinal class T: XCTestCase { func testTwo() { XCTAssertEqual(two, 2) } }\n' > Tests/CTests/T.swift
+swift test 2>&1 | tail -5
+cd / && rm -rf /tmp/pulo-check"#
+
+/// The parts of Xcode that building and testing for macOS does without.
+const OTHER_PLATFORMS: str = "AppleTVOS AppleTVSimulator WatchOS WatchSimulator XROS XRSimulator iPhoneOS iPhoneSimulator"
+
+const LAUNCHD: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.pulo.ci-agent</string>
+<key>ProgramArguments</key><array><string>/usr/local/libexec/pulo-ci-agent</string><string>daemon</string><string>mac-agent</string></array>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>/var/log/pulo-ci-agent.log</string>
+<key>StandardErrorPath</key><string>/var/log/pulo-ci-agent.log</string>
+</dict></plist>
+"#
+
+/// Puts what was sent in place, in the guest, as root. Steps may use `sudo` without a password, as on
+/// GitHub's runners.
+const INSTALL_AGENT: str = "cd /private/tmp/pulo && mkdir -p /usr/local/libexec /usr/local/bin && cp agent /usr/local/libexec/pulo-ci-agent && cp act /usr/local/bin/act && mkdir -p /usr/local/lib/node && tar -xzf node.tar.gz -C /usr/local/lib/node --strip-components 1 && for tool in node npm npx corepack; do ln -sf ../lib/node/bin/$$tool /usr/local/bin/$$tool; done && cp agent.plist /Library/LaunchDaemons/dev.pulo.ci-agent.plist && chown root:wheel /usr/local/libexec/pulo-ci-agent /usr/local/bin/act /Library/LaunchDaemons/dev.pulo.ci-agent.plist && chmod 755 /usr/local/libexec/pulo-ci-agent /usr/local/bin/act && chmod 644 /Library/LaunchDaemons/dev.pulo.ci-agent.plist && echo 'ci ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/pulo-ci && chmod 440 /etc/sudoers.d/pulo-ci && xattr -c /usr/local/libexec/pulo-ci-agent /usr/local/bin/act && rm -rf /private/tmp/pulo && sync"
+
+pub struct MacSetup {
+    /// The daemon's `ci` folder; the base is in `macos` there.
+    pub dir: str
+    /// An older base to copy rather than download, as `old_dir` says; it is only read.
+    pub old: str
+    /// This program, which is the agent in the guest.
+    pub program: str
+    /// Where the Mac keeps temporary files, as the installer does.
+    pub tmp: str = "/tmp"
+    pub keep_free_mb: u64
+    /// Where progress is written: lines of text, or with `json` as the events of a run's log.
+    pub progress: i32 = 1
+    pub json: bool = false
+    /// For tests: a program that plays Apple and the VM, as `mac url`, `mac install FOLDER`,
+    /// `mac configure FOLDER first|reuse` and `mac disk FOLDER`.
+    pub stand_in: str = ""
+    /// As `Job`'s.
+    pub parent: i32 = 0
+}
+
+/// Gives up when the daemon that started this has gone, between steps and while one is waited for.
+fn check_parent(s: MacSetup) needs { CiPosix } fails { Failed } {
+    if s.parent != 0 && CiPosix.getppid() != s.parent { fail Failed { why: "Pulo's daemon stopped while this was running" } }
+}
+
+/// Where a base made before Pulo kept its own is, for a user whose home is `home`, unless `set`
+/// (`PULO_MACOS_DIR`) says.
+pub fn old_dir(set: str, home: str) -> str { if set != "" { set.clone() } else { "$home/.cache/pulo/macos" } }
+
+/// Our folder for the base.
+pub fn mac_dir(dir: str) -> str { "$dir/macos" }
+
+/// Whether there is a base to start from.
+pub fn mac_ready(dir: str) -> bool needs { std.sys.Fs } { exists("${mac_dir(dir)}/base/ready") }
+
+/// Whether `old` holds a whole base we can copy.
+fn old_fits(old: str) -> bool needs { std.sys.Fs } {
+    if old == "" { return false }
+    ["base/ready", "base/disk.img", "base/auxiliary.img", "base/hardware.model", "base/machine.id", "key", "key.pub", "password"].all { f => exists("$old/$f") }
+}
+
+/// What `setup_mac` would do, and the disk that takes, what is to stay free included.
+pub struct MacPlan {
+    /// `ready`, `resume` (a stopped setup goes on), `reuse` (the base in `old` is copied) or `download`.
+    pub how: str
+    pub need_mb: u64
+}
+
+/// `stood_in` is for tests, where nothing of size is made and only what is to stay free counts.
+pub fn mac_plan(dir: str, old: str, keep_free_mb: u64, stood_in: bool = false) -> MacPlan needs { std.sys.Fs } {
+    let mac = mac_dir(dir)
+    let how = if mac_ready(dir) { "ready" }
+        else if exists("$mac/installed/done") { "resume" }
+        else if old_fits(old) && !exists("$mac/no-reuse") { "reuse" }
+        else { "download" }
+    let need = if how == "download" {
+        // What has come down already is on the disk.
+        let have: u64 = 0
+        for f in ["restore.ipsw", "restore.ipsw.part"] { have += size_of("$mac/$f") / 1048576 }
+        DOWNLOAD_NEEDS_MB - std.num.min(have, 26000u64)
+    } else { REUSE_NEEDS_MB }
+    MacPlan { how: how.clone(), need_mb: (if stood_in { 0 } else { need }) + keep_free_mb }
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(s) => s.len
+        .Err(_) => 0u64
+    }
+}
+
+/// Removes the base, what a setup left, and the disks made from it. The older base in `old` stays.
+pub fn clear_mac(dir: str) needs { std.sys.Fs } fails { Failed } {
+    let gone = "can't remove the macOS base in $dir"
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name != "macos" && !e.name.starts_with("mac-") { continue }
+        std.sys.Fs.remove_tree("$dir/${e.name}") catch { std.sys.IoError { .. } => { fail Failed { why: gone } } }
+    }
+}
+
+/// Where our disk for this base is once `prepare_mac` has made it. Its name says what went into it,
+/// so a new base or a newer Pulo's agent makes a new one.
+pub fn mac_disk(dir: str) -> str needs { std.sys.Fs } {
+    let identity = ""
+    let found = try std.sys.Fs.read("${mac_dir(dir)}/base/machine.id")
+    if found is .Ok(bytes) { identity = std.text.from_utf8_lossy(bytes.view_of()) }
+    "$dir/mac-${hash("$ACT_SHA256$NODE_SHA256$LAUNCHD$INSTALL_AGENT${wire.PORT}$identity")}"
+}
+
+fn say_setup(s: MacSetup, line: str) needs { CiPosix } fails { Failed } {
+    write_line(s.progress, if s.json { setup_event(line) } else { "setup: $line" })?
+}
+
+fn tool(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => { fail Failed { why: "$program didn't run" } } }
+}
+
+fn worked(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let out = tool(program, args)?
+    if out.status != ok() { fail Failed { why: "$program failed: ${out.stderr.trim()}" } }
+    out.stdout.trim().clone()
+}
+
+fn make_dir(dir: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { fail Failed { why: "can't make $dir" } } }
+}
+
+fn read_line(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let text = std.sys.Fs.read_text(path) catch { _ => { fail Failed { why: "can't read $path" } } }
+    text.trim().clone()
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.write_text(path.clone(), text.clone()) catch { std.sys.IoError { .. } => { fail Failed { why: "can't write $path" } } }
+}
+
+/// A file of `bytes` that takes no space until it is written.
+fn sparse_disk(path: str, bytes: u64) needs { std.sys.Fs, std.os.Libc } fails { Failed } {
+    let why = "can't make the disk $path"
+    let file = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => { fail Failed { why: why } } }
+    defer std.os.close_quiet(move file)
+    std.os.ftruncate(mut file, bytes) catch { std.os.Errno { .. } => { fail Failed { why: why } } }
+}
+
+fn require_free(dir: str, mb: u64, keep: u64) needs { std.sys.Process } fails { Failed } {
+    let free = free_mb(dir)?
+    if free < keep + mb { fail Failed { why: "this needs $mb MB and the disk has $free MB free, of which Pulo keeps $keep MB free" } }
+}
+
+/// A locally administered MAC address. Every byte is at least 0x10, so the Mac's DHCP server, which
+/// drops leading zeros, writes it the same way.
+fn new_address() -> str needs { CiPosix } {
+    let digits = "0123456789abcdef"
+    let out = "5a"
+    for _ in 0..5 {
+        let v = 16 + CiPosix.arc4random_uniform(240).to_u64()
+        out.push(":")
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+/// The address the Mac's DHCP server gave the VM, newest lease first.
+fn leased(address: str) -> str needs { std.sys.Fs } {
+    let wanted = "hw_address=1,$address"
+    let leases = std.sys.Fs.read_text("/var/db/dhcpd_leases") catch { _ => "" }
+    let ip = ""
+    for line in leases.lines() {
+        let l = line.trim()
+        if l.starts_with("ip_address=") { ip = l[11..l.len()].clone() }
+        if l == wanted { return ip }
+    }
+    ""
+}
+
+/// A base or setup VM that is running, and how to reach it.
+struct Reach { mac: str, known: str, ip: str }
+
+fn ssh_args(r: Reach) -> Vec<str> {
+    [
+        "-F", "/dev/null", "-i", "${r.mac}/key", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"
+        "-o", "UserKnownHostsFile=${r.known}", "-o", "HostKeyAlias=pulo-ci-mac", "-o", "StrictHostKeyChecking=accept-new"
+        "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "ci@${r.ip}"
+    ]
+}
+
+/// `text` as one word of a shell command.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// Runs a shell command in the guest as root.
+fn as_root(r: Reach, shell: str) needs { std.sys.Process } fails { Failed } {
+    // The password goes to sudo on its standard input, never in a list of running programs.
+    let line = "/usr/bin/ssh \"$$@\" < ${quoted("${r.mac}/password")}"
+    let args: Vec<str> = ["-c", line, "sh"]
+    for a in ssh_args(r) { args.push(a.clone()) }
+    args.push("sudo -S -p '' sh -c ${quoted(shell)}")
+    let out = tool("/bin/sh", args)?
+    if out.status != ok() { fail Failed { why: "failed in the guest: $shell\n${out.stderr.trim()}" } }
+}
+
+/// Runs a shell command in the guest as the account, and returns what it printed.
+fn in_guest(r: Reach, shell: str) -> str needs { std.sys.Process } fails { Failed } {
+    let args = ssh_args(r)
+    args.push("bash -c ${quoted(shell)}")
+    let out = tool("/usr/bin/ssh", args)?
+    if out.status != ok() { fail Failed { why: "failed in the guest: $shell\n${out.stdout.trim()}\n${out.stderr.trim()}" } }
+    out.stdout.trim().clone()
+}
+
+/// Copies `what` under `parent` on the Mac to the guest's folder `into`.
+fn send_folder(r: Reach, parent: str, what: str, exclude: str, into: str) needs { std.sys.Process } fails { Failed } {
+    let skip = if exclude == "" { "" } else { " --exclude ${quoted(exclude)}" }
+    let args: Vec<str> = ["-c", "/usr/bin/tar -C ${quoted(parent)}$skip -cf - ${quoted(what)} | /usr/bin/ssh \"$$@\"", "sh"]
+    for a in ssh_args(r) { args.push(a.clone()) }
+    args.push("mkdir -p $into && tar --no-xattrs -C $into -xpf -")
+    let out = tool("/bin/sh", args)?
+    if out.status != ok() { fail Failed { why: "copying $what to the guest failed: ${out.stderr.trim()}" } }
+}
+
+/// Puts our key in the guest of a first start, using the password once.
+fn give_key(r: Reach) -> bool needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let askpass = "${r.mac}/askpass"
+    write_file(askpass, "#!/bin/sh\nexec cat \"$$(dirname \"$$0\")/password\"\n")?
+    let _ = worked("/bin/chmod", ["700", askpass.clone()])?
+    let line = "/usr/bin/ssh \"$$@\" 'umask 077; mkdir -p .ssh && cat > .ssh/authorized_keys' < ${quoted("${r.mac}/key.pub")}"
+    let args: Vec<str> = ["SSH_ASKPASS=$askpass", "SSH_ASKPASS_REQUIRE=force", "/bin/sh", "-c", line, "sh", "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1"]
+    for a in ssh_args(r) { args.push(a.clone()) }
+    tool("/usr/bin/env", args)?.status == ok()
+}
+
+/// Waits until SSH answers in the VM with this MAC address.
+fn wait_ssh(mac: str, known: str, address: str, vm: vz.Vm, first: bool) -> Reach
+    needs { vz.Vz, objc.BlockRuntime, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < 900_000_000_000 {
+        if vz.Vm.is_off(vm) catch { vz.Failed { why } => { fail Failed { why: why } } } { fail Failed { why: "the VM stopped before SSH answered" } }
+        let ip = leased(address)
+        if ip != "" {
+            let r = Reach { mac: mac.clone(), known: known.clone(), ip: move ip }
+            if !first || give_key(r)? {
+                let args = ssh_args(r)
+                args.push("true")
+                if tool("/usr/bin/ssh", args)?.status == ok() { return r }
+            }
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+    fail Failed { why: "no SSH in the VM after 15 minutes" }
+}
+
+/// Asks macOS in the guest to shut down, and waits until the VM is off.
+fn shut_down(r: Reach, vm: vz.Vm) needs { vz.Vz, objc.BlockRuntime, std.sys.Clock, std.sys.Process } fails { Failed } {
+    // The connection may drop before the command says it worked.
+    let _ = try as_root(r, "shutdown -h now")
+    let began = std.perf.now_ns()
+    while !(vz.Vm.is_off(vm) catch { vz.Failed { why } => { fail Failed { why: why } } }) {
+        if std.perf.now_ns() - began > 180_000_000_000 { fail Failed { why: "the VM didn't shut down" } }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
+/// Starts a VM of the files in `folder`, with NAT, and waits until macOS takes it.
+fn boot(folder: str, address: str, first_password: str) -> vz.Vm
+    needs { CiPosix, vz.Vz, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let config = vz.Config {
+        mac: .Some(vz.MacMachine { model: "$folder/hardware.model", auxiliary: "$folder/auxiliary.img", identifier: if first_password == "" { "" } else { "$folder/machine.id" } })
+        cpus: MAC_CPUS, memory_mb: MAC_MB, nat: true, address: address.clone()
+    }
+    config.disks.push(vz.Disk { path: "$folder/disk.img", read_only: false })
+    let vm = vz.Vm.open(config) catch { vz.Failed { why } => { fail Failed { why: why } } }
+    if first_password == "" { vz.Vm.start(vm) }
+    else {
+        let started = try vz.Vm.start_first(vm, "ci", first_password)
+        if started is .Err(e) { vz.Vm.close(move vm); fail Failed { why: e.why.clone() } }
+    }
+    let event = try vz.Vm.next_event(vm)
+    if event is .Ok(.Started) { return vm }
+    vz.Vm.close(move vm)
+    fail Failed { why: "macOS could not start the VM" }
+}
+
+/// A program for the guest, downloaded once by the Mac and checked.
+fn guest_archive(mac: str, name: str, url: str, sha256: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let archive = "$mac/downloads/$name.tar.gz"
+    if !exists(archive) {
+        make_dir("$mac/downloads")?
+        let _ = worked("/usr/bin/curl", ["-sSfL", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "-o", "$archive.part", url.clone()])?
+        std.sys.Fs.rename("$archive.part", archive) catch { std.sys.IoError { .. } => { fail Failed { why: "can't write $archive" } } }
+    }
+    if !worked("/usr/bin/shasum", ["-a", "256", archive.clone()])?.starts_with(sha256) {
+        let _ = try std.sys.Fs.remove(archive)
+        fail Failed { why: "the SHA-256 of $name is wrong; removed the download" }
+    }
+    archive
+}
+
+fn clone_path(from: str, to: str) needs { CiPosix } fails { Failed } {
+    provide { std.mem.Arena } {
+        let a = c_path(from)?
+        let b = c_path(to)?
+        let _ = CiPosix.clonefile(a, b, 0) catch { std.os.Errno { code } => { fail Failed { why: "clone $from: errno $code" } } }
+    }
+}
+
+/// The files of a macOS VM, copied from `from` without their data.
+fn clone_machine(from: str, to: str) needs { CiPosix, std.sys.Fs } fails { Failed } {
+    make_dir(to)?
+    for file in ["disk.img", "auxiliary.img", "hardware.model"] { clone_path("$from/$file", "$to/$file")? }
+}
+
+fn stand(s: MacSetup, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let all: Vec<str> = ["mac"]
+    for a in args { all.push(a.clone()) }
+    worked(s.stand_in, all)?
+}
+
+/// Our disk's folder, made first if it isn't there. Takes about a minute, and no network but to
+/// fetch act and Node.js the first time.
+pub fn prepare_mac(s: MacSetup) -> str
+    needs { CiPosix, vz.Vz, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime }
+    fails { Failed } {
+    if !mac_ready(s.dir) { fail Failed { why: "there is no macOS base: $MAC_SETUP" } }
+    make_dir(s.dir)?
+    // As the Linux disk's setup: one at a time, and what one leaves is swept only under this lock.
+    let lock = std.sys.Fs.lock_path("${s.dir}/setup") catch { std.sys.IoError { .. } => { fail Failed { why: "can't lock ${s.dir}" } } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let disk = mac_disk(s.dir)
+    if exists(disk) { return disk }
+    sweep(s.dir)
+    require_free(s.dir, 4096, s.keep_free_mb)?
+    say_setup(s, "preparing the disk macOS jobs start from, from a copy of the base (about a minute)")?
+    let part = "$disk.part"
+    errdefer { let _ = try std.sys.Fs.remove_tree(part) }
+    if s.stand_in != "" { let _ = stand(s, ["disk", part.clone()])? }
+    else { add_agent(s, part)? }
+    // Older ones go: a base or Pulo that is gone made them.
+    let old = std.sys.Fs.list(s.dir) catch { std.sys.IoError { .. } => [] }
+    for e in old { if e.name.starts_with("mac-") && !e.name.ends_with(".part") { let _ = try std.sys.Fs.remove_tree("${s.dir}/${e.name}") } }
+    std.sys.Fs.rename(part, disk) catch { std.sys.IoError { .. } => { fail Failed { why: "can't keep $disk" } } }
+    disk
+}
+
+/// A copy of the base in `part` with act and the agent in it.
+fn add_agent(s: MacSetup, part: str)
+    needs { CiPosix, vz.Vz, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let mac = mac_dir(s.dir)
+    let act = guest_archive(mac, "act-$ACT_VERSION", "https://github.com/nektos/act/releases/download/$ACT_VERSION/act_Darwin_arm64.tar.gz", ACT_SHA256)?
+    let node = guest_archive(mac, "node-$NODE_VERSION", "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-darwin-arm64.tar.gz", NODE_SHA256)?
+    let send = "$part/send"
+    clone_machine("$mac/base", part)?
+    make_dir(send)?
+    clone_path(s.program, "$send/agent")?
+    write_file("$send/agent.plist", LAUNCHD)?
+    let _ = worked("/usr/bin/tar", ["-xzf", act.clone(), "-C", send.clone(), "act"])?
+    clone_path(node, "$send/node.tar.gz")?
+    let address = new_address()
+    let vm = boot(part, address, "")?
+    let done = try {
+        let r = wait_ssh(mac, "$part/known_hosts", address, vm, false)?
+        send_folder(r, send, ".", "", "/private/tmp/pulo")?
+        as_root(r, INSTALL_AGENT)?
+        shut_down(r, vm)?
+    }
+    vz.Vm.close(move vm)
+    if done is .Err(e) { fail e }
+    let _ = try std.sys.Fs.remove_tree(send)
+    let _ = try std.sys.Fs.remove("$part/known_hosts")
+}
+
+/// The base, made first if it isn't there, then our disk. What a stopped setup had finished is kept:
+/// the part of the image that came down, and the installed macOS, so it isn't done again.
+pub fn setup_mac(s: MacSetup) -> str
+    needs { CiPosix, vz.Vz, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime }
+    fails { Failed } {
+    if !mac_ready(s.dir) { make_base(s)? }
+    prepare_mac(s)?
+}
+
+/// The base is made in steps, each in a folder of its own until it is whole: `installed`, a macOS
+/// that no one has used (or a copy of the older base); `work`, a copy of it being set up; `base`.
+fn make_base(s: MacSetup)
+    needs { CiPosix, vz.Vz, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime }
+    fails { Failed } {
+    let mac = mac_dir(s.dir)
+    make_dir(mac)?
+    let _ = worked("/bin/chmod", ["700", mac.clone()])?
+    let lock = std.sys.Fs.lock_path("$mac/lock") catch { std.sys.IoError { .. } => { fail Failed { why: "can't lock $mac" } } }
+    defer std.sys.Fs.Lock.release(move lock)
+    if mac_ready(s.dir) { return }
+    sweep_installer(s)?
+    // Looked for before anything comes down.
+    let app = host_xcode()?
+    let plan = mac_plan(s.dir, s.old, s.keep_free_mb, s.stand_in != "")
+    let free = free_mb(mac)?
+    if free < plan.need_mb {
+        fail Failed { why: "setting up macOS needs ${plan.need_mb / 1024} GB free (of which ${s.keep_free_mb / 1024} GB stay free) and the disk has ${free / 1024} GB" }
+    }
+    let installed = "$mac/installed"
+    let image = "$mac/restore.ipsw"
+    if plan.how != "resume" {
+        let _ = try std.sys.Fs.remove_tree(installed)
+        if plan.how == "reuse" { copy_old(s, installed)? }
+        else {
+            let image = fetch_image(s)?
+            install_base(s, image, installed)?
+        }
+        write_file("$installed/done", "")?
+    } else { say_setup(s, "going on from where the last setup stopped")? }
+    // Not needed once macOS is installed.
+    let _ = try std.sys.Fs.remove(image)
+
+    let work = "$mac/work"
+    let _ = try std.sys.Fs.remove_tree(work)
+    clone_machine(installed, work)?
+    clone_path("$installed/machine.id", "$work/machine.id")?
+    let first = !exists("$installed/account")
+    let done = try configure(s, work, app, first)
+    if done is .Err(e) {
+        // A copied base that won't start is not tried again: the next setup downloads.
+        if !first && !exists("$work/started") {
+            let _ = try std.sys.Fs.remove_tree(installed)
+            write_file("$mac/no-reuse", "")?
+            fail Failed { why: "${e.why}. The base copied from ${s.old} didn't start; run setup again to download macOS instead" }
+        }
+        fail e
+    }
+    let _ = try std.sys.Fs.remove("$work/started")
+    let _ = try std.sys.Fs.remove("$work/known_hosts")
+    let _ = try std.sys.Fs.remove_tree("$mac/base")
+    write_file("$work/ready", "")?
+    std.sys.Fs.rename(work, "$mac/base") catch { std.sys.IoError { .. } => { fail Failed { why: "can't keep the base" } } }
+    let _ = try std.sys.Fs.remove_tree(installed)
+}
+
+/// The older base, its key and password, copied without their data.
+fn copy_old(s: MacSetup, installed: str) needs { CiPosix, std.sys.Fs } fails { Failed } {
+    let mac = mac_dir(s.dir)
+    say_setup(s, "copying the macOS base that is already in ${s.old}, so macOS isn't downloaded again")?
+    clone_machine("${s.old}/base", installed)?
+    clone_path("${s.old}/base/machine.id", "$installed/machine.id")?
+    for f in ["key", "key.pub", "password"] {
+        let _ = try std.sys.Fs.remove("$mac/$f")
+        clone_path("${s.old}/$f", "$mac/$f")?
+    }
+    write_file("$installed/account", "")?
+}
+
+/// This Mac's Xcode, whose licence the person has agreed to for themselves.
+fn host_xcode() -> str needs { std.sys.Process } fails { Failed } {
+    let selected = worked("/usr/bin/xcode-select", ["-p"])?
+    if !selected.ends_with(".app/Contents/Developer") {
+        fail Failed { why: "this Mac's selected developer tools are not an Xcode app: install Xcode, then 'xcode-select -s'" }
+    }
+    if tool("/usr/bin/xcodebuild", ["-license", "check"])?.status != ok() {
+        fail Failed { why: "Xcode's licence isn't agreed to on this Mac yet: run 'sudo xcodebuild -license'" }
+    }
+    selected[0..selected.len() - 19].clone()
+}
+
+/// Starts `work`, makes the account on a first start, puts this Mac's Xcode in if it has another or
+/// none, sees that it works, and shuts it down.
+fn configure(s: MacSetup, work: str, app: str, first: bool)
+    needs { CiPosix, vz.Vz, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    if s.stand_in != "" {
+        let _ = stand(s, ["configure", work.clone(), if first { "first" } else { "reuse" }])?
+        return
+    }
+    let mac = mac_dir(s.dir)
+    if first { make_secrets(mac)? }
+    let address = new_address()
+    let password = if first { read_line("$mac/password")? } else { "" }
+    say_setup(s, if first { "starting macOS for the first time" } else { "starting macOS" })?
+    let vm = boot(work, address, password)?
+    let done = try {
+        let r = wait_ssh(mac, "$work/known_hosts", address, vm, first)?
+        write_file("$work/started", "")?
+        let wanted = worked("/usr/bin/xcodebuild", ["-version"])?
+        let there = try in_guest(r, "xcodebuild -version")
+        let same = match there { .Ok(found) => found == wanted, .Err(_) => false }
+        if !same {
+            as_root(r, "rm -rf /Applications/Xcode*.app")?
+            check_parent(s)?
+            add_xcode(s, r, app)?
+        }
+        say_setup(s, "checking that Xcode builds and tests in the VM")?
+        let _ = in_guest(r, CHECK_XCODE)?
+        shut_down(r, vm)?
+    }
+    vz.Vm.close(move vm)
+    if done is .Err(e) { fail e }
+}
+
+/// The names of the installer's folders in the temporary folder.
+fn installer_folders(tmp: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(tmp) catch { std.sys.IoError { .. } => [] }
+    for e in entries { if e.name.starts_with("com.apple.Virtualization.Installation.") { out.push(e.name.clone()) } }
+    out
+}
+
+/// An install that was stopped leaves gigabytes in the temporary folder. Those that appeared since it
+/// began, and nothing has open, go.
+fn sweep_installer(s: MacSetup) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let marker = "${mac_dir(s.dir)}/installing"
+    if !exists(marker) { return }
+    let before = std.sys.Fs.read_text(marker) catch { _ => "" }
+    for name in installer_folders(s.tmp) {
+        if (before.lines().any { l => l == name }) { continue }
+        if tool("/usr/sbin/lsof", ["+D", "${s.tmp}/$name"])?.stdout == "" { let _ = try std.sys.Fs.remove_tree("${s.tmp}/$name") }
+    }
+    let _ = try std.sys.Fs.remove(marker)
+}
+
+/// The key we reach the guest with, and its account's password, readable by this user only.
+fn make_secrets(mac: str) needs { CiPosix, std.sys.Fs, std.sys.Process } fails { Failed } {
+    if !exists("$mac/key") {
+        let _ = worked("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "pulo-ci", "-f", "$mac/key"])?
+    }
+    let _ = try std.sys.Fs.remove("$mac/known_hosts")
+    if exists("$mac/password") { return }
+    let letters = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let made = ""
+    for _ in 0..24 {
+        let at = CiPosix.arc4random_uniform(letters.len().to_u32()).to_u64()
+        made.push(letters[at..at + 1])
+    }
+    write_file("$mac/password", "")?
+    let _ = worked("/bin/chmod", ["600", "$mac/password"])?
+    write_file("$mac/password", "$made\n")?
+}
+
+/// The newest macOS restore image, going on where an earlier download stopped, kept only when its
+/// size and SHA-256 are what Apple says.
+fn fetch_image(s: MacSetup) -> str
+    needs { CiPosix, vz.Vz, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime } fails { Failed } {
+    let mac = mac_dir(s.dir)
+    let done = "$mac/restore.ipsw"
+    if exists(done) { return done }
+    let part = "$done.part"
+    let saved = "$mac/restore.url"
+    // Going on with a part file only makes sense against the address it came from.
+    if !exists(part) || !exists(saved) {
+        let url = if s.stand_in != "" { stand(s, ["url"])? } else {
+            vz.latest_image_url() catch { vz.Failed { why } => { fail Failed { why: why } } }
+        }
+        let _ = try std.sys.Fs.remove(part)
+        write_file(saved, url)?
+    }
+    let url = read_line(saved)?
+    let head = worked("/usr/bin/curl", ["-sSfIL", "-o", "/dev/null", "-w", "%header{content-length} %header{x-amz-meta-digest-sha256}", url.clone()])?
+    let words: Vec<str> = []
+    for word in head.split(" ") { words.push(word.clone()) }
+    let len = if words.len() == 2 { std.num.parse_u64(words[0]) catch { _ => 0u64 } } else { 0 }
+    if len == 0 || words[1].len() != 64 { fail Failed { why: "Apple's server gave no size and SHA-256 for $url" } }
+    if size_of(part) > len { let _ = try std.sys.Fs.remove(part) }
+    if size_of(part) < len {
+        say_setup(s, "downloading macOS: ${size_of(part) / 1000000} of ${len / 1000000} MB")?
+        download(s, url, part, len)?
+    }
+    if size_of(part) != len { fail Failed { why: "the download is cut short; run setup again to go on" } }
+    say_setup(s, "checking the download")?
+    if !worked("/usr/bin/shasum", ["-a", "256", part.clone()])?.starts_with(words[1]) {
+        let _ = try std.sys.Fs.remove(part)
+        fail Failed { why: "the download's SHA-256 is wrong; removed it" }
+    }
+    std.sys.Fs.rename(part, done) catch { std.sys.IoError { .. } => { fail Failed { why: "can't write $done" } } }
+    done
+}
+
+/// curl, saying how far it is, and stopped when the disk runs short. What came down stays.
+fn download(s: MacSetup, url: str, part: str, len: u64)
+    needs { CiPosix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let c = std.sys.command("/usr/bin/curl")
+    c.args = ["-sSfL", "--retry", "10", "--retry-all-errors", "--speed-limit", "1000", "--speed-time", "120", "-C", "-", "-o", part.clone(), url.clone()]
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail Failed { why: "curl didn't run" } }
+    }
+    let told = std.perf.now_ns()
+    let ended: Option<std.sys.Exit> = .None
+    let why = ""
+    while ended is .None && why == "" {
+        // Nothing here may return early: curl has to be waited for or stopped.
+        ended = child.wait_within(1000000000) catch { std.sys.IoError { .. } => { .Some(std.sys.Exit.Unknown) } }
+        if (try check_parent(s)) is .Err(e) { why = e.why.clone() }
+        if std.perf.now_ns() - told < 30000000000 { continue }
+        told = std.perf.now_ns()
+        let _ = try say_setup(s, "downloading macOS: ${size_of(part) / 1000000} of ${len / 1000000} MB")
+        if (try require_free(s.dir, 0, s.keep_free_mb)) is .Err(e) { why = e.why.clone() }
+    }
+    if why != "" { child.abort(); fail Failed { why: why } }
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => { fail Failed { why: "curl didn't end" } } }
+    if exit != ok() { fail Failed { why: "the download stopped; run setup again to go on" } }
+}
+
+fn install_base(s: MacSetup, image: str, base: str)
+    needs { CiPosix, vz.Vz, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, objc.BlockRuntime } fails { Failed } {
+    let mac = mac_dir(s.dir)
+    make_dir(base)?
+    write_file("$mac/installing", std.text.join(installer_folders(s.tmp), "\n"))?
+    if s.stand_in != "" { let _ = stand(s, ["install", base.clone()])?; let _ = try std.sys.Fs.remove("$mac/installing"); return }
+    sparse_disk("$base/disk.img", MAC_DISK_BYTES)?
+    let machine = vz.MacMachine { model: "$base/hardware.model", auxiliary: "$base/auxiliary.img", identifier: "$base/machine.id" }
+    say_setup(s, "installing macOS")?
+    let install = vz.Install.start(image, machine, "$base/disk.img", MAC_CPUS, MAC_MB) catch { vz.Failed { why } => { fail Failed { why: why } } }
+    let ended = false
+    let why = ""
+    let shown: u64 = 0
+    let began = std.perf.now_ns()
+    while !ended && why == "" {
+        match try vz.Install.wait(install, 2000) {
+            .Ok(done) => { ended = done }
+            .Err(e) => { why = e.why.clone() }
+        }
+        let percent = vz.Install.percent(install)
+        if percent >= shown + 10 { shown = percent; let _ = try say_setup(s, "installing macOS, $percent%") }
+        if (try require_free(base, 0, s.keep_free_mb)) is .Err(e) { why = e.why.clone() }
+        if (try check_parent(s)) is .Err(e) { why = e.why.clone() }
+        if std.perf.now_ns() - began > 3_600_000_000_000 { why = "still installing after an hour" }
+    }
+    // A failed install has ended; one we give up on is cancelled.
+    vz.Install.close(move install, ended)
+    let _ = try std.sys.Fs.remove("$mac/installing")
+    if why != "" { fail Failed { why: why } }
+}
+
+/// Copies this Mac's Xcode into the guest and sets it up. The whole app goes first: Gatekeeper judges
+/// it on its first run, and one with parts missing gets a dialog that a VM with no window can never
+/// answer. The platforms we don't need are removed after that first run.
+fn add_xcode(s: MacSetup, r: Reach, app: str) needs { CiPosix, std.sys.Process } fails { Failed } {
+    let slash = app.len()
+    while slash > 0 && app.byte(slash - 1) != 47 { slash -= 1 }
+    let parent = app[0..slash].clone()
+    let name = app[slash..app.len()].clone()
+    let there = "/Applications/$name"
+    say_setup(s, "copying $name into the VM")?
+    // Unpacked as the account itself may, then moved into place as root.
+    send_folder(r, parent, name, "$name/Contents/_MASReceipt", "/private/tmp/xcode")?
+    as_root(r, "mv ${quoted("/private/tmp/xcode/$name")} /Applications/ && chown -R root:wheel ${quoted(there)} && xcode-select -s ${quoted("$there/Contents/Developer")}")?
+    say_setup(s, "setting up Xcode")?
+    as_root(r, "xcodebuild -license accept && xcodebuild -runFirstLaunch")?
+    let platforms = ""
+    for platform in OTHER_PLATFORMS.split(" ") { platforms.push(" $platform.platform") }
+    as_root(r, "cd ${quoted("$there/Contents/Developer/Platforms")} && rm -rf$platforms && xcodebuild -version")?
+    let updates = "/Library/Preferences/com.apple.SoftwareUpdate"
+    as_root(r, "DevToolsSecurity -enable && mdutil -a -i off && pmset -a sleep 0 displaysleep 0 && defaults write $updates AutomaticCheckEnabled -bool false && defaults write $updates AutomaticDownload -bool false")?
+}
+
+test "a MAC address is one the DHCP server writes the same way" {
+    provide { CiPosix } {
+        let a = new_address()
+        assert a.len() == 17 && a.starts_with("5a:")
+        for part in a.split(":") { assert part.byte(0) != 48 }
+    }
+}

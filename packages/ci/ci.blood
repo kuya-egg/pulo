@@ -1,5 +1,6 @@
-/// Runs one command in a Linux VM of its own: the disk is a copy-on-write clone of the base disk, the
-/// VM has no network card (`outbound` connects for it), and nothing of either is left afterwards.
+/// Runs one command in a VM of its own, Linux or macOS: the disk is a copy-on-write clone of the base
+/// disk and nothing of either is left afterwards. A Linux VM has no network card (`outbound.Proxy`
+/// connects for it); a macOS VM's card reaches only `outbound.Gate`.
 ///
 /// The clone is deleted as soon as the VM has it open, so no way of ending us, `kill -9` included,
 /// leaves it behind: macOS frees it when the VM goes, and the VM goes when we do. Until then we hold
@@ -27,6 +28,11 @@ pub extern service CiPosix {
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn accept(fd: i32, address: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
+    fn arc4random_uniform(below: u32) -> u32 = "arc4random_uniform"
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, waiting: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
 }
 
 pub struct Failed { pub why: str }
@@ -37,6 +43,8 @@ pub struct Job {
     pub base: str
     pub kernel: str
     pub initramfs: str
+    /// For a macOS job, the folder `prepare_mac` made, in place of the three above.
+    pub mac: str = ""
     /// Where the clone lives, on the same volume as the base disk. Ours alone.
     pub clones: str
     pub order: wire.Order
@@ -95,6 +103,12 @@ fn c_path(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Failed } {
     std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => { fail Failed { why: "a path contains a NUL" } } }
 }
 
+/// Removes a clone: a file, or a macOS VM's folder.
+fn discard(path: str) needs { CiPosix, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+    remove(path)
+}
+
 fn remove(path: str) needs { CiPosix } {
     provide { std.mem.Arena } {
         let c = try std.ffi.CStr.from_str(path)
@@ -128,7 +142,7 @@ fn lock_clones(dir: str) -> i32 needs { CiPosix, std.sys.Fs } fails { Failed } {
     }
     let _ = CiPosix.flock(fd, 2) catch { std.os.Errno { code } => { let _ = CiPosix.close(fd); fail Failed { why: "lock $dir: errno $code" } } }
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
-    for e in entries { if e.name.starts_with("job-") { remove("$dir/${e.name}") } }
+    for e in entries { if e.name.starts_with("job-") { discard("$dir/${e.name}") } }
     fd
 }
 
@@ -236,7 +250,7 @@ fn hear(job: Job, mut h: Heard, bytes: [u8], begin: u64) needs { CiPosix, std.sy
 }
 
 /// The VM, from its start until the command ends. Removes the clone once the VM has it open.
-fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, mut refusals: Vec<str>, mut more: u64, mut heard: Heard)
+fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, mut gate: outbound.Gate, mut refusals: Vec<str>, mut more: u64, mut heard: Heard)
     needs { CiPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, objc.BlockRuntime }
     fails { Failed, vz.Failed, std.os.Errno, wire.Bad } {
     let begin = std.perf.now_ns()
@@ -259,11 +273,16 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
         let now = std.perf.now_ns()
         if now >= deadline { fail Failed { why: "the job took longer than ${job.timeout_s} s" } }
         if job.parent != 0 && CiPosix.getppid() != job.parent { fail Failed { why: "Pulo's daemon stopped while this was running" } }
+        if job.mac != "" && control < 0 && now - begin > 300_000_000_000 { fail Failed { why: "macOS didn't come up in the VM in 5 minutes" } }
         if proxy.received != got { got = proxy.received; got_at = now }
         if job.stall_s != 0 && now - got_at >= job.stall_s * 1_000_000_000 {
             fail Failed { why: "nothing arrived from the network for ${job.stall_s} s. Check it and try again" }
         }
-        if job.cut_mb != 0 && !cut && proxy.received >= job.cut_mb * 1_000_000 { outbound.Proxy.cut(mut proxy); cut = true }
+        if job.cut_mb != 0 && !cut && proxy.received + gate.received >= job.cut_mb * 1_000_000 {
+            outbound.Proxy.cut(mut proxy)
+            outbound.Gate.cut(mut gate)
+            cut = true
+        }
         if job.progress >= 0 && now - told_at >= 2_000_000_000 {
             let mb = std.num.min((job.before + proxy.received) / 1_000_000, job.total_mb)
             if mb > told {
@@ -275,15 +294,21 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
         }
         if started {
             if control < 0 && !asked && now >= ask_at { vz.Vm.connect(vm, wire.PORT, CONTROL); asked = true }
-            while outbound.Proxy.wants(mut proxy, now) { vz.Vm.connect(vm, outbound.PORT, 0) }
+            while job.mac == "" && outbound.Proxy.wants(mut proxy, now) { vz.Vm.connect(vm, outbound.PORT, 0) }
         }
         let fds: Vec<outbound.PollFd> = [outbound.PollFd { fd: vz.Vm.events_fd(vm), events: 1, revents: 0 }, outbound.PollFd { fd: control, events: 1, revents: 0 }]
         outbound.Proxy.watch(proxy, mut fds)
+        let proxied = fds.len()
+        outbound.Gate.watch(gate, mut fds)
         let count = fds.len().to_u32()
         let _ = CiPosix.poll(mut fds, count, if control < 0 { 5 } else { 100 }) catch {
             std.os.Errno { code } => { if code != 4 { fail std.os.Errno { code: code } }; 0i32 }
         }
-        outbound.Proxy.step(mut proxy, fds.view_of()[2..fds.len()], std.perf.now_ns())
+        outbound.Proxy.step(mut proxy, fds.view_of()[2..proxied], std.perf.now_ns())
+        if job.mac != "" { outbound.Gate.step(mut gate, fds.view_of()[proxied..fds.len()], std.perf.now_ns()) }
+        for n in std.mem.replace(mut gate.notes, []) {
+            if refusals.len() < NOTES_KEPT { refusals.push(n.clone()) } else { more += 1 }
+        }
         // Taken on every turn and kept in bounded number, so a job that only asks for refused
         // addresses can neither stall us nor fill our memory.
         for n in std.mem.replace(mut proxy.notes, []) {
@@ -294,7 +319,7 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
                 .Started => {
                     started = true
                     // A disk to be kept stays until the job has ended.
-                    if job.keep == "" { remove(clone) }
+                    if job.keep == "" { discard(clone) }
                     if job.input != "" { remove(job.input) }
                     let _ = CiPosix.close(lock)
                 }
@@ -307,7 +332,7 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
                 }
                 .Refused { tag } => {
                     if tag != CONTROL { outbound.Proxy.unanswered(mut proxy, std.perf.now_ns()) }
-                    else { asked = false; ask_at = std.perf.now_ns() + 5_000_000 }
+                    else { asked = false; ask_at = std.perf.now_ns() + (if job.mac == "" { 5_000_000u64 } else { 100_000_000u64 }) }
                 }
                 .StartFailed => { fail Failed { why: "macOS could not start the VM" } }
                 .Stopped => { fail Failed { why: "the VM stopped before the command ended" } }
@@ -352,6 +377,7 @@ fn pretend(job: Job) -> Outcome needs { CiPosix, std.sys.Clock, std.sys.Fs, std.
     let env = job.order.env.clone()
     env.push("PULO_BASE=${job.base}")
     env.push("PULO_KEEP=${job.keep}")
+    env.push("PULO_COLLECT=${job.collected}")
     cmd.env = .Some(env)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: std.sys.Stream.File { path: said.clone(), append: true }, stderr: .MergeStdout, detached: false, own_group: false, reset_sigpipe: true }) catch {
         std.sys.IoError { .. } => { fail Failed { why: gone } }
@@ -393,8 +419,9 @@ pub fn run(job: Job) -> Outcome
     let lock = lock_clones(job.clones)?
     // A disk to be kept is made next to where it is to be, where the next job's sweep leaves it alone.
     let clone = if job.keep == "" { "${job.clones}/job-$begin.ext4" } else { "${job.keep}.part-$begin" }
-    errdefer { remove(clone); let _ = CiPosix.close(lock) }
-    if job.base == "" { blank_disk(clone)? }
+    errdefer { discard(clone); let _ = CiPosix.close(lock) }
+    if job.mac != "" { clone_machine(job.mac, clone)? }
+    else if job.base == "" { blank_disk(clone)? }
     else {
         provide { std.mem.Arena } {
             let from = c_path(job.base)?
@@ -403,12 +430,23 @@ pub fn run(job: Job) -> Outcome
         }
     }
     let clone_ms = (std.perf.now_ns() - begin) / 1_000_000
-    let config = vz.Config {
-        kernel: job.kernel.clone(), initramfs: job.initramfs.clone(), cpus: job.cpus, memory_mb: job.memory_mb
-        console: job.console, rosetta: job.rosetta
-        command_line: "ci_disk=1 ci_time=${now_seconds()}${if job.rosetta { " ci_rosetta=1" } else { "" }}${if job.base == "" { " ci_setup=1" } else { "" }}"
+    let gate = if job.mac == "" { outbound.Gate.none() } else {
+        outbound.Gate.new() catch { std.os.Errno { code } => { fail Failed { why: "the VM's network: errno $code" } } }
     }
-    config.disks.push(vz.Disk { path: clone.clone(), read_only: false })
+    defer outbound.Gate.close(mut gate)
+    let config = if job.mac == "" {
+        vz.Config {
+            kernel: job.kernel.clone(), initramfs: job.initramfs.clone(), cpus: job.cpus, memory_mb: job.memory_mb
+            console: job.console, rosetta: job.rosetta
+            command_line: "ci_disk=1 ci_time=${now_seconds()}${if job.rosetta { " ci_rosetta=1" } else { "" }}${if job.base == "" { " ci_setup=1" } else { "" }}"
+        }
+    } else {
+        vz.Config {
+            mac: .Some(vz.MacMachine { model: "$clone/hardware.model", auxiliary: "$clone/auxiliary.img" })
+            cpus: job.cpus, memory_mb: job.memory_mb, frames: outbound.Gate.card(gate), address: new_address()
+        }
+    }
+    config.disks.push(vz.Disk { path: if job.mac == "" { clone.clone() } else { "$clone/disk.img" }, read_only: false })
     if job.input != "" { config.disks.push(vz.Disk { path: job.input.clone(), read_only: true }) }
     let vm = vz.Vm.open(config) catch { vz.Failed { why } => { fail Failed { why: why } } }
     defer vz.Vm.close(move vm)
@@ -419,7 +457,7 @@ pub fn run(job: Job) -> Outcome
     let heard = Heard { reader: wire.Reader.new(), line: std.bytes.Bytes.new(), translator: Translator.new(), errors: std.bytes.Bytes.new() }
     heard.translator.legs = job.legs
     defer { if heard.file >= 0 { let _ = CiPosix.close(heard.file) } }
-    drive(job, vm, clone, lock, mut proxy, mut refusals, mut more, mut heard) catch {
+    drive(job, vm, clone, lock, mut proxy, mut gate, mut refusals, mut more, mut heard) catch {
         Failed { why } => { fail Failed { why: why } }
         vz.Failed { why } => { fail Failed { why: why } }
         std.os.Errno { code } => { fail Failed { why: "poll: errno $code" } }

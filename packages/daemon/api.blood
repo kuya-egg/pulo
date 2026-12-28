@@ -64,6 +64,7 @@ layer Api: http.App needs { ci.CiPosix, Dirs, boxes.Sys, engine.Posix, Sys, std.
         b.add(.Get, "/v1/ci-setup", 33)?
         b.add(.Post, "/v1/ci-setup", 34)?
         b.add(.Delete, "/v1/ci-setup/warm", 35)?
+        b.add(.Delete, "/v1/ci-setup/mac", 36)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -146,8 +147,9 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         31 => { return run_log(home, number(req, 0), std.text.from_utf8_slice(req.query()) ?? "")? }
         32 => { return stop_run(home, number(req, 0))? }
         33 => { return ci_machine(home)? }
-        34 => { return ask_setup(home, lib)? }
+        34 => { return ask_setup(home, lib, body<SetupBody>(req, "{\"mac\": false}")?)? }
         35 => { return clear_warm(home)? }
+        36 => { return clear_mac(home)? }
         15 => {
             let id = number(req, 0)
             let .Some(o) = find_op(home, id)? else { fail oops(404, "not_found", "There is no operation number $id.", "Look at the island for its latest one.") }

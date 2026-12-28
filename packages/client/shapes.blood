@@ -51,13 +51,14 @@ namespace client
 /// What Pulo may give its VMs, and what the running ones have been given.
 @derive(std.Json) pub struct Allowed { pub memory: i64, pub reserved: i64 }
 @derive(std.Json) pub struct Stats { pub at_ms: i64, pub mac: Machine, pub limit: Allowed, pub workspaces: Vec<Usage> }
-@derive(std.Json) pub struct Limits { pub memory_mb: i64, pub cpus: i64, pub keep_free_mb: i64, pub idle_minutes: i64 }
+@derive(std.Json) pub struct Limits { pub memory_mb: i64, pub cpus: i64, pub keep_free_mb: i64, pub idle_minutes: i64, pub ci_mac_memory_mb: i64 = 4096 }
 @derive(std.Json) pub struct Most { pub memory_mb: i64, pub cpus: i64 }
 @derive(std.Json) pub struct Settings {
     pub memory_mb: i64
     pub cpus: i64
     pub keep_free_mb: i64
     pub idle_minutes: i64
+    pub ci_mac_memory_mb: i64 = 4096
     pub usual: Limits
     pub most: Most
     /// The running islands that are over the new limits, only after a change.
@@ -109,5 +110,8 @@ namespace client
 
 /// A project's warm disk: its jobs' images and actions, ready on the Mac.
 @derive(std.Json) pub struct CiWarm { pub project: str, pub bytes: i64, pub made_ms: i64 }
-/// What this Mac has ready for CI. `making` names the project whose warm disk is being made, or "".
-@derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "" }
+/// What this Mac has ready for CI. `making` names the project whose warm disk is being made, or "";
+/// `mac_ready` says whether there is a macOS base, for `runs-on: macos-*` jobs, and `mac_bytes` what it
+/// takes. `mac_setup` is what making it would do (`ready`, `resume`, `reuse` or `download`), needing
+/// `mac_need_mb` of free disk, of which `mac_free_mb` is free.
+@derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "", pub mac_ready: bool = false, pub mac_bytes: i64 = 0, pub mac_setup: str = "", pub mac_need_mb: i64 = 0, pub mac_free_mb: i64 = 0 }

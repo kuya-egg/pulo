@@ -55,11 +55,12 @@ class Fake:
         self.run_waits = ""         # why the next run waits, "" when it doesn't
         self.warm = []              # warm disks: {"project", "bytes", "made_ms"}
         self.ci_ready = True
+        self.mac = "download"       # what making the macOS base would do, or "ready"
         self.logs = {}              # name -> (lines, path)
         self.started = time.monotonic()
         self.cpus = 12
         self.mac_memory = 24 << 30
-        self.settings = {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10}
+        self.settings = {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10, "ci_mac_memory_mb": 4096}
         self.usual = dict(self.settings)
         self.refuse = None          # (message, hint): no room for whatever would take it
         self.stream = []            # (source, text[, at_ms]), every log as one
@@ -258,6 +259,9 @@ class Fake:
             return 202, self.add_run(project=0, jobs=[])
         if (method, path) == ("GET", "/v1/ci-setup"):
             return 200, self.machine()
+        if (method, path) == ("DELETE", "/v1/ci-setup/mac"):
+            self.mac = "reuse"
+            return 200, self.machine()
         if (method, path) == ("DELETE", "/v1/ci-setup/warm"):
             self.warm = []
             return 200, self.machine()
@@ -273,7 +277,9 @@ class Fake:
         raise Refused("not_found", "There is nothing at this address.")
 
     def machine(self):
-        return {"ready": self.ci_ready, "base_bytes": 512000000 if self.ci_ready else 0, "warm": self.warm, "making": ""}
+        return {"ready": self.ci_ready, "base_bytes": 512000000 if self.ci_ready else 0, "warm": self.warm, "making": "",
+                "mac_ready": self.mac == "ready", "mac_setup": self.mac, "mac_bytes": 36000000000 if self.mac == "ready" else 0,
+                "mac_need_mb": 62240, "mac_free_mb": 81920}
 
     def ci_ask(self, workspace, order):
         steps = [{"name": "Set up job", "status": "passed", "ms": 900}, {"name": "Test", "status": "running", "ms": 0}]
@@ -355,8 +361,8 @@ class Fake:
         return dict(self.settings, usual=self.usual, most=self.most(), running_over=over)
 
     def change(self, body):
-        least = {"memory_mb": 1024, "cpus": 1, "keep_free_mb": 0, "idle_minutes": 0}
-        most = {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus, "keep_free_mb": 1 << 30, "idle_minutes": 1 << 20}
+        least = {"memory_mb": 1024, "cpus": 1, "keep_free_mb": 0, "idle_minutes": 0, "ci_mac_memory_mb": 4096}
+        most = {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus, "keep_free_mb": 1 << 30, "idle_minutes": 1 << 20, "ci_mac_memory_mb": self.mac_memory >> 20}
         if not isinstance(body, dict) or not body or set(body) - set(least) or any(type(v) is not int for v in body.values()):
             raise Refused("invalid_request", "The request isn't what was expected: %r" % body)
         for name, value in body.items():

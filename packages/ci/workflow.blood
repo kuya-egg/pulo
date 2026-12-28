@@ -21,6 +21,12 @@ name=$1; shift
 in=/tmp/pulo-input work=/home/runner/work/$name
 mkdir -p $in $work
 sudo cat /dev/vdb | tar -xf - -C $in
+# What earlier jobs of a run uploaded, for the artifact server.
+if [ -f $in/artifacts.tar ]; then mkdir -p /home/runner/artifacts; tar -xf $in/artifacts.tar -C /home/runner/artifacts; fi
+"#
+
+/// Makes `$work` the folder in `$in`, with its history, and goes there.
+const CHECKOUT: str = r#"
 if [ -f $in/repo.bundle ]; then
     git clone -q --no-checkout $in/repo.bundle $work
     tar -xf $in/code.tar -C $work
@@ -35,6 +41,12 @@ fi
 # Only the name act shows as the repository; nothing is ever fetched from it.
 git -C $work remote add origin https://github.com/local/$name.git
 cd $work
+# One job by itself: its workflow file then holds only that job, without its `needs`.
+if [ -n "${PULO_ONLY:-}" ]; then printf '%s\n' "$PULO_ONLY" > "$PULO_ONLY_FILE"; fi
+"#
+
+/// act in a Linux VM.
+const ACT: str = r#"
 # act runs the legs of a matrix side by side however we ask, and gives every job one tool cache: two
 # `setup-go` unpacking into it at once corrupt it. Each job gets a tool cache of its own instead.
 set -- --json --concurrent-jobs 1 --env RUNNER_TOOL_CACHE=/tmp/tool-cache --pull=false --artifact-server-path /home/runner/artifacts \
@@ -52,6 +64,46 @@ else
     while IFS= read -r one; do act "$@" --matrix "$one" 2>&1 </dev/null || status=$?; done <<< "$PULO_MATRICES"
 fi
 exit $status
+"#
+
+/// In a macOS VM, as root: the folder from the job's second disk, whichever device that is, and the
+/// network, which `outbound.Gate` gives. Then `$PULO_AS_CI` as the user `ci`.
+const MAC_RUN: str = r#"
+set -eu
+name=$1; shift
+in=/private/tmp/pulo-input
+mkdir -p $in
+disk=
+for i in $(seq 1 100); do
+    for d in /dev/rdisk[0-9]*; do
+        if [ "$(dd if=$d bs=512 count=1 2>/dev/null | tail -c +258 | head -c 5)" = ustar ]; then disk=$d; break; fi
+    done
+    [ -z "$disk" ] || break
+    sleep 0.1
+done
+tar -xf "$disk" -C $in
+chown -R ci $in
+for i in $(seq 1 150); do ipconfig getifaddr en0 >/dev/null 2>&1 && break; sleep 0.2; done
+# Tests on macOS talk to services of the logged-in user's session (XCTest's testmanagerd), so the
+# steps run in it, once `ci` has been logged in.
+for i in $(seq 1 300); do [ "$(stat -f %Su /dev/console)" = ci ] && break; sleep 0.2; done
+exec launchctl asuser "$(id -u ci)" sudo -E -H -u ci bash -c "$PULO_AS_CI" workflow "$name" "$@"
+"#
+
+/// Before `CHECKOUT`, as the user `ci` of a macOS VM.
+const MAC_CI: str = r#"
+set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+name=$1; shift
+in=/private/tmp/pulo-input work=/Users/ci/work/$name
+mkdir -p $work /Users/ci/artifacts
+if [ -f $in/artifacts.tar ]; then tar -xf $in/artifacts.tar -C /Users/ci/artifacts; fi
+"#
+
+/// act there runs the steps on the machine itself. The VM holds one job, and is deleted after it.
+const MAC_ACT: str = r#"
+exec act --json --concurrent-jobs 1 --env RUNNER_TOOL_CACHE=/private/tmp/tool-cache --artifact-server-path /Users/ci/artifacts \
+    --secret-file /dev/null --env-file /dev/null --var-file /dev/null --input-file /dev/null "$@" 2>&1
 "#
 
 /// What makes the disk the next jobs start from: the runner images, the images the workflows name
@@ -148,6 +200,8 @@ pub struct Workflow {
     pub matrices: Vec<str> = []
     /// What `plan` made of a matrix that chooses the runner; empty to run everything at once.
     pub plan: Vec<str> = []
+    /// `file` as `only_job` cut it, to run one job by itself; "" to leave it alone.
+    pub only: str = ""
 }
 
 fn ok() -> std.sys.Exit { .Code { code: 0 } }
@@ -170,6 +224,11 @@ fn tar(args: Vec<str>) needs { std.sys.Process } fails { Failed } {
         std.sys.IoError { .. } => { fail Failed { why: "tar didn't run" } }
         std.sys.Nonzero { .. } => { fail Failed { why: "the folder could not be packed" } }
     }
+}
+
+/// Puts `name` of `folder` into a packed input, beside the code.
+pub fn add_to_pack(input: str, folder: str, name: str) needs { std.sys.Process } fails { Failed } {
+    tar(["-C", folder.clone(), "-rf", input.clone(), name.clone()])?
 }
 
 /// Packs the folder into `staging/input.tar`, which becomes the job's second disk.
@@ -291,7 +350,7 @@ pub fn name_of(folder: str) -> str {
 
 /// Sets up `job` to run the workflows.
 pub fn run_workflows(mut job: Job, w: Workflow, name: str) {
-    let command: Vec<str> = ["bash", "-c", "$PLATFORMS$RUN", "workflow", name.clone()]
+    let command: Vec<str> = ["bash", "-c", "$PLATFORMS$RUN$CHECKOUT$ACT", "workflow", name.clone()]
     // With a plan, each of its lines says which file and job.
     if w.plan.is_empty() && w.file != "" { command.push("-W"); command.push(".github/workflows/${w.file}") }
     if w.plan.is_empty() && w.job != "" { command.push("--job"); command.push(w.job.clone()) }
@@ -303,8 +362,28 @@ pub fn run_workflows(mut job: Job, w: Workflow, name: str) {
     }
     env.push("PULO_MATRICES=${std.text.join(w.matrices.clone(), "\n")}")
     env.push("PULO_PLAN=${std.text.join(w.plan.clone(), "\n")}")
+    if w.only != "" { env.push("PULO_ONLY=${w.only}"); env.push("PULO_ONLY_FILE=.github/workflows/${w.file}") }
     let collect = if job.collected == "" { "" } else { "/home/runner/artifacts" }
     job.order = wire.Order { command: command, env: env, root: false, collect: collect, save: false }
+    job.events = true
+}
+
+/// Sets up `job`, a macOS one, to run one job of one workflow file: `w.file`, `w.job`, `w.only` and
+/// the leg in `w.matrices`. `label` is its `runs-on`, which this machine is.
+pub fn run_mac_job(mut job: Job, w: Workflow, label: str, name: str) {
+    let command: Vec<str> = ["bash", "-c", MAC_RUN, "workflow", name.clone(), "-P", "$label=-self-hosted", "-W", ".github/workflows/${w.file}", "--job", w.job.clone()]
+    for m in w.matrices { command.push("--matrix"); command.push(m.clone()) }
+    let env: Vec<str> = []
+    for s in w.secrets {
+        env.push(s.clone())
+        command.push("--secret")
+        command.push(s[0..(s.find("=") ?? s.len())].clone())
+    }
+    env.push("PULO_AS_CI=$MAC_CI$CHECKOUT$MAC_ACT")
+    env.push("PULO_ONLY=${w.only}")
+    env.push("PULO_ONLY_FILE=.github/workflows/${w.file}")
+    let collect = if job.collected == "" { "" } else { "/Users/ci/artifacts" }
+    job.order = wire.Order { command: command, env: env, root: true, collect: collect, save: false }
     job.events = true
 }
 

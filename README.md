@@ -65,7 +65,7 @@ The first run prepares the machine (about 170 MB to download and 0.5 GB of disk;
 
 A job gets a secret only from `.pulo/ci-secrets` in your project, `NAME=value` lines, ignored by Git and with mode 600. Workflows run code, so they need `pulo trust` like other commands.
 
-Linux jobs run, `ubuntu-latest` through Rosetta. A `runs-on` from a matrix works when the values are a plain list. macOS and Windows jobs are shown as unsupported. There is no GitHub behind them: `GITHUB_TOKEN` is empty, and caches last one run.
+Linux jobs run, `ubuntu-latest` through Rosetta, and `runs-on: macos-*` jobs in a throwaway macOS VM once `pulo ci setup --mac` has made its base. It says the size and time and asks first: it downloads about 26 GB, takes about an hour, needs about 60 GB free while it works and keeps about 35 GB, with a copy of this Mac's Xcode, after you agree to Xcode's licence. If it is interrupted, running it again goes on; `pulo ci setup --mac --clear` removes it. Each macOS job gets a fresh VM of 4 GB (`pulo settings set ci-mac-memory`) that reaches the internet and nothing else: not your Mac, not your network, even as administrator. In a run with a macOS job each job has a machine of its own, so artifacts (`upload-artifact`) go from job to job, but a workflow that reads `needs.*` outputs or results is refused. Every `macos-*` label means that one macOS and Xcode. A `runs-on` from a matrix works when the values are a plain list. Windows jobs are shown as unsupported. There is no GitHub behind them: `GITHUB_TOKEN` is empty, and caches last one run.
 
 ## The app
 

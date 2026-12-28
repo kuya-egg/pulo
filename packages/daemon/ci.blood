@@ -13,6 +13,42 @@ const BUSY: str = "status IN ('preparing', 'running')"
 const CI_ANSWER_MAX: u64 = 1_048_576
 
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CiBody { job: str = "", workflow: str = "" }
+/// `mac` prepares for `runs-on: macos-*` jobs instead. `xcode_license` says the person has agreed to
+/// Xcode's licence for the copy in the VM, which making the base needs.
+@derive(std.Json) @std.Json(deny_unknown_fields) struct SetupBody { mac: bool = false, xcode_license: bool = false }
+
+/// What a run's VM gets.
+fn run_mb(home: str, id: i64) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT mb FROM ci_mb WHERE run = ?", [num(id)])?
+    if rows.len() == 0 { CI_MB } else { int_at(rows, 0, 0) }
+}
+
+/// Where an older macOS base may be, to be copied rather than downloaded.
+fn old_mac_base() -> str needs { std.sys.Env } {
+    ci.old_dir(std.sys.Env.var("PULO_MACOS_DIR") ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+fn mac_plan(home: str) -> ci.MacPlan needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Oops } {
+    // The daemon's tests have a program in the VM's place.
+    ci.mac_plan("$home/ci", old_mac_base(), settings(home)?.keep_free_mb.to_u64(), std.sys.Env.var("PULO_TEST_CI").is_some())
+}
+
+/// `DELETE /v1/ci-setup/mac`: the base goes, unless something may be using it.
+fn clear_mac(home: str) -> http.Response needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    if !ci_rows(home, "WHERE $ACTIVE LIMIT 1", [])?.is_empty() {
+        fail oops(409, "workspace_busy", "A CI run is under way or waiting, and may use the macOS base.", "Stop it with 'pulo ci stop', or wait for it to end.")
+    }
+    ci.clear_mac("$home/ci") catch { ci.Failed { why } => { fail internal(why) } }
+    ci_machine(home)?
+}
+
+/// Whether any of the jobs asked for runs on macOS.
+fn wants_mac(folder: str, file: str, job: str) -> bool needs { std.sys.Fs } fails { Oops } {
+    let specs: Vec<ci.JobSpec> = []
+    let files = ci.workflow_files(folder, file) catch { ci.Failed { .. } => { return false } }
+    for (name, one) in files { for s in ci.jobs_in(name, one) { specs.push(s.clone()) } }
+    ci.chosen(specs, job).any { s => ci.on_mac(s) }
+}
 
 struct CiRow {
     id: i64
@@ -126,7 +162,7 @@ fn start_run(home: str, lib: str, r: CiRow) needs { ci.CiPosix, Sys, boxes.Sys, 
     trim_warm(home, 2048)?
     let lock = lock_room(home)?
     defer lock.release()
-    let room = try require_room(home, 0, r.project, if r.project == 0 { "Preparing the machine for CI" } else { "A CI run" }, CI_MB)
+    let room = try require_room(home, 0, r.project, if r.project == 0 { "Preparing the machine for CI" } else { "A CI run" }, run_mb(home, r.id)?)
     if room is .Err(e) {
         let why: str = "${e.message} ${e.hint}"
         if why != r.waiting { let _ = change(home, "UPDATE ci_runs SET waiting = ? WHERE id = ? AND status = 'waiting'", [txt(why), num(r.id)])? }
@@ -203,14 +239,26 @@ fn ask_run(home: str, lib: str, p: Project, w: Option<Ws>, b: CiBody) -> http.Re
     let _ = ci_secrets(p.root)?
     require_kernel(lib)?
     require_disk(home)?
-    queue_run(home, lib, p.id, ws, b.job, file)?
+    let mb = if wants_mac(folder, file, b.job)? && ci.mac_ready("$home/ci") { std.num.max(settings(home)?.ci_mac_memory_mb, CI_MB) } else { CI_MB }
+    queue_run(home, lib, p.id, ws, b.job, file, mb)?
 }
 
 /// `POST /v1/ci-setup`: preparing the machine takes its turn like a run, of project 0.
-fn ask_setup(home: str, lib: str) -> http.Response
+fn ask_setup(home: str, lib: str, b: SetupBody) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
-    require_kernel(lib)?
-    queue_run(home, lib, 0, 0, "", "")?
+    if !b.mac { require_kernel(lib)? }
+    else if !ci.mac_ready("$home/ci") {
+        if !b.xcode_license {
+            fail oops(422, "invalid_request", "Making the macOS base copies this Mac's Xcode into a VM, which needs you to agree to Xcode's licence.", "Run 'pulo ci setup --mac' in a terminal, or send xcode_license: true once you agree to https://www.apple.com/legal/sla/docs/xcode.pdf.")
+        }
+        let plan = mac_plan(home)?
+        let free = free_bytes(home) / MIB
+        if free > 0 && free < plan.need_mb.to_i64() {
+            fail oops(409, "over_limit", "Setting up macOS needs ${memory_text(plan.need_mb.to_i64())} of free disk, what Pulo keeps free included, and the disk has ${memory_text(free)}.", "Free some space, or lower what is kept free with 'pulo settings set keep-free'.")
+        }
+    }
+    let mb = if b.mac { std.num.max(settings(home)?.ci_mac_memory_mb, CI_MB) } else { CI_MB }
+    queue_run(home, lib, 0, 0, if b.mac { "mac" } else { "" }, "", mb)?
 }
 
 fn require_kernel(lib: str) needs { std.sys.Fs } fails { Oops } {
@@ -219,7 +267,7 @@ fn require_kernel(lib: str) needs { std.sys.Fs } fails { Oops } {
     }
 }
 
-fn queue_run(home: str, lib: str, project: i64, ws: i64, job: str, file: str) -> http.Response
+fn queue_run(home: str, lib: str, project: i64, ws: i64, job: str, file: str, mb: i64) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let db = open(home)?
     defer bsqlite.Database.close(move db)
@@ -227,6 +275,7 @@ fn queue_run(home: str, lib: str, project: i64, ws: i64, job: str, file: str) ->
         let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM ci_runs")?
         let id = int_at(next, 0, 0)
         let _ = tx.exec_params("INSERT INTO ci_runs (id, project, workspace, job, workflow, status, started_ms) VALUES (?, ?, ?, ?, ?, 'waiting', ?)", [num(id), num(project), num(ws), txt(job), txt(file), num(now_ms())])?
+        let _ = tx.exec_params("INSERT OR REPLACE INTO ci_mb (run, mb) VALUES (?, ?)", [num(id), num(mb)])?
         id
     } catch { e => { fail records(e) } }
     prune_runs(home, project)?
@@ -242,6 +291,7 @@ fn prune_runs(home: str, project: i64) needs { std.sys.Clock, std.sys.Fs } fails
         if kept <= CI_KEPT || r.status == "waiting" || r.status == "preparing" || r.status == "running" { continue }
         remove_tree(run_dir(home, r.id))?
         let _ = change(home, "DELETE FROM ci_runs WHERE id = ?", [num(r.id)])?
+        let _ = change(home, "DELETE FROM ci_mb WHERE run = ?", [num(r.id)])?
     }
 }
 
@@ -275,6 +325,8 @@ fn list_runs(home: str, query: str) -> http.Response needs { std.os.Libc, std.sy
     line: str = ""
     at: Option<i64> = .None
     arch: str = ""
+    /// Why a job we didn't run is `unsupported`, when we know.
+    note: str = ""
 }
 
 fn parse_event(line: str) -> Option<CiEvent> {
@@ -302,7 +354,9 @@ fn jobs_of(text: str, ended: str, now: i64) -> Vec<client.CiJob> {
             if e.arch != "" { told[i].job.arch = e.arch.clone() }
             told[i].job.status = e.state.clone()
             if e.state != "running" { told[i].job.ms = at - told[i].from }
-            if e.state == "unsupported" { told[i].job.note = "Only ubuntu-latest, ubuntu-24.04 and ubuntu-22.04 jobs run here, not macOS, Windows or other runners yet." }
+            if e.state == "unsupported" {
+                told[i].job.note = if e.note != "" { e.note.clone() } else { "Only ubuntu-latest, ubuntu-24.04, ubuntu-22.04 and macos-* jobs run here, not Windows or other runners yet." }
+            }
             continue
         }
         let name = if e.stage == "Post" || e.stage == "Pre" { "${e.stage} ${e.step}" } else { e.step.clone() }

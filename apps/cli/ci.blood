@@ -5,7 +5,7 @@ const CI_POLL_MS: i64 = 300
 /// The lines of a failing step shown at the end.
 const CI_FAILED_LINES: u64 = 100
 
-fn ci_usage() -> Action { wrong("pulo ci [ISLAND] [--job NAME] [--workflow FILE] | ci ls | ci logs RUN [--job NAME] | ci stop RUN | ci setup [--clear]") }
+fn ci_usage() -> Action { wrong("pulo ci [ISLAND] [--job NAME] [--workflow FILE] | ci ls | ci logs RUN [--job NAME] | ci stop RUN | ci setup [--clear] | ci setup --mac [--clear] [--yes] [--accept-xcode-license]") }
 
 /// What follows `pulo ci`.
 fn parse_ci(a: [str]) -> IslandCommand {
@@ -14,11 +14,17 @@ fn parse_ci(a: [str]) -> IslandCommand {
     let workflow = ""
     let json = false
     let clear = false
+    let mac = false
+    let yes = false
+    let license = false
     let i: u64 = 0
     while i < a.len() {
         let w = a[i].clone()
         if w == "--json" { json = true }
         else if w == "--clear" { clear = true }
+        else if w == "--mac" { mac = true }
+        else if w == "--yes" { yes = true }
+        else if w == "--accept-xcode-license" { license = true }
         else if w == "--job" || w == "--workflow" {
             i += 1
             if i == a.len() || a[i] == "" { return IslandCommand { action: wrong("$w needs a name"), json: false } }
@@ -31,12 +37,13 @@ fn parse_ci(a: [str]) -> IslandCommand {
     let number: i64 = if words.len() == 2 { std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 } } else { -1 }
     let plain = job == "" && workflow == ""
     let action = if verb == "ls" { if words.len() == 1 && plain { Action.CiList } else { ci_usage() } }
-        else if verb == "setup" { if words.len() == 1 && plain { Action.CiSetup { clear: clear } } else { ci_usage() } }
+        else if verb == "setup" { if words.len() == 1 && plain { Action.CiSetup { clear: clear, mac: mac, yes: yes, license: license } } else { ci_usage() } }
         else if verb == "logs" { if number > 0 && workflow == "" { Action.CiLogs { run: number, job: job.clone() } } else { ci_usage() } }
         else if verb == "stop" { if number > 0 && plain { Action.CiStop { run: number } } else { ci_usage() } }
         else if words.len() <= 1 { Action.CiStart { name: verb.clone(), job: job.clone(), workflow: workflow.clone() } }
         else { ci_usage() }
-    if clear && !(action is .CiSetup { .. }) { return IslandCommand { action: ci_usage(), json: json } }
+    let setup = action is .CiSetup { .. }
+    if ((clear || mac) && !setup) || ((yes || license) && !(setup && mac)) { return IslandCommand { action: ci_usage(), json: json } }
     IslandCommand { action: move action, json: json }
 }
 
@@ -211,17 +218,65 @@ fn size_text(bytes: i64) -> str {
 fn ci_machine_text(m: client.CiMachine) -> str {
     let out = if m.ready { "This Mac is ready for CI jobs; the disk they start from takes ${size_text(m.base_bytes)}.\n" }
         else { "This Mac isn't prepared for CI jobs yet: 'pulo ci setup' does it, or the first run.\n" }
+    out.push(if m.mac_ready { "It has a macOS base for 'runs-on: macos-*' jobs.\n" } else { "'pulo ci setup --mac' adds 'runs-on: macos-*' jobs.\n" })
     for w in m.warm { out.push("Warm disk of ${client.clean(w.project, false)}: ${size_text(w.bytes)}\n") }
     if m.making != "" { out.push("Making the warm disk of ${client.clean(m.making, false)}.\n") }
     if !m.warm.is_empty() { out.push("'pulo ci setup --clear' removes the warm disks.\n") }
     out
 }
 
-/// `pulo ci setup`: what the first run would do by itself. `--clear` removes the warm disks instead.
-fn ci_prepare(socket: str, clear: bool, json: bool) -> u8
+const XCODE_LICENCE: str = "The VM gets a copy of this Mac's Xcode, under your licence for it (the Xcode and Apple SDKs Agreement,\nhttps://www.apple.com/legal/sla/docs/xcode.pdf) and macOS's (https://www.apple.com/legal/sla/).\n"
+
+fn gigabytes(mb: i64) -> str { "${(mb + 1023) / 1024} GB" }
+
+/// What making the macOS base is going to do, said before asking.
+fn mac_setup_text(m: client.CiMachine) -> str {
+    let need = "It needs ${gigabytes(m.mac_need_mb)} of free disk, what Pulo keeps free included; ${gigabytes(m.mac_free_mb)} is free."
+    if m.mac_setup == "download" {
+        return "Setting up macOS for CI jobs downloads about 26 GB from Apple, installs it in a VM, copies this Mac's\nXcode in and checks it. It takes about an hour and keeps about 35 GB of disk. $need\nIt goes on if you leave, and if it is interrupted, running this again goes on where it stopped.\n"
+    }
+    let from = if m.mac_setup == "resume" { "the last setup stopped part way, and goes on from there" } else { "a macOS base is already on this Mac, and is copied" }
+    "Setting up macOS for CI jobs: $from, so macOS isn't downloaded again.\nIt takes a few minutes (longer if Xcode has changed since). $need\n"
+}
+
+/// `pulo ci setup --mac`: what `runs-on: macos-*` jobs need, which no run makes by itself. With
+/// `--clear` it is removed. Says the size and time first, and asks.
+fn ci_mac(socket: str, clear: bool, yes: bool, license: bool, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let m = client.decode<client.CiMachine>(client.call(socket, "GET", "/v1/ci-setup", "")?)?
+    if clear {
+        if !m.mac_ready && m.mac_setup != "resume" && !yes {
+            tell("There is no macOS base to remove.\n")?
+            return 0
+        }
+        if !json && m.mac_ready { tell("This removes the macOS base, ${size_text(m.mac_bytes)}; 'runs-on: macos-*' jobs stop working until it is set up again.\n")? }
+        if !yes { confirm("Remove it?")? }
+        let body = client.call(socket, "DELETE", "/v1/ci-setup/mac", "")?
+        if json { tell_json(body)? } else { tell("Removed.\n")? }
+        return 0
+    }
+    // With a base there is only the small disk made from it, if it isn't there yet.
+    let agreed = license
+    // Short of disk, the daemon says so with the numbers, and there is nothing to ask.
+    if !m.mac_ready && !(m.mac_free_mb > 0 && m.mac_free_mb < m.mac_need_mb) {
+        if !json || !yes { tell(mac_setup_text(m))? }
+        if !yes { confirm("Set it up?")? }
+        if !agreed {
+            tell(XCODE_LICENCE)?
+            if !std.sys.Stdio.is_tty(0) { fail client.Trouble { code: 4, why: "This needs your agreement to Xcode's licence, and there is no terminal to ask on. Add --accept-xcode-license if you agree." } }
+            if !answer_yes("Do you agree to it?")? { fail client.Trouble { code: 4, why: "Nothing was changed." } }
+            agreed = true
+        }
+    }
+    let order = "{\"mac\":true,\"xcode_license\":${if agreed { "true" } else { "false" }}}"
+    ci_run_setup(socket, order, false, json)?
+}
+
+/// Follows a setup run, then says what the Mac has ready.
+fn ci_run_setup(socket: str, order: str, clear: bool, json: bool) -> u8
     needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     if !clear {
-        let run = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci-setup", "")?)?
+        let run = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci-setup", order)?)?
         let done = ci_follow(socket, run, true, !json)?
         if done.status != "passed" {
             if !json { tell(ci_ending(done))? } else { tell_json(std.json.encode(done))? }
@@ -233,12 +288,20 @@ fn ci_prepare(socket: str, clear: bool, json: bool) -> u8
     0
 }
 
+/// `pulo ci setup`: what the first run would do by itself. `--clear` removes the warm disks instead.
+fn ci_prepare(socket: str, clear: bool, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    ci_run_setup(socket, "", clear, json)?
+}
+
 test "the ci commands" {
     assert parse_ci(["--job", "a b", "x"]).action is .CiStart { .. }
     assert parse_ci([]).action is .CiStart { .. } && parse_ci(["ls", "--json"]).json
     assert parse_ci(["logs", "3", "--job", "ci/x"]).action is .CiLogs { run: 3, .. } && parse_ci(["stop", "2"]).action is .CiStop { run: 2 }
-    assert parse_ci(["setup"]).action is .CiSetup { clear: false } && parse_ci(["setup", "--clear"]).action is .CiSetup { clear: true }
-    for bad in ["logs", "stop x", "ls a", "a b", "--job", "--force", "setup --job"] {
+    assert parse_ci(["setup"]).action is .CiSetup { clear: false, mac: false, .. } && parse_ci(["setup", "--clear"]).action is .CiSetup { clear: true, .. }
+    assert parse_ci(["setup", "--mac", "--yes", "--accept-xcode-license"]).action is .CiSetup { mac: true, yes: true, license: true, .. }
+    assert parse_ci(["setup", "--mac", "--clear"]).action is .CiSetup { clear: true, mac: true, .. }
+    for bad in ["logs", "stop x", "ls a", "a b", "--job", "--force", "setup --job", "setup --yes", "ls --mac"] {
         assert parse_ci(bad.split(" ")).action is .Wrong { .. }
     }
     assert url_escaped("ci/a b") == "ci%2Fa%20b"

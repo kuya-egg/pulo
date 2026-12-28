@@ -49,8 +49,9 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `GET /v1/ci/{run}` | | Run |
 | `GET /v1/ci/{run}/logs?job=&after=` | | `{"lines": [{"job", "step", "line"}], "next"}` |
 | `POST /v1/ci/{run}/stop` | | Run; one that has ended is left as it was |
-| `GET /v1/ci-setup` | | `{"ready", "base_bytes", "warm": [{"project", "bytes", "made_ms"}], "making"}` |
-| `POST /v1/ci-setup` | | 202 Run of project `0`, which only prepares the machine |
+| `GET /v1/ci-setup` | | `{"ready", "base_bytes", "warm": [{"project", "bytes", "made_ms"}], "making", "mac_ready", "mac_bytes", "mac_setup", "mac_need_mb", "mac_free_mb"}` |
+| `POST /v1/ci-setup` | `{"mac": false, "xcode_license": false}` or none | 202 Run of project `0`, which only prepares the machine; `mac` prepares for [macOS jobs](#macos-jobs) |
+| `DELETE /v1/ci-setup/mac` | | Removes the macOS base; answers as the `GET` |
 | `DELETE /v1/ci-setup/warm` | | Removes the warm disks; answers as the `GET` |
 
 Opening a folder registers its project; a new project needs a readable `pulo.yaml`. `trust`, `new`, `start`, `reset`, `env` and `run` read `pulo.yaml` from the main checkout, and `new`, `start` and `reset` need its current commands approved. `destroy` answers `uncommitted_changes` unless `force` is set, naming up to five things it found. It counts changed and untracked files, copied files someone has edited, and commits no branch, tag or remote holds. It also refuses when it can't tell, for example when the folder has lost its `.git`. It looks again after stopping programs, so the operation itself can fail with the same code.
@@ -115,8 +116,8 @@ Measured when asked: nothing is sampled while nobody asks, and there is no histo
 An island's VM holds its databases and services, and has limits. Its apps and programs run on the Mac itself: they are measured, not limited.
 
 ```json
-{"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10,
- "usual": {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10},
+{"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10, "ci_mac_memory_mb": 4096,
+ "usual": {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10, "ci_mac_memory_mb": 4096},
  "most": {"memory_mb": 24576, "cpus": 12}}
 ```
 
@@ -126,6 +127,7 @@ An island's VM holds its databases and services, and has limits. Its apps and pr
 | `cpus` | The most cores one island's VM may have; `vm.cpus` is lowered to it | 2 | 1 to the Mac's cores |
 | `keep_free_mb` | An island isn't made when the disk has less free than this | 10240 | 0 to 1048576 |
 | `idle_minutes` | An island is stopped this long after its last agent left; 0 for never | 10 | 0 to 10080 |
+| `ci_mac_memory_mb` | What the VM of a macOS CI job gets, counted in `memory_mb` | 4096 | 4096 to the Mac's memory |
 
 `PUT` answers `invalid_request` with the allowed range when a value is outside it, and then changes nothing. Memory and cores apply from the next start: running islands go on, and `running_over` names those that wouldn't be started as they are (all of them, when together they are over). Restarting or resetting a running island takes no new memory, so it is allowed.
 
@@ -134,7 +136,7 @@ An island's VM holds its databases and services, and has limits. Its apps and pr
 
 ## CI
 
-Runs the `.github/workflows` of a folder, as it is now with uncommitted changes, in a throwaway Linux VM with no network card (`packages/ci`). Nothing is sent to GitHub. `workflow` is one file of `.github/workflows`, `job` one job of the workflows; `""` for all.
+Runs the `.github/workflows` of a folder, as it is now with uncommitted changes, in throwaway VMs (`packages/ci`): Linux jobs in one with no network card, `runs-on: macos-*` jobs in [macOS ones](#macos-jobs). Nothing is sent to GitHub. `workflow` is one file of `.github/workflows`, `job` one job of the workflows; `""` for all.
 
 ```json
 {"id": 3, "workspace": 1, "project": 1, "job": "", "workflow": "", "status": "failed", "started_ms": 1765880000000, "ms": 48100,
@@ -144,7 +146,7 @@ Runs the `.github/workflows` of a folder, as it is now with uncommitted changes,
 ```
 
 - `job` and `workflow` are what was asked for, so it can be asked again. A run is `waiting`, `preparing`, `running`, `passed`, `failed` or `stopped`. It passes only when every job did. `workspace` is `0` for the project's own folder. `error` says why when no job does: the machine couldn't be prepared, the workflows couldn't be read, or the daemon or the run's process ended.
-- A job is `waiting`, `running`, `passed`, `failed`, `skipped` or `unsupported` (macOS, Windows and other runners). `note` says in a sentence why one didn't run, such as ``Needs `test`, which failed.`` A job whose name is made by an expression is listed only once it starts. `ms` of a job is from its start. To run one job again, send its `id` and `workflow` as `job` and `workflow`; both are `""` when its name doesn't settle which it is. The `ms` of a run, its running jobs and their running steps goes on while they run.
+- A job is `waiting`, `running`, `passed`, `failed`, `skipped` or `unsupported` (Windows and other runners, and macOS without a base). `note` says in a sentence why one didn't run, such as ``Needs `test`, which failed.`` A job whose name is made by an expression is listed only once it starts. `ms` of a job is from its start. To run one job again, send its `id` and `workflow` as `job` and `workflow`; both are `""` when its name doesn't settle which it is. The `ms` of a run, its running jobs and their running steps goes on while they run.
 - A `runs-on` of `${{ matrix.KEY }}` runs each value by itself, and each leg is a job of its own, such as `ci/test (ubuntu-latest)`. The values must be a plain list, without `include` or `exclude`, and no other job may need that one; otherwise the run fails with why. What such a job needs runs again with each leg.
 - One run at a time on the Mac, the rest wait in order. A run's VM has 4 GB and counts in `memory_mb`; without room the run waits, and `waiting_for` says for what. The disk floor `keep_free_mb` applies.
 - After a run, when nothing runs or waits, the daemon makes the project's warm disk: the base disk with the runner images, the `image:` and `container:` images and the public actions named in the workflows of the project's main folder. It gets only those names, and jobs start from clones of it. It is made again when they change or after 14 days, holds 4 GB of memory while being made and gives way to runs and islands. Warm disks go oldest first when the disk floor is near, and with their project.
@@ -152,8 +154,21 @@ Runs the `.github/workflows` of a folder, as it is now with uncommitted changes,
 - Starting needs the project's approval (`trust`), as other commands do.
 - Secrets come only from `.pulo/ci-secrets` in the project's main folder, one `NAME=value` a line. It must be ignored by Git and have mode 600, else the run is refused with `ci_secrets`. A job gets only those its workflows name; `missing_secrets` lists the rest of the names. Their values are replaced by `***` in all a run says, though a workflow can still send them out, or print them changed.
 - `after` is the last answer's `next`; an answer with the same `next` has nothing new. `job` takes a job's full name or the part after the `/`.
-- The last 20 runs of a project are kept, with their logs in `$PULO_HOME/ci/runs/`. The copy of the code a run starts from is removed once its VM has it, and when the daemon starts.
+- The last 20 runs of a project are kept, with their logs in `$PULO_HOME/ci/runs/`. The copy of the code a run starts from is removed once its VM has it (in a run with a macOS job, when the run ends), and when the daemon starts.
 - Removing an island stops its runs. When the daemon goes, a run that is under way ends and is `failed`; a waiting one still waits.
+
+### macOS jobs
+
+`runs-on: macos-*` jobs run in a clone of a macOS VM with this Mac's Xcode, with the same events, logs, secrets, stopping and cleanup as Linux jobs. Every `macos-*` label means that one macOS and Xcode, not GitHub's image of that name: tools a hosted runner has, such as Homebrew, aren't there. Steps may use `sudo` without a password, as there.
+
+- `pulo ci setup --mac` makes the base once, in `$PULO_HOME/ci/macos`. It says the size and time and asks first (`--yes`), and asks you to agree to Xcode's licence for the copy in the VM (`--accept-xcode-license`; through the API, `xcode_license: true`). Xcode must be installed, selected and its licence agreed to on the Mac. It downloads Apple's newest macOS for this Mac (about 26 GB; size and SHA-256 are checked, and the image is deleted once installed), installs it, makes an account with no one clicking, copies the Mac's Xcode in, and runs a `swift test` there. It takes about an hour, needs about 60 GB of free disk while it works and keeps about 35 GB; with less it says so (`over_limit`) and does nothing. It goes on if you leave. Interrupted, it is run again and goes on: the part downloaded and the installed macOS are kept.
+- A base already in `~/.cache/pulo/macos` (or `PULO_MACOS_DIR`) is copied instead, which downloads no macOS and takes a few minutes; the copy takes little disk until it changes, and the older one is left as it was. `mac_setup` is `ready`, `resume`, `reuse` or `download`, and `mac_need_mb` what it needs free. If the copy doesn't start, the next setup downloads.
+- `pulo ci setup --mac --clear` removes the base and the disks made from it. It is refused (`workspace_busy`) while a CI run is under way or waiting.
+- Without a base a macOS job is `unsupported`, and its `note` says what setup takes. Jobs only clone the base. The first run with a macOS job, or setup, makes a disk from it with act, Node.js and the program that runs jobs (about a minute, under 1 GB; act and Node.js are downloaded once, about 70 MB, pinned by SHA-256). Steps run in the logged-in session of the VM's user, as `xcodebuild test` needs.
+- A run with a macOS job runs each of its jobs, and each leg of a macOS job's matrix, on a VM of its own, one at a time, after the jobs it `needs`; one whose need didn't pass is skipped. What a job uploads with `actions/upload-artifact` goes on to the jobs after it, up to 2 GB. The results and outputs of other jobs don't, so a workflow that reads `needs.*`, or a job whose `if:` asks how the jobs it needs ended (`always()`, `failure()`, `cancelled()`), is refused before any job runs rather than run with empty values. A macOS job's matrix must be plain lists, without `include` or `exclude`.
+- One macOS VM runs at a time. It has 4 cores and `ci_mac_memory_mb` of memory, which count in `memory_mb`; the run waits for room. Nothing of one job is there for the next: its clone is deleted.
+- The VM's network is Pulo's own (`packages/outbound/gate.blood`), not macOS's NAT. The guest has a network card whose only other end is Pulo, which gives it an address (10.0.2.2), answers its DNS questions and makes each TCP connection on the Mac, under the same rules as a Linux job's: the public internet, never the Mac, the home network or private addresses. There is no IPv6, no UDP but DNS and no ping. The job is an administrator in the guest and reaches no more for it. Refused connections are noted in the log.
+- Running macOS in VMs is under [Apple's licence](https://www.apple.com/legal/sla/): up to two more copies on your own Mac, for developing and testing your software. Pulo never ships a base: each person makes their own.
 
 ## Shapes
 

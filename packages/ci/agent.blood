@@ -1,0 +1,116 @@
+/// What runs in a macOS job's VM, as root: `pulo daemon mac-agent`, put there by `prepare_mac`. It does
+/// what `apps/job` does in a Linux VM: takes one order over vsock (`wire`), runs it, as the user `ci`
+/// unless root is asked for, and answers with its output and exit code. Nothing on the Mac trusts it.
+namespace ci
+
+const AF_VSOCK: i32 = 40
+
+/// The agent's life: one order. The Mac turns the VM off once it has read the end.
+pub fn mac_agent() -> u8 needs { CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let done = try serve()
+    if done is .Err(e) { std.sys.Stdio.eprintln("agent: ${e.why}"); return 1 }
+    0
+}
+
+fn listen_vsock() -> i32 needs { CiPosix } fails { Failed } {
+    let fd = CiPosix.socket(AF_VSOCK, 1, 0) catch { std.os.Errno { code } => { fail Failed { why: "socket: errno $code" } } }
+    // struct sockaddr_vm, any peer.
+    let address = std.bytes.Bytes.new()
+    address.push_byte(12)
+    address.push_byte(AF_VSOCK.to_u8())
+    address.push_u16_le(0)
+    address.push_u32_le(wire.PORT)
+    address.push_u32_le(0xFFFF_FFFF)
+    let _ = CiPosix.bind(fd, address.view_of(), 12) catch { std.os.Errno { code } => { fail Failed { why: "bind: errno $code" } } }
+    let _ = CiPosix.listen(fd, 1) catch { std.os.Errno { code } => { fail Failed { why: "listen: errno $code" } } }
+    fd
+}
+
+fn read_exactly(fd: i32, mut into: Vec<u8>) needs { CiPosix } fails { Failed } {
+    let part: Vec<u8> = Vec.filled<u8>(into.len(), 0)
+    let at: u64 = 0
+    while at < into.len() {
+        let n = CiPosix.read(fd, mut part) catch { std.os.Errno { code } => { fail Failed { why: "read: errno $code" } } }
+        if n <= 0 { fail Failed { why: "the Mac closed the connection" } }
+        for i in 0..std.num.min(n.to_u64(), into.len() - at) { into[at] = part[i]; at += 1 }
+    }
+}
+
+fn say_frame(conn: i32, kind: u8, data: [u8]) needs { CiPosix } fails { Failed } {
+    write_all(conn, wire.frame(kind, data).view_of())?
+}
+
+/// The folder as a tar, in `DATA` frames.
+fn send_folder_back(conn: i32, folder: str) needs { CiPosix, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let tar = "/private/var/tmp/pulo-job.collect"
+    let c = std.sys.command("/usr/bin/tar")
+    c.args = ["--no-mac-metadata", "--no-xattrs", "-cf", tar.clone(), "-C", folder.clone(), "."]
+    let why = "the job's artifacts could not be packed"
+    let _ = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => { fail Failed { why: why } }
+        std.sys.Nonzero { .. } => { fail Failed { why: why } }
+    }
+    let at: u64 = 0
+    pass_on(conn, wire.DATA, tar, mut at)?
+}
+
+/// Sends what has been written to `path` since `at`.
+fn pass_on(conn: i32, kind: u8, path: str, mut at: u64) needs { CiPosix, std.os.Libc, std.sys.Fs } fails { Failed } {
+    let found = try std.sys.Fs.open(path, .Read)
+    match move found {
+        .Err(_) => {}
+        .Ok(fd) => {
+            defer std.os.close_quiet(move fd)
+            let part: Vec<u8> = Vec.filled<u8>(32768, 0)
+            while true {
+                let n = fd.pread(mut part, at) ?? 0
+                if n == 0 { break }
+                say_frame(conn, kind, part.view_of()[0..n])?
+                at += n
+            }
+        }
+    }
+}
+
+fn serve() needs { CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let door = listen_vsock()?
+    let conn = CiPosix.accept(door, 0, 0) catch { std.os.Errno { code } => { fail Failed { why: "accept: errno $code" } } }
+    let head: Vec<u8> = Vec.filled<u8>(4, 0)
+    read_exactly(conn, mut head)?
+    let bad = Failed { why: "the order makes no sense" }
+    let length = wire.order_length(head.view_of()) catch { wire.Bad { .. } => { fail bad } }
+    let json: Vec<u8> = Vec.filled<u8>(length, 0)
+    read_exactly(conn, mut json)?
+    let order = wire.order(json.view_of()) catch { wire.Bad { .. } => { fail Failed { why: "the order makes no sense" } } }
+    say_frame(conn, wire.OUT, b"")?
+
+    let user = if order.root { "root" } else { "ci" }
+    let words: Vec<str> = []
+    if !order.root { for w in ["-E", "-H", "-u", "ci"] { words.push(w.clone()) } }
+    for i in (if order.root { 1u64 } else { 0 })..order.command.len() { words.push(order.command[i].clone()) }
+    let cmd = std.sys.command(if order.root { order.command[0].clone() } else { "/usr/bin/sudo" })
+    cmd.args = move words
+    let env: Vec<str> = ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME=${if order.root { "/var/root" } else { "/Users/ci" }}", "USER=$user", "LOGNAME=$user", "LANG=en_US.UTF-8"]
+    for e in order.env { env.push(e.clone()) }
+    cmd.env = .Some(env)
+    let out = "/private/var/tmp/pulo-job.out"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: std.sys.Stream.File { path: out.clone(), append: true }, stderr: .MergeStdout, detached: false, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => {
+            say_frame(conn, wire.FAILED, b"the command could not be started")?
+            return
+        }
+    }
+    let at: u64 = 0
+    while (child.try_wait() ?? .None) is .None {
+        if (try pass_on(conn, wire.OUT, out, mut at)) is .Err(e) { child.abort(); fail e }
+        std.time.sleep(std.time.millis(50))
+    }
+    let exit = child.wait() catch { std.sys.IoError { .. } => { fail Failed { why: "the command's end is unknown" } } }
+    pass_on(conn, wire.OUT, out, mut at)?
+    if order.collect != "" && exists(order.collect) { send_folder_back(conn, order.collect)? }
+    let code: u8 = match exit { .Code { code } => code, _ => 125u8 }
+    say_frame(conn, wire.EXIT, [0u8, 0, 0, code])?
+    let last: Vec<u8> = [0]
+    let _ = try CiPosix.read(conn, mut last)
+}

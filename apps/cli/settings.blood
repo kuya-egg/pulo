@@ -7,15 +7,16 @@ fn setting(name: str, value: str) -> Action {
         "memory" => ("memory_mb", amount(value, "g", 1024, "m", 1))
         "keep-free" => ("keep_free_mb", amount(value, "g", 1024, "m", 1))
         "cpus" => ("cpus", digits(value))
+        "ci-mac-memory" => ("ci_mac_memory_mb", amount(value, "g", 1024, "m", 1))
         "idle" => ("idle_minutes", if value == "never" { 0 } else {
             let minutes = amount(value, "h", 60, "m", 1)
             // "never" says so; 0 minutes would read as at once.
             if minutes == 0 { -1 } else { minutes }
         })
-        _ => { return wrong("there is no setting \"$name\": use memory, cpus, keep-free or idle") }
+        _ => { return wrong("there is no setting \"$name\": use memory, cpus, keep-free, idle or ci-mac-memory") }
     }
     if number < 0 {
-        return wrong("\"$value\" isn't a value for $name: write memory 12g, cpus 2, keep-free 10g, idle 10m or idle never")
+        return wrong("\"$value\" isn't a value for $name: write memory 12g, cpus 2, keep-free 10g, idle 10m, idle never or ci-mac-memory 8g")
     }
     .Settings { field: field.clone(), value: number }
 }
@@ -50,6 +51,7 @@ fn settings_table(s: client.Settings) -> str {
         ["cpus", "${s.cpus}", "${u.cpus}", "the most cores one island's VM may have, up to ${s.most.cpus}"]
         ["keep-free", size(s.keep_free_mb * mb), size(u.keep_free_mb * mb), "disk that must be free to make an island"]
         ["idle", minutes_text(s.idle_minutes), minutes_text(u.idle_minutes), "when to stop an island its last agent has left"]
+        ["ci-mac-memory", size(s.ci_mac_memory_mb * mb), size(u.ci_mac_memory_mb * mb), "the VM of a macOS CI job, counted in memory"]
     ]
     "${columns(rows)}\nApps and programs run on the Mac itself, so these limits don't cover them.\n"
 }

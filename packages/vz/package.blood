@@ -1,4 +1,4 @@
-/// Runs Linux VMs through Apple's Virtualization framework.
+/// Runs Linux and macOS VMs through Apple's Virtualization framework.
 Package {
     name: "vz"
     caps: []
@@ -23,6 +23,20 @@ Package {
             "validateWithError:", "initWithConfiguration:queue:", "startWithCompletionHandler:",
             "stopWithCompletionHandler:", "socketDevices", "connectToPort:completionHandler:", "fileDescriptor",
             "localizedDescription", "UTF8String", "_Block_copy", "objc_release",
+            "VZFileHandleNetworkDeviceAttachment", "VZMACAddress", "NSData", "VZMacOSRestoreImage", "VZMacOSInstaller",
+            "VZMacPlatformConfiguration", "VZMacMachineIdentifier", "VZMacHardwareModel", "VZMacAuxiliaryStorage", "VZMacOSBootLoader",
+            "VZMacGraphicsDeviceConfiguration", "VZMacGraphicsDisplayConfiguration", "VZMacKeyboardConfiguration",
+            "VZMacTrackpadConfiguration", "VZMacOSVirtualMachineStartOptions", "VZMacGuestProvisioningOptions",
+            "initWithFileHandle:", "initWithString:", "setMACAddress:", "initWithContentsOfFile:", "writeToFile:atomically:",
+            "initWithDataRepresentation:", "dataRepresentation", "initWithContentsOfURL:",
+            "initCreatingStorageAtURL:hardwareModel:options:error:", "setHardwareModel:", "setMachineIdentifier:",
+            "setAuxiliaryStorage:", "setPlatform:", "setGraphicsDevices:", "setKeyboards:", "setPointingDevices:",
+            "initWithWidthInPixels:heightInPixels:pixelsPerInch:", "setDisplays:",
+            "fetchLatestSupportedWithCompletionHandler:", "loadFileURL:completionHandler:", "URL", "absoluteString",
+            "mostFeaturefulSupportedConfiguration", "hardwareModel", "minimumSupportedCPUCount", "minimumSupportedMemorySize",
+            "initWithVirtualMachine:restoreImageURL:", "installWithCompletionHandler:", "progress", "fractionCompleted",
+            "cancel", "startWithOptions:completionHandler:", "state", "setFullName:", "setUsername:", "setPassword:",
+            "setLogsInAutomatically:", "setEnablesRemoteLogin:", "setGuestProvisioningOptions:error:", "objc_retain", "poll",
             "dispatch_queue_create", "dispatch_sync", "dispatch_release", "dup", "pipe", "read", "write", "close",
         ]
         macos: Link { frameworks: ["Foundation", "Virtualization"] }

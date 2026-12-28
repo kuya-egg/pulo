@@ -29,6 +29,7 @@ pub extern service Posix {
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "socketpair"
     fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
 }
 

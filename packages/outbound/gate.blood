@@ -1,0 +1,694 @@
+/// The network of a VM that has a network card, as macOS needs one: the card's Ethernet frames come
+/// to us, one a datagram, and this is all there is on the other end. There is no NAT and nothing of
+/// the Mac's network behind it. We answer for a gateway (10.0.2.1) that gives the guest its address
+/// (DHCP), answers its DNS questions as `Proxy` does, and ends each TCP connection here, making one of
+/// its own when `refused` allows the address. Everything else is dropped, so a guest that is
+/// administrator of its machine reaches no more than one that isn't. All it sends is taken as hostile.
+///
+/// The caller owns the loop: it gives `card` to the VM and polls with `watch` and `step`.
+namespace outbound
+
+const FLOWS_MOST: u64 = 256
+const ASKS_MOST: u64 = 64
+/// What one connection holds of what either side hasn't taken yet.
+const HELD: u64 = 262144
+/// The guest's window is told in units of 16 bytes, so `HELD` fits.
+const SCALE: u64 = 4
+const SEGMENT: u64 = 1460
+const RESEND_NS: u64 = 200_000_000
+const TRIES: u32 = 12
+/// Frames read in one `step`, so that the guest can't keep us from everything else.
+const FRAMES_MOST: u64 = 512
+
+const FIN: u8 = 1
+const SYN: u8 = 2
+const RST: u8 = 4
+const PSH: u8 = 8
+const ACK: u8 = 16
+
+const GATEWAY: [u8; 4] = [10, 0, 2, 1]
+const GUEST: [u8; 4] = [10, 0, 2, 2]
+const OUR_MAC: [u8; 6] = [0x5a, 0, 0, 0, 0, 1]
+
+struct Tcp {
+    /// The guest's port, and where it wanted to go.
+    port: u16
+    to: Vec<u8>
+    to_port: u16
+    remote: i32
+    /// `DIALING`, then `HEAD` while our SYN waits for the guest's answer, then `OPEN`.
+    stage: u8
+    /// The next byte expected from the guest, and what it sent that the other end hasn't taken.
+    next: u32
+    up: Vec<u8> = []
+    up_at: u64 = 0
+    guest_done: bool = false
+    shut: bool = false
+    /// The first byte the guest hasn't acknowledged, and all from there on that the other end sent.
+    first: u32
+    down: Vec<u8> = []
+    down_at: u64 = 0
+    /// How much of `down` is on its way.
+    sent: u64 = 0
+    ended: bool = false
+    fin_sent: bool = false
+    fin_acked: bool = false
+    window: u64
+    scale: u64
+    segment: u64
+    resend: u64 = 0
+    tries: u32 = 0
+    until: u64
+}
+
+struct Ask { fd: i32, port: u16, query: Vec<u8>, until: u64 }
+
+pub struct Gate {
+    priv fd: i32
+    priv theirs: i32
+    priv guest_mac: Vec<u8>
+    priv flows: Vec<Tcp>
+    priv asks: Vec<Ask>
+    priv cache: Cache
+    priv server: u64
+    priv tokens: u64
+    priv filled: u64
+    priv serial: u32
+    /// Whether the guest may connect to port 25, to send mail. Refused unless set.
+    pub mail: bool
+    /// What was turned away, for the job's log. The caller takes the lines.
+    pub notes: Vec<str>
+    /// How many bytes have gone to the guest.
+    pub received: u64
+    priv gone: bool
+}
+
+/// The two ends of the wire: ours, and the one the VM's network card is given.
+pub fn Gate.new() -> Gate needs { Posix, std.os.Libc } fails { std.os.Errno } {
+    allow_descriptors()
+    let ends: Vec<i32> = [-1, -1]
+    let _ = Posix.socketpair(1, 2, 0, mut ends)? // AF_UNIX, SOCK_DGRAM
+    // What Apple asks for: room for many frames, or they are lost.
+    for fd in [ends[0], ends[1]] {
+        let room: Vec<i32> = [4194304]
+        let _ = Posix.setsockopt(fd, 0xFFFF, 0x1002, room, 4) catch { std.os.Errno { .. } => 0i32 } // SO_RCVBUF
+        let less: Vec<i32> = [1048576]
+        let _ = Posix.setsockopt(fd, 0xFFFF, 0x1001, less, 4) catch { std.os.Errno { .. } => 0i32 } // SO_SNDBUF
+    }
+    let _ = nonblocking(ends[0])
+    Gate {
+        fd: ends[0], theirs: ends[1], guest_mac: [], flows: [], asks: [], cache: Cache.new(), server: 0, tokens: BURST, filled: 0
+        serial: 1000, mail: false, notes: [], received: 0, gone: false
+    }
+}
+
+/// No wire at all, for a VM without a network card.
+pub fn Gate.none() -> Gate {
+    Gate { fd: -1, theirs: -1, guest_mac: [], flows: [], asks: [], cache: Cache.new(), server: 0, tokens: 0, filled: 0, serial: 0, mail: false, notes: [], received: 0, gone: true }
+}
+
+/// The descriptor for the VM's network card. It is ours, and closed with the rest.
+pub fn Gate.card(g: Gate) -> i32 { g.theirs }
+
+/// Drops every connection and makes no more, as when the Mac loses its network. For tests.
+pub fn Gate.cut(mut g: Gate) needs { Posix } {
+    g.gone = true
+    for f in g.flows { let _ = Posix.close(f.remote) }
+    g.flows.clear()
+}
+
+pub fn Gate.close(mut g: Gate) needs { Posix } {
+    Gate.cut(mut g)
+    for a in g.asks { let _ = Posix.close(a.fd) }
+    g.asks.clear()
+    let _ = Posix.close(g.fd)
+    let _ = Posix.close(g.theirs)
+}
+
+fn wants(f: Tcp) -> i16 {
+    if f.stage == DIALING { return 4 }
+    if f.stage != OPEN { return 0 }
+    let events: i16 = 0
+    if !f.ended && f.down.len() - f.down_at < HELD { events += 1 }
+    if f.up_at < f.up.len() { events += 4 }
+    events
+}
+
+/// Adds the wire's entry, then one for every DNS question and connection, in the order `step` expects.
+pub fn Gate.watch(g: Gate, mut fds: Vec<PollFd>) {
+    fds.push(PollFd { fd: g.fd, events: 1, revents: 0 })
+    for a in g.asks { fds.push(PollFd { fd: a.fd, events: 1, revents: 0 }) }
+    for f in g.flows {
+        let events = wants(f)
+        fds.push(PollFd { fd: if events == 0 { -1 } else { f.remote }, events: events, revents: 0 })
+    }
+}
+
+/// How many entries `watch` adds now.
+pub fn Gate.watched(g: Gate) -> u64 { 1 + g.asks.len() + g.flows.len() }
+
+// ----- Frames -----
+
+fn u16_at(b: [u8], at: u64) -> u16 { b[at].to_u16() * 256 + b[at + 1].to_u16() }
+
+fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() * 16777216 + b[at + 1].to_u32() * 65536 + b[at + 2].to_u32() * 256 + b[at + 3].to_u32()
+}
+
+/// The ones' complement sum of the 16-bit words of `bytes`, on top of `from`.
+fn sum(bytes: [u8], from: u64) -> u64 {
+    let s = from
+    let i: u64 = 0
+    while i + 1 < bytes.len() { s += bytes[i].to_u64() * 256 + bytes[i + 1].to_u64(); i += 2 }
+    if i < bytes.len() { s += bytes[i].to_u64() * 256 }
+    s
+}
+
+fn folded(s: u64) -> u16 {
+    let v = s
+    while v > 0xFFFF { v = v % 65536 + v / 65536 }
+    (0xFFFF - v).to_u16()
+}
+
+fn ethernet(g: Gate, kind: u16) -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.with_capacity(1514)
+    if g.guest_mac.len() == 6 { f.push_bytes(g.guest_mac.view_of()) } else { for _ in 0..6 { f.push_byte(0xff) } }
+    for b in OUR_MAC { f.push_byte(b) }
+    f.push_u16_be(kind)
+    f
+}
+
+fn send_frame(mut g: Gate, frame: std.bytes.Bytes) needs { Posix } {
+    // A frame that doesn't fit is lost, as on any network; TCP sends it again.
+    let _ = Posix.write(g.fd, frame.view_of()) catch { std.os.Errno { .. } => 0i64 }
+    g.received += frame.len()
+}
+
+/// An IPv4 packet around `body`, whose checksum at `check_at` includes the pseudo header when
+/// `pseudo`.
+fn send_ip(mut g: Gate, protocol: u8, from: [u8], to: [u8], mut body: Vec<u8>, check_at: u64) needs { Posix } {
+    let length = body.len()
+    if check_at > 0 {
+        let s = sum(from, sum(to, protocol.to_u64() + length))
+        let check = folded(sum(body.view_of(), s))
+        body[check_at] = (check / 256).to_u8()
+        body[check_at + 1] = (check % 256).to_u8()
+    }
+    g.serial = if g.serial >= 65000 { 1000 } else { g.serial + 1 }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(0x45)
+    head.push_byte(0)
+    head.push_u16_be((20 + length).to_u16())
+    head.push_u16_be(g.serial.to_u16())
+    head.push_u16_be(0x4000) // don't fragment
+    head.push_byte(64)
+    head.push_byte(protocol)
+    head.push_u16_be(0)
+    head.push_bytes(from)
+    head.push_bytes(to)
+    let check = folded(sum(head.view_of(), 0))
+    let frame = ethernet(g, 0x0800)
+    frame.push_bytes(head.view_of()[0..10])
+    frame.push_u16_be(check)
+    frame.push_bytes(head.view_of()[12..20])
+    frame.push_bytes(body.view_of())
+    send_frame(mut g, frame)
+}
+
+fn send_udp(mut g: Gate, from_port: u16, to: [u8], to_port: u16, payload: [u8]) needs { Posix } {
+    let d = std.bytes.Bytes.new()
+    d.push_u16_be(from_port)
+    d.push_u16_be(to_port)
+    d.push_u16_be((8 + payload.len()).to_u16())
+    d.push_u16_be(0) // no checksum, which IPv4 allows
+    d.push_bytes(payload)
+    let body = std.bytes.Bytes.into_vec(move d)
+    send_ip(mut g, 17, GATEWAY, to, mut body, 0)
+}
+
+/// Who has `10.0.2.x`: we do, for every address but the guest's own.
+fn arp(mut g: Gate, b: [u8]) needs { Posix } {
+    if b.len() < 28 || u16_at(b, 6) != 1 { return }
+    let target = b[24..28]
+    if target[0] != 10 || target[1] != 0 || target[2] != 2 || target[3] == GUEST[3] { return }
+    let f = ethernet(g, 0x0806)
+    f.push_bytes([0u8, 1, 8, 0, 6, 4, 0, 2])
+    for x in OUR_MAC { f.push_byte(x) }
+    f.push_bytes(target)
+    f.push_bytes(b[8..18]) // the asker's hardware and protocol address
+    send_frame(mut g, f)
+}
+
+/// The one address there is to give.
+fn dhcp(mut g: Gate, m: [u8]) needs { Posix } {
+    if m.len() < 241 || m[0] != 1 || u32_at(m, 236) != 0x63825363 { return }
+    let kind: u8 = 0
+    let at: u64 = 240
+    while at + 1 < m.len() && m[at] != 255 {
+        if m[at] == 0 { at += 1; continue }
+        let length = m[at + 1].to_u64()
+        if at + 2 + length > m.len() { return }
+        if m[at] == 53 && length == 1 { kind = m[at + 2] }
+        at += 2 + length
+    }
+    let answer: u8 = if kind == 1 { 2 } else if kind == 3 { 5 } else { return }
+    let r = std.bytes.Bytes.new()
+    r.push_bytes([2u8, 1, 6, 0])
+    r.push_bytes(m[4..8])
+    r.push_u16_be(0)
+    r.push_bytes(m[10..12])
+    r.push_u32_be(0)
+    for x in GUEST { r.push_byte(x) }
+    for x in GATEWAY { r.push_byte(x) }
+    r.push_u32_be(0)
+    r.push_bytes(m[28..44])
+    for _ in 0..192 { r.push_byte(0) }
+    r.push_u32_be(0x63825363)
+    r.push_bytes([53u8, 1, answer])
+    for code in [54u8, 3, 6] {
+        r.push_bytes([code, 4])
+        for x in GATEWAY { r.push_byte(x) }
+    }
+    r.push_bytes([1u8, 4, 255, 255, 255, 0, 51, 4, 0, 1, 81, 128, 26, 2, 5, 220, 255])
+    send_udp(mut g, 67, [255u8, 255, 255, 255], 68, r.view_of())
+}
+
+fn answer_dns(mut g: Gate, port: u16, framed: std.bytes.Bytes) needs { Posix } {
+    let b = framed.view_of()
+    send_udp(mut g, 53, GUEST, port, b[2..b.len()])
+}
+
+fn ask(mut g: Gate, port: u16, query: [u8], now: u64) needs { Posix, std.os.Libc, std.sys.Fs } {
+    if g.gone { return }
+    let .Some(asked) = question(query) else { return }
+    // There is no IPv6 behind the gate.
+    if asked.kind == 28 { answer_dns(mut g, port, nothing(query, asked)); return }
+    if Cache.find(g.cache, key_of(query, asked).view_of(), now) is .Some(i) {
+        let left = ((g.cache.answers[i].until - now) / 1_000_000_000).to_u32()
+        answer_dns(mut g, port, reply_with(query, asked, g.cache.answers[i].addresses, left))
+        return
+    }
+    if g.asks.len() >= ASKS_MOST { return }
+    let text = std.sys.Fs.read_text("/etc/resolv.conf") catch { _ => "" }
+    let servers = resolvers(text)
+    if servers.is_empty() { note_line(mut g, "no resolver in /etc/resolv.conf"); return }
+    let server = servers[g.server % servers.len()].clone()
+    g.server += 1
+    let fd = Posix.socket(if server.len() == 16 { 30 } else { 2 }, 2, 0) catch { std.os.Errno { .. } => { return } }
+    let address = socket_address(server.view_of(), 53)
+    let sent = Posix.connect(fd, address.view_of(), address.len().to_u32()) catch { std.os.Errno { .. } => -1i32 }
+    if sent < 0 || !nonblocking(fd) || (Posix.write(fd, query) catch { std.os.Errno { .. } => -1i64 }) < 0 {
+        let _ = Posix.close(fd)
+        return
+    }
+    let copy: Vec<u8> = []
+    for x in query { copy.push(x) }
+    g.asks.push(Ask { fd: fd, port: port, query: copy, until: now + DNS_NS })
+}
+
+/// The resolver's answer, with only the addresses the guest may connect to.
+fn told(mut g: Gate, a: Ask, now: u64) needs { Posix, std.Unsafe } {
+    let reply: Vec<u8> = Vec.filled<u8>(1472, 0)
+    let n = Posix.read(a.fd, mut reply) catch { std.os.Errno { .. } => -1i64 }
+    if n < 12 { return }
+    let size = n.to_u64()
+    let query = a.query.view_of()
+    let .Some(asked) = question(query) else { return }
+    if reply[0] != query[0] || reply[1] != query[1] { return }
+    let key = key_of(query, asked)
+    if records(reply.view_of()[0..size], key.view_of(), asked) is .Some(found) {
+        let .Ok(networks) = try here() else { return }
+        let open: Vec<Vec<u8>> = []
+        for x in found.addresses { if !refused(x.view_of(), networks) { open.push(x.clone()) } }
+        answer_dns(mut g, a.port, reply_with(query, asked, open, found.ttl))
+        if found.ttl > 0 {
+            Cache.keep(mut g.cache, Answer { key: move key, addresses: move open, until: now + found.ttl.to_u64() * 1_000_000_000 })
+        }
+        return
+    }
+    send_udp(mut g, 53, GUEST, a.port, reply.view_of()[0..size])
+}
+
+fn note_line(mut g: Gate, line: str) { if g.notes.len() < 100 { g.notes.push(line.clone()) } }
+
+// ----- TCP -----
+
+@overflow(wrap)
+fn plus(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+fn minus(a: u32, b: u32) -> u32 { a - b }
+
+fn segment(mut g: Gate, to: [u8], from_port: u16, port: u16, seq: u32, ack: u32, flags: u8, window: u64, payload: [u8], options: [u8])
+    needs { Posix } {
+    let t = std.bytes.Bytes.with_capacity(20 + options.len() + payload.len())
+    t.push_u16_be(from_port)
+    t.push_u16_be(port)
+    t.push_u32_be(seq)
+    t.push_u32_be(ack)
+    t.push_byte(((20 + options.len()) / 4 * 16).to_u8())
+    t.push_byte(flags)
+    t.push_u16_be(std.num.min(window, 65535u64).to_u16())
+    t.push_u32_be(0)
+    t.push_bytes(options)
+    t.push_bytes(payload)
+    let body = std.bytes.Bytes.into_vec(move t)
+    send_ip(mut g, 6, to, GUEST, mut body, 16)
+}
+
+fn room(f: Tcp) -> u64 { (HELD - std.num.min(HELD, f.up.len() - f.up_at)) >> SCALE }
+
+/// What a segment to the guest says of its connection, taken apart from it so that sending needn't
+/// copy what it holds.
+struct Ends { to: Vec<u8>, to_port: u16, port: u16, first: u32, sent: u64, next: u32, room: u64, scale: u64 }
+
+fn ends(g: Gate, i: u64) -> Ends {
+    Ends {
+        to: g.flows[i].to.clone(), to_port: g.flows[i].to_port, port: g.flows[i].port, first: g.flows[i].first, sent: g.flows[i].sent
+        next: g.flows[i].next, room: room(g.flows[i]), scale: g.flows[i].scale
+    }
+}
+
+/// A segment of connection `i`: `flags` with `payload`, after what is on its way.
+fn send_on(mut g: Gate, i: u64, flags: u8, payload: [u8]) needs { Posix } {
+    let e = ends(g, i)
+    segment(mut g, e.to.view_of(), e.to_port, e.port, plus(e.first, e.sent.to_u32()), e.next, flags, e.room, payload, [])
+}
+
+fn send_syn(mut g: Gate, i: u64) needs { Posix } {
+    let e = ends(g, i)
+    let options: Vec<u8> = [2, 4, (SEGMENT / 256).to_u8(), (SEGMENT % 256).to_u8()]
+    if e.scale != 255 { for x in [1u8, 3, 3, SCALE.to_u8()] { options.push(x) } }
+    segment(mut g, e.to.view_of(), e.to_port, e.port, e.first, e.next, SYN + ACK, std.num.min(HELD, 65535u64), [], options.view_of())
+}
+
+/// Says to the guest that connection `i` is no more.
+fn reset(mut g: Gate, i: u64) needs { Posix } { send_on(mut g, i, RST + ACK, []) }
+
+fn find(g: Gate, port: u16, to: [u8], to_port: u16) -> Option<u64> {
+    for i in 0..g.flows.len() {
+        if g.flows[i].port == port && g.flows[i].to_port == to_port && same(g.flows[i].to.view_of(), to) { return .Some(i) }
+    }
+    .None
+}
+
+/// The other end is to be closed and the flow forgotten.
+fn drop_flow(mut g: Gate, i: u64) needs { Posix } {
+    let _ = Posix.close(g.flows[i].remote)
+    let _ = try g.flows.swap_remove(i)
+}
+
+/// A connection the guest asks for.
+fn open_flow(mut g: Gate, port: u16, to: [u8], to_port: u16, seq: u32, window: u64, options: [u8], now: u64)
+    needs { Posix, std.os.Libc, std.Unsafe } {
+    let earned = (now - g.filled) / EVERY_NS
+    if earned > 0 {
+        g.tokens = std.num.min(g.tokens + std.num.min(earned, BURST), BURST)
+        g.filled = now
+    }
+    let networks = try here()
+    let no = to_port == 0 || (to_port == 25 && !g.mail) || (if networks is .Ok(n) { refused(to, n) } else { true })
+    if no { note_line(mut g, "refused ${name_of(to, to_port)}") }
+    if no || g.gone || g.tokens == 0 || g.flows.len() >= FLOWS_MOST {
+        segment(mut g, to, to_port, port, 0, plus(seq, 1), RST + ACK, 0, [], [])
+        return
+    }
+    g.tokens -= 1
+    let most = 536u64
+    let scale = 255u64
+    let at: u64 = 0
+    while at < options.len() && options[at] != 0 {
+        if options[at] == 1 { at += 1; continue }
+        if at + 1 >= options.len() || options[at + 1] < 2 || at + options[at + 1].to_u64() > options.len() { break }
+        if options[at] == 2 && options[at + 1] == 4 { most = u16_at(options, at + 2).to_u64() }
+        if options[at] == 3 && options[at + 1] == 3 { scale = std.num.min(options[at + 2].to_u64(), 14u64) }
+        at += options[at + 1].to_u64()
+    }
+    let fd = Posix.socket(2, 1, 0) catch { std.os.Errno { .. } => { segment(mut g, to, to_port, port, 0, plus(seq, 1), RST + ACK, 0, [], []); return } }
+    no_sigpipe(fd)
+    let address = socket_address(to, to_port)
+    let started = nonblocking(fd)
+    if started {
+        let _ = Posix.connect(fd, address.view_of(), address.len().to_u32()) catch {
+            std.os.Errno { code } => { if code != EINPROGRESS { started = false }; 0i32 }
+        }
+    }
+    if !started {
+        let _ = Posix.close(fd)
+        segment(mut g, to, to_port, port, 0, plus(seq, 1), RST + ACK, 0, [], [])
+        return
+    }
+    let kept: Vec<u8> = []
+    for x in to { kept.push(x) }
+    let first = now % 4000000000
+    g.flows.push(Tcp {
+        port: port, to: move kept, to_port: to_port, remote: fd, stage: DIALING, next: plus(seq, 1), first: first.to_u32()
+        window: window, scale: scale, segment: std.num.max(64u64, std.num.min(most, SEGMENT)), until: now + DIAL_NS
+    })
+}
+
+/// What the guest acknowledges. False when the connection is over.
+fn acknowledged(mut g: Gate, i: u64, ack: u32, window: u64, now: u64) -> bool {
+    let n = minus(ack, g.flows[i].first).to_u64()
+    if g.flows[i].stage == HEAD {
+        if n != 1 { return true }
+        g.flows[i].stage = OPEN
+        g.flows[i].first = ack
+        g.flows[i].window = window
+        g.flows[i].resend = 0
+        g.flows[i].tries = 0
+        g.flows[i].until = now + IDLE_NS
+        return true
+    }
+    let flying = g.flows[i].down.len() - g.flows[i].down_at
+    // An acknowledgement of what was never sent is not one.
+    if n > flying + (if g.flows[i].ended { 1u64 } else { 0 }) { return true }
+    g.flows[i].window = window
+    if n == 0 { return true }
+    let bytes = std.num.min(n, flying)
+    if n > flying { g.flows[i].fin_acked = true }
+    g.flows[i].first = ack
+    g.flows[i].down_at += bytes
+    g.flows[i].sent = if g.flows[i].sent > bytes { g.flows[i].sent - bytes } else { 0 }
+    g.flows[i].tries = 0
+    g.flows[i].resend = 0
+    true
+}
+
+fn tcp(mut g: Gate, to: [u8], t: [u8], now: u64) needs { Posix, std.os.Libc, std.Unsafe } {
+    if t.len() < 20 { return }
+    let head = (t[12] >> 4u8).to_u64() * 4
+    if head < 20 || head > t.len() { return }
+    let port = u16_at(t, 0)
+    let to_port = u16_at(t, 2)
+    let seq = u32_at(t, 4)
+    let ack = u32_at(t, 8)
+    let flags = t[13]
+    let window = u16_at(t, 14).to_u64()
+    let found = find(g, port, to, to_port)
+    if flags & SYN != 0 {
+        if found is .Some(i) {
+            // Sent again, as when our answer was slow.
+            if g.flows[i].stage == HEAD { send_syn(mut g, i) }
+            return
+        }
+        if flags & ACK == 0 { open_flow(mut g, port, to, to_port, seq, window, t[20..head], now) }
+        return
+    }
+    let .Some(i) = found else {
+        if flags & RST == 0 { segment(mut g, to, to_port, port, ack, seq, RST, 0, [], []) }
+        return
+    }
+    if flags & RST != 0 { drop_flow(mut g, i); return }
+    if g.flows[i].stage == DIALING || flags & ACK == 0 { return }
+    let scaled = window << (if g.flows[i].scale == 255 { 0u64 } else { g.flows[i].scale })
+    if !acknowledged(mut g, i, ack, scaled, now) { drop_flow(mut g, i); return }
+    if g.flows[i].stage != OPEN { return }
+    let data = t[head..t.len()]
+    let fin = flags & FIN != 0
+    if data.len() == 0 && !fin { return }
+    // How much of this segment we already have. Anything past what comes next is dropped, to be sent
+    // again.
+    let have = minus(g.flows[i].next, seq).to_u64()
+    if have <= data.len() && !g.flows[i].guest_done {
+        let space = HELD - std.num.min(HELD, g.flows[i].up.len() - g.flows[i].up_at)
+        let take = std.num.min(data.len() - have, space)
+        if take > 0 {
+            for x in data[have..have + take] { g.flows[i].up.push(x) }
+            g.flows[i].next = plus(g.flows[i].next, take.to_u32())
+        }
+        if fin && have + take == data.len() {
+            g.flows[i].next = plus(g.flows[i].next, 1)
+            g.flows[i].guest_done = true
+        }
+    }
+    g.flows[i].until = now + IDLE_NS
+    send_on(mut g, i, ACK, [])
+}
+
+fn frame_in(mut g: Gate, frame: [u8], now: u64) needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    if frame.len() < 14 { return }
+    if g.guest_mac.len() != 6 {
+        g.guest_mac = []
+        for x in frame[6..12] { g.guest_mac.push(x) }
+    }
+    let kind = u16_at(frame, 12)
+    let b = frame[14..frame.len()]
+    if kind == 0x0806 { arp(mut g, b); return }
+    if kind != 0x0800 || b.len() < 20 || b[0] >> 4u8 != 4 { return }
+    let head = (b[0].to_u64() % 16) * 4
+    let total = u16_at(b, 2).to_u64()
+    if head < 20 || total < head || total > b.len() { return }
+    // A piece of a larger packet is dropped: we put none together.
+    if u16_at(b, 6) % 16384 != 0 { return }
+    let to = b[16..20]
+    let body = b[head..total]
+    if b[9] == 6 { tcp(mut g, to, body, now) }
+    else if b[9] == 17 && body.len() >= 8 {
+        let port = u16_at(body, 0)
+        let to_port = u16_at(body, 2)
+        if to_port == 67 { dhcp(mut g, body[8..body.len()]) }
+        else if to_port == 53 && same(to, GATEWAY) { ask(mut g, port, body[8..body.len()], now) }
+    }
+}
+
+/// Moves what it can on one connection. False when it is over.
+fn flow_step(mut g: Gate, i: u64, ready: i16, now: u64) -> bool needs { Posix, std.os.Libc } {
+    let fd = g.flows[i].remote
+    if g.flows[i].stage == DIALING {
+        if ready != 0 {
+            let failure: Vec<i32> = [0]
+            let size: Vec<u32> = [4]
+            let _ = Posix.getsockopt(fd, 0xFFFF, 0x1007, mut failure, mut size) catch { std.os.Errno { .. } => -1i32 } // SO_ERROR
+            if failure[0] != 0 {
+                let e = ends(g, i)
+                segment(mut g, e.to.view_of(), e.to_port, e.port, 0, e.next, RST + ACK, 0, [], [])
+                return false
+            }
+            g.flows[i].stage = HEAD
+            g.flows[i].resend = now + RESEND_NS
+            send_syn(mut g, i)
+        }
+        return now < g.flows[i].until
+    }
+    if g.flows[i].stage == HEAD {
+        if now >= g.flows[i].resend {
+            g.flows[i].tries += 1
+            g.flows[i].resend = now + RESEND_NS * (1u64 << std.num.min(g.flows[i].tries.to_u64(), 5u64))
+            send_syn(mut g, i)
+        }
+        return g.flows[i].tries < TRIES
+    }
+    // To the other end.
+    if g.flows[i].up_at < g.flows[i].up.len() {
+        let was = room(g.flows[i])
+        let n = Posix.write(fd, g.flows[i].up.view_of()[g.flows[i].up_at..g.flows[i].up.len()]) catch {
+            std.os.Errno { code } => { if code != EAGAIN { reset(mut g, i); return false }; 0i64 }
+        }
+        g.flows[i].up_at += n.to_u64()
+        if g.flows[i].up_at == g.flows[i].up.len() { g.flows[i].up.clear(); g.flows[i].up_at = 0 }
+        // The guest stopped sending for want of room, which there now is.
+        if was < (32768u64 >> SCALE) && room(g.flows[i]) >= (32768u64 >> SCALE) {
+            send_on(mut g, i, ACK, [])
+        }
+    }
+    if g.flows[i].guest_done && !g.flows[i].shut && g.flows[i].up.is_empty() {
+        let _ = Posix.shutdown(fd, 1)
+        g.flows[i].shut = true
+    }
+    // From the other end.
+    if !g.flows[i].ended && ready & 0x19 != 0 && g.flows[i].down.len() - g.flows[i].down_at < HELD {
+        if g.flows[i].down_at > 0 && g.flows[i].down_at >= g.flows[i].down.len() / 2 {
+            let rest: Vec<u8> = Vec.with_capacity(HELD + 65536)
+            for x in g.flows[i].down.view_of()[g.flows[i].down_at..g.flows[i].down.len()] { rest.push(x) }
+            g.flows[i].down = rest
+            g.flows[i].down_at = 0
+        }
+        let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+        let n = Posix.read(fd, mut part) catch {
+            std.os.Errno { code } => { if code != EAGAIN { reset(mut g, i); return false }; -1i64 }
+        }
+        if n == 0 { g.flows[i].ended = true }
+        if n > 0 {
+            for x in part[0..n.to_u64()] { g.flows[i].down.push(x) }
+            g.flows[i].until = now + IDLE_NS
+        }
+    }
+    // To the guest: what its window has room for.
+    let flying = g.flows[i].down.len() - g.flows[i].down_at
+    if g.flows[i].resend != 0 && now >= g.flows[i].resend {
+        // Nothing was acknowledged for a while: all of it again. A closed window gets one byte.
+        g.flows[i].tries += 1
+        if g.flows[i].tries >= TRIES { reset(mut g, i); return false }
+        g.flows[i].sent = 0
+        g.flows[i].fin_sent = false
+        if g.flows[i].window == 0 { g.flows[i].window = 1; g.flows[i].tries = 0 }
+        g.flows[i].resend = 0
+    }
+    while g.flows[i].sent < std.num.min(flying, g.flows[i].window) {
+        let n = std.num.min(std.num.min(flying, g.flows[i].window) - g.flows[i].sent, g.flows[i].segment)
+        let at = g.flows[i].down_at + g.flows[i].sent
+        let piece: Vec<u8> = Vec.with_capacity(n)
+        for x in g.flows[i].down.view_of()[at..at + n] { piece.push(x) }
+        send_on(mut g, i, ACK + PSH, piece.view_of())
+        g.flows[i].sent += n
+    }
+    if g.flows[i].ended && !g.flows[i].fin_sent && g.flows[i].sent == flying && !g.flows[i].fin_acked {
+        send_on(mut g, i, ACK + FIN, [])
+        g.flows[i].fin_sent = true
+    }
+    let waiting = flying > 0 || (g.flows[i].fin_sent && !g.flows[i].fin_acked)
+    if !waiting { g.flows[i].resend = 0 }
+    else if g.flows[i].resend == 0 { g.flows[i].resend = now + RESEND_NS * (1u64 << std.num.min(g.flows[i].tries.to_u64(), 5u64)) }
+    if g.flows[i].fin_acked && g.flows[i].shut { return false }
+    // Half closed, it is given less time.
+    if (g.flows[i].fin_acked || g.flows[i].shut) && g.flows[i].until > now + HALF_NS { g.flows[i].until = now + HALF_NS }
+    if now >= g.flows[i].until { reset(mut g, i); return false }
+    true
+}
+
+/// Acts on what `poll` found: `fds` are the entries `watch` added.
+pub fn Gate.step(mut g: Gate, fds: [PollFd], now: u64) needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    if fds.len() < 1 + g.asks.len() + g.flows.len() { return }
+    let asks = g.asks.len()
+    let flows = g.flows.len()
+    // Backwards, so that removing one leaves the earlier ones where `watch` had them.
+    let i = flows
+    while i > 0 {
+        i -= 1
+        if !flow_step(mut g, i, fds[1 + asks + i].revents, now) { drop_flow(mut g, i) }
+    }
+    let k = asks
+    while k > 0 {
+        k -= 1
+        let done = now >= g.asks[k].until
+        if fds[1 + k].revents != 0 {
+            let a = Ask { fd: g.asks[k].fd, port: g.asks[k].port, query: g.asks[k].query.clone(), until: 0 }
+            told(mut g, a, now)
+        }
+        if done || fds[1 + k].revents != 0 {
+            let _ = Posix.close(g.asks[k].fd)
+            let _ = try g.asks.swap_remove(k)
+        }
+    }
+    if fds[0].revents == 0 { return }
+    let part: Vec<u8> = Vec.filled<u8>(2048, 0)
+    for _ in 0..FRAMES_MOST {
+        let n = Posix.read(g.fd, mut part) catch { std.os.Errno { .. } => -1i64 }
+        if n <= 0 { break }
+        frame_in(mut g, part.view_of()[0..n.to_u64()], now)
+    }
+    // What the guest just made room for, or sent to be passed on, goes now.
+    let j = g.flows.len()
+    while j > 0 {
+        j -= 1
+        if !flow_step(mut g, j, 0, now) { drop_flow(mut g, j) }
+    }
+}
+
+test "checksums are the internet's" {
+    // The IPv4 header of RFC 1071's kind of example.
+    let head: Vec<u8> = [0x45, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0, 0xc0, 0xa8, 0, 1, 0xc0, 0xa8, 0, 0xc7]
+    assert folded(sum(head.view_of(), 0)) == 0xb861
+    assert minus(2, 4294967295) == 3 && plus(4294967295, 2) == 1
+}

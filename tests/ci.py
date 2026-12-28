@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs of a project's workflows in the daemon, with real VMs: tests/ci.py [CASE...]
 
-Cases: refusals run queue kills demo setup (all without names). Run tools/build.sh first; needs what
+Cases: refusals run queue kills demo setup mac (all without names). `mac` needs a macOS base in
+~/.cache/pulo/macos to copy, and Xcode. Run tools/build.sh first; needs what
 packages/ci/test.py needs. Each case has its own PULO_HOME and daemon. One VM of 4 GB at a time.
 `setup` and `demo` make the base disk from nothing (170 MB to download); the others start from one
 kept in the cache."""
@@ -74,14 +75,15 @@ class Unix(http.client.HTTPConnection):
 
 
 class Pulo:
-    def __init__(self, work, name, port, base):
+    def __init__(self, work, name, port, base, macos=None):
         self.home = work / name
         self.repo = work / f"{name}-repo"
         self.home.mkdir(mode=0o700)
         if base:
             (self.home / "ci").mkdir()
             subprocess.run(["cp", "-c", base, self.home / "ci" / base.name], check=True)
-        self.env = dict(os.environ, PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT=str(port))
+        self.env = dict(os.environ, PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT=str(port),
+                        PULO_MACOS_DIR=str(macos or work / "no-macos"))  # without one, macOS jobs are unsupported
         (self.repo / ".github/workflows").mkdir(parents=True)
         (self.repo / "pulo.yaml").write_text(MANIFEST)
         (self.repo / ".gitignore").write_text(".pulo/\n")
@@ -228,7 +230,7 @@ def case_run(work, base):
         (r, p.log(r))
     good = next(j for j in r["jobs"] if j["name"] == "ci/good")
     assert good["arch"] == "arm64" and good["ms"] > 0 and [s["status"] for s in good["steps"] if s["name"] == "Say"] == ["passed"], good
-    assert next(j for j in r["jobs"] if j["name"] == "ci/mac")["note"], r
+    assert "pulo ci setup --mac" in next(j for j in r["jobs"] if j["name"] == "ci/mac")["note"], r
     assert sorted(r["missing_secrets"]) == ["ABSENT", "HOME"] and r["error"] is None, r
     lines = [l["line"] for l in p.log(r)]
     assert "key is ***" in lines and "island-marker" in lines and "[][]" in lines, lines
@@ -471,6 +473,155 @@ def case_demo(work, base):
     said = pulo("ci", "setup", "--clear")
     assert "Warm disk" not in said and not list((p.home / "ci/warm").glob("*.ext4")), said
     p.nothing_left()
+    p.stop()
+
+
+MAC_WORKFLOW = """name: apple
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Make
+        run: echo made-on-linux > from-linux.txt
+      - uses: actions/upload-artifact@v4
+        with: {name: linux, path: from-linux.txt}
+  test:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: linux}
+      - name: Arrived
+        run: grep made-on-linux from-linux.txt && sudo -n true && sw_vers -productVersion
+      - name: swift test
+        run: swift test
+      - name: xcodebuild test
+        run: xcodebuild test -scheme Tiny -destination platform=macOS -derivedDataPath build | tail -20; exit ${PIPESTATUS[0]}
+        shell: bash
+      - name: Wait when asked
+        run: if [ -f slow ]; then echo waiting-as-asked; sleep 600; fi
+      - run: echo made-on-mac > from-mac.txt
+      - uses: actions/upload-artifact@v4
+        with: {name: mac, path: from-mac.txt}
+  use:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: mac}
+      - name: Arrived
+        run: grep made-on-mac from-mac.txt
+"""
+PACKAGE = """// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name: "Tiny", platforms: [.macOS(.v13)],
+    products: [.library(name: "Tiny", targets: ["Tiny"])],
+    targets: [.target(name: "Tiny"), .testTarget(name: "TinyTests", dependencies: ["Tiny"])])
+"""
+TINY = "public func plus(_ a: Int, _ b: Int) -> Int { a + b }\n"
+TESTS = """import XCTest
+import Tiny
+final class TinyTests: XCTestCase { func testAdd() { XCTAssertEqual(plus(2, 2), 4) } }
+"""
+
+
+class Watch:
+    """The most memory one of our VMs has taken, in MB."""
+
+    def __init__(self, p):
+        self.p, self.most, self.done = p, 0, False
+        self.thread = threading.Thread(target=self.look, daemon=True)
+        self.thread.start()
+
+    def look(self):
+        while not self.done:
+            for pid in self.p.vms():
+                out = subprocess.run(["ps", "-o", "rss=", "-p", pid], capture_output=True, text=True).stdout.strip()
+                self.most = max(self.most, int(out or 0) // 1024)
+            time.sleep(2)
+
+    def end(self):
+        self.done = True
+        self.thread.join()
+        return self.most
+
+
+def used(folder):
+    return int(subprocess.run(["du", "-sk", folder], capture_output=True, text=True).stdout.split()[0]) / (1 << 20)
+
+
+def free():
+    return shutil.disk_usage("/System/Volumes/Data").free / (1 << 30)
+
+
+def case_mac(work, base):
+    """`pulo ci setup --mac` from the base this Mac has, then a Linux job and a macOS job that needs it:
+    passing, failing and stopped half way. Artifacts go from one machine to the next."""
+    old = pathlib.Path.home() / ".cache/pulo/macos"
+    assert (old / "base/ready").exists(), "there is no base to copy"
+    before = {f: (old / "base" / f).stat().st_mtime_ns for f in ("disk.img", "auxiliary.img", "machine.id")}
+    p = Pulo(work, "apple", 46600, base, macos=old)
+    for path, text in ((".github/workflows/ci.yml", MAC_WORKFLOW), ("Package.swift", PACKAGE),
+                       ("Sources/Tiny/Tiny.swift", TINY), ("Tests/TinyTests/TinyTests.swift", TESTS)):
+        (p.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (p.repo / path).write_text(text)
+    (p.repo / ".github/workflows/slow.yml").unlink()
+    git(p.repo, "add", "-A")
+    git(p.repo, "commit", "-qm", "a Swift package")
+
+    def pulo(*args, code=0):
+        done = subprocess.run([PULO, *args], env=p.env, cwd=p.repo, capture_output=True, text=True, timeout=1500)
+        assert done.returncode == code, (args, done.returncode, done.stdout[-3000:], done.stderr[-2000:])
+        return done.stdout
+
+    p.open()
+    room = free()
+    watch = Watch(p)
+    start = time.time()
+    out = pulo("ci", "setup", "--mac", "--yes", "--accept-xcode-license")
+    print(f"      setup --mac from the base here: {time.time() - start:.0f} s, VM at most {watch.end()} MB, "
+          f"disk {room - free():.1f} GB more (base {used(p.home / 'ci/macos/base'):.0f} GB as du counts, mostly shared)")
+    assert "isn't downloaded again" in out and "macOS base for" in out, out
+
+    def follow(what, code, want):
+        watch = Watch(p)
+        start = time.time()
+        out = pulo("ci", "--workflow", "ci.yml", code=code)
+        run = p.ok("GET", "/v1/ci")["runs"][0]
+        times = ", ".join(f"{j['name']} {j['ms'] / 1000:.0f} s" for j in run["jobs"])
+        print(f"      {what}: {time.time() - start:.0f} s ({times}), VM at most {watch.end()} MB")
+        states = {j["name"]: j["status"] for j in run["jobs"]}
+        assert states == want, (states, out[-3000:])
+        return run, [l["line"] for l in p.log(run)]
+
+    run, lines = follow("passing", 0, {"apple/build": "passed", "apple/test": "passed", "apple/use": "passed"})
+    assert any("TEST SUCCEEDED" in l for l in lines) and "made-on-mac" in lines and "made-on-linux" in lines, lines[-30:]
+    (p.repo / "Tests/TinyTests/TinyTests.swift").write_text(TESTS.replace("), 4)", "), 5)"))
+    run, lines = follow("failing", 1, {"apple/build": "passed", "apple/test": "failed", "apple/use": "skipped"})
+    steps = {s["name"]: s["status"] for s in run["jobs"][1]["steps"]}
+    assert steps["swift test"] == "failed" and run["jobs"][2]["note"] == "Needs `test`, which failed.", run
+    (p.repo / "Tests/TinyTests/TinyTests.swift").write_text(TESTS)
+
+    (p.repo / "slow").write_text("")
+    r = p.run()
+    until("half way", lambda: "waiting-as-asked" in [l["line"] for l in p.log(r)], 600)
+    start = time.time()
+    got = p.ok("POST", f"/v1/ci/{r['id']}/stop")
+    until("the VM ends", lambda: not p.vms(), 20)
+    print(f"      stopped half way: VM gone after {time.time() - start:.1f} s")
+    states = {j["name"]: j["status"] for j in got["jobs"]}
+    assert got["status"] == "stopped" and states["apple/test"] == "skipped" and states["apple/use"] == "skipped", got
+    p.nothing_left()
+    assert not list((p.home / "ci").glob("*.part")) and not list((p.home / "ci/runs").rglob("*.tar"))
+
+    print(f"      the disk macOS jobs start from: {used(next((p.home / 'ci').glob('mac-*'))):.0f} GB as du counts, "
+          f"free disk {room - free():.1f} GB less than at the start")
+    pulo("ci", "setup", "--mac", "--clear", "--yes")
+    assert not (p.home / "ci/macos").exists() and not list((p.home / "ci").glob("mac-*"))
+    assert before == {f: (old / "base" / f).stat().st_mtime_ns for f in before}, "the base it was copied from changed"
+    print(f"      removed; free disk {room - free():.1f} GB less than at the start")
     p.stop()
 
 

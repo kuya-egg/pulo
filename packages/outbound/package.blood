@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "close", "connect", "freeifaddrs", "getifaddrs", "getrlimit", "getsockopt", "inet_pton", "read", "setrlimit",
-            "setsockopt", "shutdown", "socket", "write",
+            "setsockopt", "shutdown", "socket", "socketpair", "write",
         ]
     }
 }

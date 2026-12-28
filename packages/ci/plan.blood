@@ -15,6 +15,11 @@ pub struct JobSpec {
     pub values: Vec<str>
     /// Why the values couldn't be read; "" when they could.
     pub unread: str
+    pub runs_on: str
+    /// Every key of the matrix that is a plain list, as `(key, values)`.
+    pub matrix: Vec<(str, Vec<str>)>
+    /// The matrix has more than plain lists: include, exclude or an expression.
+    pub uneven: bool
 }
 
 /// A line without its comment.
@@ -54,12 +59,18 @@ fn matrix_key(value: str) -> str {
 }
 
 /// A job while its lines are read.
-struct Reading { id: str, name: str, needs: Vec<str>, runs_on: str, matrix: Map<str, Vec<str>>, extra: bool, computed: bool }
+struct Reading { id: str, name: str, needs: Vec<str>, runs_on: str, matrix: Map<str, Vec<str>>, keys: Vec<str>, extra: bool, computed: bool, odd: bool }
 
 fn done(file: str, workflow: str, r: Reading) -> JobSpec {
     let key = matrix_key(r.runs_on)
     let spec = JobSpec {
         file: file.clone(), id: r.id.clone(), name: "", needs: r.needs.clone(), key: key.clone(), values: [], unread: ""
+        runs_on: unquoted(r.runs_on), matrix: [], uneven: r.extra || r.computed || r.odd
+    }
+    for k in r.keys {
+        let values = r.matrix.lookup(k) ?? []
+        if values.is_empty() || !(values.all { v => is_plain(v) }) { spec.uneven = true }
+        spec.matrix.push((k.clone(), move values))
     }
     let shown = if r.name == "" { r.id.clone() } else { r.name.clone() }
     if !shown.contains("$${{") { spec.name = "$workflow/$shown" }
@@ -104,7 +115,7 @@ pub fn jobs_in(file: str, text: str) -> Vec<JobSpec> {
         if !in_jobs { continue }
         if job_at == 0 { job_at = at }
         if at == job_at && !body.starts_with("-") {
-            found.push(Reading { id: move key, name: "", needs: [], runs_on: "", matrix: Map.new<str, Vec<str>>(), extra: false, computed: false })
+            found.push(Reading { id: move key, name: "", needs: [], runs_on: "", matrix: Map.new<str, Vec<str>>(), keys: [], extra: false, computed: false, odd: false })
             prop_at = 0
             list = ""
             matrix_at = 0
@@ -141,8 +152,9 @@ pub fn jobs_in(file: str, text: str) -> Vec<JobSpec> {
         if value_at == 0 { value_at = at }
         if at != value_at { continue }
         if key == "include" || key == "exclude" { found[i].extra = true }
-        else if value == "" { list = key.clone(); list_at = at }
-        else if value.starts_with("[") && value.ends_with("]") { found[i].matrix.insert(key.clone(), flow(value)) }
+        else if value == "" { list = key.clone(); list_at = at; found[i].keys.push(key.clone()) }
+        else if value.starts_with("[") && value.ends_with("]") { found[i].keys.push(key.clone()); found[i].matrix.insert(key.clone(), flow(value)) }
+        else { found[i].odd = true }
     }
     let out: Vec<JobSpec> = []
     for r in found { out.push(done(file, workflow, r)) }
@@ -187,6 +199,179 @@ pub fn plan(specs: Vec<JobSpec>, job: str) -> Vec<str> fails { Unplanned } {
         for v in s.values { out.push("${s.file}|${s.id}|${s.key}:$v") }
     }
     out
+}
+
+// ----- A run with macOS jobs: each job, and each leg, on a machine of its own -----
+
+/// Whether any of the job's legs runs on macOS.
+pub fn on_mac(s: JobSpec) -> bool { s.runs_on.starts_with("macos") || (s.values.any { v => v.starts_with("macos") }) }
+
+/// One machine's work: a job, or one leg of its matrix.
+pub struct Unit {
+    pub file: str
+    pub id: str
+    pub needs: Vec<str>
+    /// Its `runs-on`, and whether that is macOS.
+    pub label: str
+    pub mac: bool
+    /// `key:value` of the matrix for this leg.
+    pub legs: Vec<str>
+}
+
+const LEGS_MOST: u64 = 64
+
+fn units_of(s: JobSpec) -> Vec<Unit> fails { Unplanned } {
+    if s.unread != "" { fail Unplanned { why: "job ${s.id}: ${s.unread}" } }
+    let mac = on_mac(s)
+    if mac && s.uneven { fail Unplanned { why: "job ${s.id}: a macOS job's matrix must be plain lists" } }
+    // Every leg of a macOS job gets a machine; of a Linux job, those that choose the runner.
+    let sets: Vec<Vec<str>> = [[]]
+    for (key, values) in s.matrix {
+        if !mac && key != s.key { continue }
+        let more: Vec<Vec<str>> = []
+        for one in sets {
+            for v in values {
+                let next = one.clone()
+                next.push("$key:$v")
+                more.push(move next)
+            }
+        }
+        if more.len() > LEGS_MOST { fail Unplanned { why: "job ${s.id} has more than $LEGS_MOST legs" } }
+        sets = move more
+    }
+    let out: Vec<Unit> = []
+    for legs in sets {
+        let label = s.runs_on.clone()
+        if s.key != "" { for leg in legs { if leg.starts_with("${s.key}:") { label = leg[s.key.len() + 1..leg.len()].clone() } } }
+        out.push(Unit { file: s.file.clone(), id: s.id.clone(), needs: s.needs.clone(), mac: label.starts_with("macos"), label: move label, legs: legs.clone() })
+    }
+    out
+}
+
+/// The units of `specs`, each job after those it needs.
+pub fn units(specs: Vec<JobSpec>) -> Vec<Unit> fails { Unplanned } {
+    let out: Vec<Unit> = []
+    let placed: Vec<str> = []
+    while placed.len() < specs.len() {
+        let before = placed.len()
+        for s in specs {
+            let at = "${s.file}|${s.id}"
+            if placed.contains(at) || !(s.needs.all { n => placed.contains("${s.file}|$n") }) { continue }
+            for u in units_of(s)? { out.push(u.clone()) }
+            placed.push(move at)
+        }
+        if placed.len() == before { fail Unplanned { why: "jobs need one another, or a job that isn't there" } }
+    }
+    out
+}
+
+/// The workflow with no job but `id`, and without its `needs`.
+pub fn only_job(text: str, id: str) -> str {
+    let out: Vec<str> = []
+    let in_jobs = false
+    let job_at: u64 = 0
+    let prop_at: u64 = 0
+    let keeping = true
+    let skipping = false
+    for raw in text.lines() {
+        let body = uncommented(raw).trim().clone()
+        if body == "" { if keeping { out.push(raw.clone()) }; continue }
+        let at: u64 = 0
+        while at < raw.len() && raw.byte(at) == 32 { at += 1 }
+        let colon = body.find(":") catch { std.NotFound { .. } => body.len() }
+        let key = unquoted(body[0..colon])
+        if at == 0 {
+            in_jobs = key == "jobs"
+            job_at = 0
+            keeping = true
+            out.push(raw.clone())
+            continue
+        }
+        if !in_jobs { out.push(raw.clone()); continue }
+        if job_at == 0 { job_at = at }
+        if at == job_at && !body.starts_with("-") {
+            keeping = key == id
+            prop_at = 0
+            skipping = false
+            if keeping { out.push(raw.clone()) }
+            continue
+        }
+        if !keeping { continue }
+        if prop_at == 0 { prop_at = at }
+        if at == prop_at && !body.starts_with("-") { skipping = key == "needs" }
+        if !skipping { out.push(raw.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether an expression in `line` reads the `needs` context.
+fn reads_needs(line: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = line.find_from("needs", from) catch { std.NotFound { .. } => { return false } }
+        let end = at + 5
+        from = end
+        if at > 0 && (is_name(line.byte(at - 1)) || line.byte(at - 1) == 45 || line.byte(at - 1) == 46) { continue }
+        let after = if end < line.len() { line.byte(end) } else { 0u8 }
+        // `needs.x`, `needs[x]` and `toJSON(needs)`.
+        if after == 46 || after == 91 || after == 41 { return true }
+    }
+    false
+}
+
+/// Why `cut`, a workflow that `only_job` cut down, would do something else on a machine of its own
+/// than after the jobs it `needs` on one; "" when it wouldn't. Their artifacts are carried over,
+/// their results and outputs aren't.
+pub fn not_carried(cut: str, needs: Vec<str>) -> str {
+    if needs.is_empty() { return "" }
+    let in_jobs = false
+    let job_at: u64 = 0
+    let prop_at: u64 = 0
+    // Whether we are in the job's own `if:`, which needs no `$${{`.
+    let condition = false
+    for raw in cut.lines() {
+        let line = uncommented(raw)
+        let body = line.trim().clone()
+        if body == "" { continue }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) == 32 { at += 1 }
+        if at == 0 { in_jobs = body.starts_with("jobs:"); continue }
+        if !in_jobs { continue }
+        if job_at == 0 { job_at = at }
+        if at == job_at { continue }
+        if prop_at == 0 { prop_at = at }
+        if at == prop_at && !body.starts_with("-") { condition = body.starts_with("if:") }
+        if condition && (body.contains("always(") || body.contains("failure(") || body.contains("cancelled(")) {
+            return "its `if:` asks how the jobs it needs ended"
+        }
+        let expression = condition || body.contains("$${{") || body.starts_with("if:") || body.starts_with("- if:")
+        if expression && reads_needs(body) { return "it reads the results or outputs of other jobs through `needs`" }
+    }
+    ""
+}
+
+test "what a job on its own machine wouldn't get is seen" {
+    let cut = "jobs:\n  b:\n    runs-on: x\n    steps:\n    - run: echo needs.txt\n    - run: make needs\n      if: always()"
+    assert not_carried(cut, ["a"]) == ""
+    for bad in ["    env: {V: '$${{ needs.a.outputs.v }}'}", "    if: needs.a.result == 'success'", "    steps:\n    - run: echo '$${{ toJSON(needs) }}'", "    if: always()", "    if: >\n      failure() ||\n      true"] {
+        assert not_carried("jobs:\n  b:\n    runs-on: x\n$bad", ["a"]) != ""
+        assert not_carried("jobs:\n  b:\n    runs-on: x\n$bad", []) == ""
+    }
+}
+
+test "a workflow is cut down to one job" {
+    let text = "on: push\njobs:\n  a:\n    runs-on: x\n  b:\n    needs:\n    - a\n    runs-on: macos-14\n    steps:\n    - run: |\n        jobs:\n          a: 1\n  c:\n    needs: [b]\nenv:\n  X: 1"
+    assert only_job(text, "b") == "on: push\njobs:\n  b:\n    runs-on: macos-14\n    steps:\n    - run: |\n        jobs:\n          a: 1\nenv:\n  X: 1"
+    assert only_job(text, "c") == "on: push\njobs:\n  c:\nenv:\n  X: 1"
+}
+
+test "each job and leg of a run with macOS is its own, after what it needs" {
+    let text = "jobs:\n  ship:\n    needs: [test]\n    runs-on: ubuntu-latest\n  test:\n    runs-on: $${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [macos-14, macos-latest]\n        v: ['1', '2']\n"
+    let found = units(jobs_in("a.yml", text))?
+    assert found.len() == 5 && found[0].id == "test" && found[0].mac && found[0].label == "macos-14" && found[0].legs == ["os:macos-14", "v:1"]
+    assert found[4].id == "ship" && !found[4].mac && found[4].legs.is_empty()
+    let loop_ = jobs_in("a.yml", "jobs:\n  a:\n    needs: [a]\n    runs-on: macos-latest\n")
+    assert (try units(loop_)).is_err()
 }
 
 test "jobs, what they need and the runners a matrix chooses" {

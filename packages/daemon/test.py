@@ -9,7 +9,7 @@ test.py vm_links    two projects with real VMs, one linked to the other: run too
 DAEMON=path skips the build. Needs the images in ~/.cache/pulo/test-images (tests/pulo.py gets
 them). Uses ports 48500-49999.
 """
-import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request, hashlib, http.server
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pulo", "test-images")
@@ -72,6 +72,24 @@ while True:
 import io,json,os,sys,tarfile,time
 def say(job, msg, **more):
     print(json.dumps(dict(job=job, msg=msg, **more)), flush=True)
+if sys.argv[1] == 'mac':  # Apple and the macOS VM, for setting the base up
+    home, step = os.environ['PULO_HOME'], sys.argv[2]
+    if step == 'url':
+        print(open(home + '/mac.url').read())
+        sys.exit(0)
+    folder = sys.argv[3]
+    with open(home + '/mac.log', 'a') as f:
+        print(' '.join([step] + sys.argv[4:]), file=f)
+    if step in ('install', 'disk'):
+        os.makedirs(folder, exist_ok=True)
+        for name in ('disk.img', 'auxiliary.img', 'hardware.model', 'machine.id'):
+            with open(folder + '/' + name, 'w') as f:
+                f.write(step)
+    while os.path.exists(home + '/mac-slow-' + step):
+        time.sleep(0.05)
+    if os.path.exists(home + '/mac-fail-' + step):
+        sys.exit('the stand-in was told to fail')
+    sys.exit(0)
 keep = os.environ.get('PULO_KEEP')
 if keep:
     home = keep.rsplit('/ci/warm/', 1)[0]
@@ -92,14 +110,23 @@ def step(job, name, lines, result='success', **more):
     for line in lines:
         say(job, line + '\n', step=name, stage='Main', raw_output=True, **more)
     say(job, 'done', step=name, stage='Main', stepResult=result, executionTime=5000000, **more)
+only = os.environ.get('PULO_ONLY', '')
+if 'PULO_AS_CI' in os.environ:  # a macOS job, by itself
+    job = only.split()[1] + '/' + sys.argv[sys.argv.index('--job') + 1]
+    result = 'failure' if plan == 'fail' else 'success'
+    start(job)
+    step(job, 'Say', ['needs' if 'needs:' in only else 'alone'], result)
+    say(job, 'Job ended', jobResult=result)
+    sys.exit(1 if plan == 'fail' else 0)
 planned = os.environ.get('PULO_PLAN', '')
 if planned:
     for line in planned.splitlines():
         file, id, one = line.split('|')
         more = dict(matrix={one.split(':')[0]: one.split(':')[1]}) if one else {}
-        start('legs/' + id, **more)
-        step('legs/' + id, 'Say', ['leg ' + one], **more)
-        say('legs/' + id, 'Job succeeded', jobResult='success', **more)
+        name = (only.split()[1] if only else 'legs') + '/' + id
+        start(name, **more)
+        step(name, 'Say', ['leg ' + one], **more)
+        say(name, 'Job succeeded', jobResult='success', **more)
     sys.exit(0)
 start(job)
 step(job, 'Say', ['key is ' + os.environ.get('GIVEN', ''), 'base ' + os.path.basename(os.environ['PULO_BASE']), 'files ' + ' '.join(sorted(files))])
@@ -281,7 +308,8 @@ class Pulo:
             sh("git", "add", "pulo.yaml", ".gitignore", "db", cwd=self.repo)
             sh("git", "commit", "-qm", "first", cwd=self.repo)
         self.env = dict(os.environ, PULO_HOME=self.home, PULO_LIB=lib or f"{self.base}/lib", PULO_FIRST_PORT=str(first),
-                        PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), LANGUAGE="de", LC_ALL="de_DE.UTF-8")
+                        PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), LANGUAGE="de", LC_ALL="de_DE.UTF-8",
+                        PULO_MACOS_DIR=f"{self.base}/macos")  # never this Mac's base
         if not lib:
             self.env["PULO_TEST_ENGINE"] = f"{TOOLS}/engine.py"
             self.env["PULO_TEST_CI"] = f"{TOOLS}/ci.py"
@@ -1194,6 +1222,160 @@ def case_ci():
     got = ci_show(p, last)
     assert got["status"] == "stopped", got
     ci_left(p)
+
+
+MAC_WORKFLOW = """name: mac
+on: [push]
+jobs:
+  c:
+    needs: b
+    runs-on: macos-14
+    steps: [{run: "true"}]
+  b:
+    needs: a
+    runs-on: ubuntu-24.04-arm
+    steps: [{run: "true"}]
+  a:
+    runs-on: macos-latest
+    steps: [{run: "true"}]
+"""
+
+
+def case_ci_mac():
+    """macOS jobs: one machine each, in the order `needs` asks for, and unsupported without a base."""
+    p = ci_project("mac", 49940)
+    write(f"{p.repo}/.github/workflows/mac.yml", MAC_WORKFLOW)
+    r = ci_ended(p, ci_run(p, workflow="mac.yml"))
+    jobs = {j["name"]: j for j in r["jobs"]}
+    assert r["status"] == "failed" and jobs["mac/a"]["status"] == "unsupported", (r, ci_lines(p, r))
+    assert "pulo ci setup --mac" in jobs["mac/a"]["note"] and "26 GB" in jobs["mac/a"]["note"], jobs
+    assert jobs["mac/b"]["status"] == jobs["mac/c"]["status"] == "skipped", jobs
+    assert jobs["mac/b"]["note"] == "Needs `a`, which can't run here.", jobs
+
+    os.makedirs(f"{p.home}/ci/macos/base")
+    write(f"{p.home}/ci/macos/base/ready", "")
+    r = ci_ended(p, ci_run(p, workflow="mac.yml"))
+    assert r["status"] == "passed" and [j["name"] for j in r["jobs"]] == ["mac/a", "mac/b", "mac/c"], (r, ci_lines(p, r))
+    assert ci_lines(p, r, "c") == ["alone"], ci_lines(p, r)
+    r = ci_ended(p, ci_run(p, "fail", workflow="mac.yml"))
+    jobs = {j["name"]: (j["status"], j["note"]) for j in r["jobs"]}
+    assert r["status"] == "failed" and jobs["mac/a"][0] == "failed" and jobs["mac/b"] == ("skipped", "Needs `a`, which failed."), jobs
+    ci_left(p)
+
+
+class Image(http.server.BaseHTTPRequestHandler):
+    """Apple's server, in the little it is asked: the size and SHA-256 of the image, and any range of
+    it. `half` stops in the middle of an answer, as a lost network does."""
+    data = os.urandom(3 << 20)
+    digest = hashlib.sha256(data).hexdigest()
+    half = False
+    asked = []
+
+    def log_message(self, *a):
+        pass
+
+    def head(self):
+        start = int(self.headers.get("Range", "bytes=0-")[6:].split("-")[0])
+        if self.command == "GET":
+            Image.asked.append(start)
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Length", str(len(self.data) - start))
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(self.data) - 1}/{len(self.data)}")
+        self.send_header("x-amz-meta-digest-sha256", self.digest)
+        self.end_headers()
+        return start
+
+    def do_HEAD(self):
+        self.head()
+
+    def do_GET(self):
+        start = self.head()
+        if Image.half:
+            self.wfile.write(self.data[start:start + (len(self.data) - start) // 2])
+            self.wfile.flush()
+            while Image.half:
+                time.sleep(0.05)
+            return
+        self.wfile.write(self.data[start:])
+
+
+def case_ci_mac_setup():
+    """Making the macOS base, with stand-ins for Apple and the VM: what is refused, going on after an
+    interruption, copying an older base, and removing it."""
+    p = ci_project("setup", 49960)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Image)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    write(f"{p.home}/mac.url", f"http://127.0.0.1:{server.server_port}/restore.ipsw")
+    mac = f"{p.home}/ci/macos"
+    machine = lambda: p.ok("GET", "/v1/ci-setup")
+    steps = lambda: open(f"{p.home}/mac.log").read().split("\n")[:-1] if os.path.exists(f"{p.home}/mac.log") else []
+    setup = lambda: p.ok("POST", "/v1/ci-setup", {"mac": True, "xcode_license": True})
+    assert machine()["mac_setup"] == "download" and not machine()["mac_ready"]
+    assert "licence" in p.refused("invalid_request", "POST", "/v1/ci-setup", {"mac": True})["message"]
+    p.ok("PUT", "/v1/settings", {"keep_free_mb": 1048576})
+    said = p.refused("over_limit", "POST", "/v1/ci-setup", {"mac": True, "xcode_license": True})["message"]
+    assert "GB" in said and "1024 GB" in said, said
+    p.ok("PUT", "/v1/settings", {"keep_free_mb": 0})
+
+    # The daemon killed half way through the download, which the next setup goes on with.
+    Image.half = True
+    r = setup()
+    part = f"{mac}/restore.ipsw.part"
+    until("half the image", lambda: os.path.exists(part) and os.path.getsize(part) >= 1 << 20)
+    p.refused("workspace_busy", "DELETE", "/v1/ci-setup/mac")
+    p.kill_daemon()
+    until("curl ends with the run", lambda: not [c for c in p.programs() if "curl" in c])
+    Image.half = False
+    p.start()
+    assert ci_show(p, r)["status"] == "failed" and os.path.getsize(part) >= 1 << 20
+    had = os.path.getsize(part)
+
+    # Stopped while the account is made: macOS stays installed, the image is gone.
+    write(f"{p.home}/mac-slow-configure", "")
+    r = setup()
+    until("installed", lambda: "configure first" in steps())
+    assert Image.asked[-1] == had, (Image.asked, had)
+    assert os.path.exists(f"{mac}/installed/done") and not os.path.exists(f"{mac}/restore.ipsw")
+    p.ok("POST", f"/v1/ci/{r['id']}/stop")
+    assert machine()["mac_setup"] == "resume" and not machine()["mac_ready"], machine()
+    os.remove(f"{p.home}/mac-slow-configure")
+    r = ci_ended(p, setup())
+    assert r["status"] == "passed", (r, ci_lines(p, r))
+    assert steps().count("install") == 1 and steps()[-1] == "disk", steps()
+    assert machine()["mac_ready"] and os.path.exists(f"{mac}/base/ready")
+    assert not [n for n in os.listdir(mac) if n in ("installed", "work", "restore.ipsw", "installing")], os.listdir(mac)
+    assert [n for n in os.listdir(f"{p.home}/ci") if n.startswith("mac-")]
+
+    # Removed, with the disks made from it; then an image that isn't what Apple says is thrown away.
+    assert p.ok("DELETE", "/v1/ci-setup/mac")["mac_setup"] == "download"
+    assert not os.path.exists(mac) and not [n for n in os.listdir(f"{p.home}/ci") if n.startswith("mac-")]
+    Image.digest = "0" * 64
+    r = ci_ended(p, setup())
+    assert r["status"] == "failed" and "SHA-256" in r["error"]["message"], r
+    assert not os.path.exists(f"{mac}/restore.ipsw.part") and not os.path.exists(f"{mac}/restore.ipsw")
+
+    # An older base is copied instead, and left as it was; one that won't start is given up on.
+    old = f"{p.base}/macos"
+    os.makedirs(f"{old}/base")
+    for name in ("base/ready", "base/disk.img", "base/auxiliary.img", "base/hardware.model", "base/machine.id", "key", "key.pub", "password"):
+        write(f"{old}/{name}", name)
+    before = {n: os.stat(f"{old}/{n}").st_mtime_ns for n in ("base/disk.img", "password")}
+    assert machine()["mac_setup"] == "reuse"
+    write(f"{p.home}/mac-fail-configure", "")
+    r = ci_ended(p, setup())
+    assert r["status"] == "failed" and "download macOS instead" in r["error"]["message"], r
+    assert machine()["mac_setup"] == "download"
+    os.remove(f"{p.home}/mac-fail-configure")
+    p.ok("DELETE", "/v1/ci-setup/mac")
+    os.remove(f"{p.home}/mac.log")
+    asked = len(Image.asked)
+    r = ci_ended(p, setup())
+    assert r["status"] == "passed" and steps() == ["configure reuse", "disk"] and len(Image.asked) == asked, (r, steps())
+    assert open(f"{mac}/base/disk.img").read() == "base/disk.img" and open(f"{mac}/password").read() == "password"
+    assert before == {n: os.stat(f"{old}/{n}").st_mtime_ns for n in before}
+    server.shutdown()
 
 
 def case_ci_warm():

@@ -68,10 +68,12 @@ enum Action {
     CiList
     CiLogs { run: i64, job: str }
     CiStop { run: i64 }
-    CiSetup { clear: bool }
+    CiSetup { clear: bool, mac: bool, yes: bool, license: bool }
     Work { op: i64 }
     Ci { run: i64 }
     Warm { project: i64 }
+    /// What a macOS CI job's VM runs; see `packages/ci/agent.blood`.
+    MacAgent
     Wrong { why: str }
 }
 
@@ -138,7 +140,7 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
         "stats" => if words.len() <= 1 { .Stats { name: move first, watch: flags.contains("--watch") } } else { wrong("pulo stats [ISLAND] [--watch]") }
         "settings" => {
             if none { return .Settings { field: "", value: 0 } }
-            if words.len() != 3 || words[0] != "set" { return wrong("pulo settings [set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never]") }
+            if words.len() != 3 || words[0] != "set" { return wrong("pulo settings [set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never|ci-mac-memory 8g]") }
             setting(words[1], words[2])
         }
         "new" => if one { .New { name: move first, from: from.clone(), reuse: flags.contains("--reuse-branch") } } else { wrong("pulo new NAME [--from REF] [--reuse-branch]") }
@@ -174,6 +176,8 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
             } else if words.len() == 2 && first == "work" {
                 let op = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon work OP") } }
                 .Work { op: op }
+            } else if one && first == "mac-agent" {
+                .MacAgent
             } else if words.len() == 2 && first == "ci" {
                 let run = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon ci RUN") } }
                 .Ci { run: run }
@@ -701,7 +705,12 @@ fn perform(action: Action, json: bool) -> u8
             let body = client.call(reach_daemon(client.pulo_home()?)?, "POST", "/v1/ci/$run/stop", "")?
             if json { tell_json(body)? } else { tell(ci_ending(client.decode<client.CiRun>(body)?))? }
         }
-        .CiSetup { clear } => { return ci_prepare(reach_daemon(client.pulo_home()?)?, clear, json)? }
+        .CiSetup { clear, mac, yes, license } => {
+            let socket = reach_daemon(client.pulo_home()?)?
+            if mac { return ci_mac(socket, clear, yes, license, json)? }
+            return ci_prepare(socket, clear, json)?
+        }
+        .MacAgent => { return ci.mac_agent() }
         .Warm { project } => { return daemon.warm_work(client.pulo_home()?, lib_folder()?, project, "") }
         .Mcp => { return serve_mcp()? }
         .Serve => { return daemon.serve(client.pulo_home()?, lib_folder()?) }

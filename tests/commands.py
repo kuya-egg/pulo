@@ -532,6 +532,21 @@ def ci():
         assert "Warm disk" not in out and fake.warm == [], out
         assert all(r["project"] for r in json.loads(c.run("ci", "ls", "--json").stdout)["runs"])
         assert "ci setup" in c.run("ci", "ls", "--clear", code=2).stderr
+        # Making the macOS base says its size and time first, and asks; without a terminal it needs the yeses.
+        done = c.run("ci", "setup", "--mac", code=4)
+        assert "26 GB" in done.stdout and "about an hour" in done.stdout and "61 GB" in done.stdout and "--yes" in done.stderr, done
+        done = c.run("ci", "setup", "--mac", "--yes", code=4)
+        assert "xcode.pdf" in done.stdout and "--accept-xcode-license" in done.stderr, done
+        assert not [b for b in posted(fake, "/ci-setup") if b]
+        c.run("ci", "setup", "--mac", "--yes", "--accept-xcode-license")
+        assert posted(fake, "/ci-setup")[-1] == {"mac": True, "xcode_license": True}
+        fake.mac = "reuse"
+        assert "isn't downloaded again" in c.run("ci", "setup", "--mac", code=4).stdout
+        fake.mac = "ready"
+        c.run("ci", "setup", "--mac")
+        out = c.run("ci", "setup", "--mac", "--clear", code=4).stdout
+        assert "36.0 GB" in out and fake.mac == "ready", out
+        assert "Removed" in c.run("ci", "setup", "--mac", "--clear", "--yes").stdout and fake.mac == "reuse"
 
 
 def islands():
@@ -614,7 +629,8 @@ def settings():
         assert rows[1][:5] == ["memory", "12.0", "GB", "12.0", "GB"] and rows[4][:3] == ["idle", "10m", "10m"], rows
         out = c.run("settings", "set", "memory", "1g").stdout
         assert "This applies from the next start." in out and "left alone: agent-1." in out, out
-        for args, sent in ((("cpus", "4"), {"cpus": 4}), (("keep-free", "10g"), {"keep_free_mb": 10240}), (("idle", "never"), {"idle_minutes": 0})):
+        for args, sent in ((("cpus", "4"), {"cpus": 4}), (("keep-free", "10g"), {"keep_free_mb": 10240}), (("idle", "never"), {"idle_minutes": 0}),
+                           (("ci-mac-memory", "8g"), {"ci_mac_memory_mb": 8192})):
             c.run("settings", "set", *args)
             assert fake.requests[-1] == ("PUT", "/v1/settings", sent), fake.requests[-1]
         assert "never" in c.run("settings").stdout and json.loads(c.run("settings", "--json").stdout)["memory_mb"] == 1024

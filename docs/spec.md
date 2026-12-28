@@ -207,8 +207,8 @@ Every command accepts `--json`.
 | `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links an island to an app of another; see [Links](#links) |
 | `pulo disconnect <name> <VAR>` | Removes a link |
 | `pulo ports` | Shows every listening port on the Mac and who owns it |
-| `pulo ci [name] [--job <job>] [--workflow <file>]` | Runs the GitHub workflows on an island's code, or the project's folder, in a throwaway Linux VM |
-| `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, or removes the warm disks |
+| `pulo ci [name] [--job <job>] [--workflow <file>]` | Runs the GitHub workflows on an island's code, or the project's folder, in throwaway Linux and macOS VMs |
+| `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--mac] [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, makes (`--mac`) or removes (`--mac --clear`) the macOS base, or removes the warm disks |
 | `pulo seed` | Rebuilds the seed disk |
 | `pulo export compose` | Writes a Compose file for deployment, with a test |
 | `pulo doctor` | Checks the setup and prints a fix for each problem |

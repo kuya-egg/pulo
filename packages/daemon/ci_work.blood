@@ -36,7 +36,8 @@ fn broke(why: str) -> Oops { oops(500, "step_failed", "The run failed: $why.", "
 fn perform(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> Ended
     needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     if r.project == 0 {
-        prepare_base(home, lib, r, parent, stand_in)?
+        if r.job == "mac" { prepare_mac_base(home, r, parent, stand_in)? }
+        else { let _ = prepare_base(home, lib, r, parent, stand_in)? }
         return Ended { status: "passed", problem: .None }
     }
     let p = project(home, r.project)?
@@ -72,15 +73,23 @@ fn perform(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> Ended
     let files = ci.workflow_files(folder, r.workflow) catch { ci.Failed { why } => { fail broke(why) } }
     for (file, one) in files { for s in ci.jobs_in(file, one) { specs.push(s.clone()) } }
     let asked_for = ci.chosen(specs, r.job)
-    let steps = ci.plan(asked_for, r.job) catch { ci.Unplanned { why } => {
+    std.sys.write_text("$dir/jobs.json", std.json.encode(planned_of(asked_for))) catch { std.sys.IoError { .. } => { fail internal("$dir can't be written.") } }
+    // With a macOS job among them, each job gets a machine of its own.
+    let each = asked_for.any { s => ci.on_mac(s) }
+    let units: Vec<ci.Unit> = []
+    if each {
+        units = ci.units(asked_for) catch { ci.Unplanned { why } => {
+            fail oops(422, "unsupported", "These jobs can't be run one by one, which macOS needs: $why.", "Write matrix values as plain lists under strategy.matrix.")
+        } }
+    }
+    let steps = if each { [] } else { ci.plan(asked_for, r.job) catch { ci.Unplanned { why } => {
         fail oops(422, "unsupported", "The runners can't be told apart: $why.", "Write the values as a plain list under strategy.matrix, or give each runner a job of its own.")
-    } }
+    } } }
     // A runner chosen in a way the reader above didn't see at all.
     let keys = ci.unrunnable(text, [])
     if !keys.is_empty() && !(specs.any { s => s.key != "" }) {
         fail oops(422, "unsupported", "runs-on uses matrix.${keys[0]}, written in a way Pulo can't read.", "Write it as a plain list under strategy.matrix.")
     }
-    std.sys.write_text("$dir/jobs.json", std.json.encode(planned_of(asked_for))) catch { std.sys.IoError { .. } => { fail internal("$dir can't be written.") } }
     // Only what the workflows ask for goes in.
     let asked = ci.missing_secrets(text, [])
     let given: Vec<str> = []
@@ -92,9 +101,12 @@ fn perform(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> Ended
         values.push(s[eq + 1..s.len()].clone())
     }
 
-    let base = prepare_base(home, lib, r, parent, stand_in)?
-    let warm = warm_disk(home, p.id)
-    if warm != "" { base = move warm }
+    let base = ""
+    if !each || (units.any { u => !u.mac }) {
+        base = prepare_base(home, lib, r, parent, stand_in)?
+        let warm = warm_disk(home, p.id)
+        if warm != "" { base = move warm }
+    }
     require_disk(home)?
     let input = ci.pack(folder, "$dir/pack") catch { ci.Failed { why } => { fail broke(why) } }
     let job = ci.Job {
@@ -104,20 +116,156 @@ fn perform(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> Ended
         out: events.borrow().raw_fd(), log: log.borrow().raw_fd(), err: errors.borrow().raw_fd(), console: nothing.borrow().raw_fd()
         masked: move values, parent: parent, stand_in: stand_in.clone(), legs: !steps.is_empty()
     }
+    if each {
+        let files_of = ci.workflow_files(folder, r.workflow) catch { ci.Failed { why } => { fail broke(why) } }
+        let all = perform_each(home, r, job, Each { dir: dir.clone(), folder: folder, name: ci.name_of(p.root), units: move units, specs: asked_for, files: move files_of, secrets: move given }, log.borrow().raw_fd(), events.borrow().raw_fd(), stand_in)?
+        return ended_of(dir, r, all)?
+    }
     ci.run_workflows(mut job, ci.Workflow { folder: folder, secrets: move given, job: r.job.clone(), file: r.workflow.clone(), plan: move steps }, ci.name_of(p.root))
     if ci.CiPosix.getppid() != parent { fail broke("Pulo's daemon stopped while this was running") }
     let _ = change(home, "UPDATE ci_runs SET status = 'running' WHERE id = ? AND status = 'preparing'", [num(r.id)])?
     let outcome = ci.run(job) catch { ci.Failed { why } => { fail broke(why) } }
     for line in outcome.refusals { ci_note(log.borrow().raw_fd(), line) }
     if outcome.more_refusals > 0 { ci_note(log.borrow().raw_fd(), "and ${outcome.more_refusals} more refusals") }
-    if outcome.code == 0 { return Ended { status: "passed", problem: .None } }
+    ended_of(dir, r, outcome.code)?
+}
+
+/// How a run ended whose VM ran to the end, with `code` from the last that failed.
+fn ended_of(dir: str, r: CiRow, code: u32) -> Ended needs { std.os.Libc, std.sys.Fs } fails { Oops } {
+    if code == 0 { return Ended { status: "passed", problem: .None } }
     // A job that failed says why itself; when none did, the workflows didn't run at all.
     let told = read_text("$dir/events.jsonl")?
     if (jobs_of(told, "failed", 0).any { j => j.status == "failed" || j.status == "unsupported" }) {
         return Ended { status: "failed", problem: .None }
     }
     let more = tail("$dir/errors.log")
-    Ended { status: "failed", problem: ci_problem("step_failed", "The workflows didn't run (exit ${outcome.code}).\n$more", "See 'pulo ci logs ${r.id}'.") }
+    Ended { status: "failed", problem: ci_problem("step_failed", "The workflows didn't run (exit $code).\n$more", "See 'pulo ci logs ${r.id}'.") }
+}
+
+/// What a run with macOS jobs needs beside its `ci.Job`.
+struct Each {
+    dir: str
+    folder: str
+    name: str
+    units: Vec<ci.Unit>
+    specs: Vec<ci.JobSpec>
+    files: Vec<(str, str)>
+    secrets: Vec<str>
+}
+
+/// Runs each unit in a VM of its own, after what it needs; a job whose need didn't pass isn't run.
+/// The exit code of the last that failed, or 0.
+fn perform_each(home: str, r: CiRow, job: ci.Job, e: Each, log: i32, events: i32, stand_in: str) -> u32
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let ready = ci.mac_ready("$home/ci")
+    let memory = settings(home)?.ci_mac_memory_mb.to_u64()
+    let planned = planned_of(e.specs)
+    let disk = ""
+    let not_passed: Vec<str> = []
+    let failed: u32 = 0
+    let n: u64 = 0
+    // Refused before any of it runs: a job must not quietly get nothing where it expects something.
+    for u in e.units {
+        for (file, one) in e.files {
+            if file != u.file { continue }
+            let why = ci.not_carried(ci.only_job(one, u.id), u.needs)
+            if why != "" {
+                fail oops(422, "unsupported", "Job ${u.id} of ${u.file} can't run here: $why. In a run with a macOS job each job has a machine of its own, and only artifacts go from one to the next.", "Pass what it needs as an artifact, or move the jobs that depend on each other this way to a workflow without macOS jobs.")
+            }
+        }
+    }
+    let carried = "${e.dir}/pack/artifacts.tar"
+    for u in e.units {
+        let at = "${u.file}|${u.id}"
+        if (u.needs.any { need => not_passed.contains("${u.file}|$need") }) { not_passed.push(move at); continue }
+        let shown = ""
+        for p in planned { if p.file == u.file && p.id == u.id { shown = if p.name == "" { "" } else { p.name.clone() } } }
+        if u.mac && !ready {
+            let name = if shown == "" { "${u.file}/${u.id}" } else { shown.clone() }
+            if !u.legs.is_empty() { name = "$name (${leg_values(u.legs)})" }
+            let told = std.json.encode(CiEvent { event: "job", job: name, state: "unsupported", at: .Some(now_ms()), note: "There is no macOS base on this Mac: ${ci.MAC_SETUP}." })
+            let line = std.bytes.of_str("$told\n")
+            let _ = ci.CiPosix.write(events, line.view_of()) catch { std.os.Errno { .. } => 0i64 }
+            not_passed.push(move at)
+            failed = 1
+            continue
+        }
+        let text = ""
+        for (file, one) in e.files { if file == u.file { text = ci.only_job(one, u.id) } }
+        // The VM removes what it is given once it has it open.
+        n += 1
+        let input = "${e.dir}/pack/input-$n.tar"
+        provide { std.mem.Arena } {
+            let from = std.ffi.CStr.from_str(job.input) catch { std.Malformed { .. } => { fail internal("${job.input} isn't a path.") } }
+            let to = std.ffi.CStr.from_str(input) catch { std.Malformed { .. } => { fail internal("$input isn't a path.") } }
+            let _ = ci.CiPosix.clonefile(from, to, 0) catch { std.os.Errno { code } => { fail broke("copying the code: errno $code") } }
+        }
+        // What the jobs before uploaded goes in, and all there is comes back.
+        if exists(carried) { ci.add_to_pack(input, "${e.dir}/pack", "artifacts.tar") catch { ci.Failed { why } => { fail broke(why) } } }
+        let one = job.clone()
+        one.input = move input
+        let back = "${e.dir}/pack/collected-$n.tar"
+        one.collected = back.clone()
+        one.legs = !u.legs.is_empty()
+        let w = ci.Workflow { folder: e.folder.clone(), secrets: e.secrets.clone(), job: u.id.clone(), file: u.file.clone(), matrices: u.legs.clone(), only: move text }
+        if u.mac {
+            if disk == "" {
+                let how = mac_setup(home, log, job.parent, stand_in)?
+                disk = ci.prepare_mac(how) catch { ci.Failed { why } => { fail broke("preparing the macOS machine: $why") } }
+            }
+            one.mac = disk.clone()
+            one.memory_mb = memory
+            one.cpus = std.num.min(mac_cpus(), 4u64)
+            ci.run_mac_job(mut one, w, u.label, e.name)
+        } else {
+            w.plan = ["${u.file}|${u.id}|${if u.legs.is_empty() { "" } else { u.legs[0].clone() }}"]
+            w.matrices = []
+            ci.run_workflows(mut one, w, e.name)
+        }
+        let _ = change(home, "UPDATE ci_runs SET status = 'running' WHERE id = ? AND status = 'preparing'", [num(r.id)])?
+        let outcome = ci.run(one) catch { ci.Failed { why } => { fail broke(why) } }
+        if exists(back) { std.sys.Fs.rename(back, carried) catch { std.sys.IoError { .. } => { fail internal("${e.dir} can't be written.") } } }
+        for line in outcome.refusals { ci_note(log, line) }
+        if outcome.more_refusals > 0 { ci_note(log, "and ${outcome.more_refusals} more refusals") }
+        // A job its `if:` skipped says nothing, and what needs it doesn't run either.
+        let state = state_of(planned, jobs_of(read_text("${e.dir}/events.jsonl")?, "", now_ms()), u.file, u.id)
+        if outcome.code != 0 { failed = outcome.code; not_passed.push(move at) }
+        else if shown != "" && state != "passed" { not_passed.push(move at) }
+    }
+    failed
+}
+
+/// The values of `key:value` legs, as a job's name shows them.
+fn leg_values(legs: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for l in legs {
+        let at = l.find(":") catch { std.NotFound { .. } => 0u64 }
+        out.push(l[at + 1..l.len()].clone())
+    }
+    std.text.join(out, ", ")
+}
+
+fn mac_cpus() -> u64 needs { Sys } { most(mac()).cpus.to_u64() }
+
+fn mac_setup(home: str, progress: i32, parent: i32, stand_in: str) -> ci.MacSetup needs { Sys, boxes.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Oops } {
+    let program = boxes.self_path() catch { boxes.Failed { why, .. } => { fail internal(why) } }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    if tmp.ends_with("/") { tmp = tmp[0..tmp.len() - 1].clone() }
+    ci.MacSetup {
+        dir: "$home/ci", old: old_mac_base(), program: program, tmp: move tmp, keep_free_mb: settings(home)?.keep_free_mb.to_u64()
+        progress: progress, json: true, stand_in: stand_in.clone(), parent: parent
+    }
+}
+
+/// `pulo ci setup --mac`: the macOS base, if there is none, and the disk jobs start from.
+fn prepare_mac_base(home: str, r: CiRow, parent: i32, stand_in: str)
+    needs { Sys, boxes.Sys, ci.CiPosix, vz.Vz, objc.BlockRuntime, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let dir = run_dir(home, r.id)
+    make_dirs(dir)?
+    let log = std.sys.Fs.open("$dir/log.jsonl", .CreateNew) catch { std.sys.IoError { .. } => { fail internal("$dir can't be written.") } }
+    defer std.os.close_quiet(move log)
+    let how = mac_setup(home, log.borrow().raw_fd(), parent, stand_in)?
+    let _ = ci.setup_mac(how) catch { ci.Failed { why } => { fail broke("preparing macOS: $why") } }
 }
 
 /// The disk jobs start from, made first if the Mac has none. Says how far it is in the run's log.

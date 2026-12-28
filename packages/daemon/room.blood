@@ -51,7 +51,10 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
         out.push(Holder { island: 0, project: 0, name: move name, mb: mb })
     }
     let runs = query(home, "SELECT id FROM ci_runs WHERE $BUSY", [])?
-    for i in 0..runs.len() { out.push(Holder { island: 0, project: 0, name: "CI run ${int_at(runs, i, 0)}", mb: CI_MB }) }
+    for i in 0..runs.len() {
+        let id = int_at(runs, i, 0)
+        out.push(Holder { island: 0, project: 0, name: "CI run $id", mb: run_mb(home, id)? })
+    }
     if warm_maker(home)? is .Some(_) { out.push(Holder { island: 0, project: 0, name: "a CI warm disk", mb: CI_MB }) }
     out
 }

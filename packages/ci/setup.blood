@@ -133,7 +133,10 @@ pub fn clean(dir: str) needs { CiPosix, std.sys.Fs } {
 fn sweep(dir: str) needs { CiPosix, std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree("$dir/setup")
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
-    for e in entries { if e.name.starts_with("base-") && e.name.contains(".ext4.part-") { remove("$dir/${e.name}") } }
+    for e in entries {
+        if e.name.starts_with("base-") && e.name.contains(".ext4.part-") { remove("$dir/${e.name}") }
+        if e.name.starts_with("mac-") && e.name.ends_with(".part") { let _ = try std.sys.Fs.remove_tree("$dir/${e.name}") }
+    }
 }
 
 /// The disk's path, made first if it isn't there. Says how large and how long before it downloads.
