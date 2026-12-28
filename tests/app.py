@@ -21,6 +21,8 @@ W.ENV.update(PULO_FIRST_PORT="45000")
 # As in apps/mac/view.blood.
 NEW, ADD, COPY_PATH, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TRUST, START_STOP, SIDEBAR, PALETTE = 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18
 SETTINGS, HOME, TAB_OVERVIEW, TAB_LOGS, TAB_STATS, DETAILS = 19, 20, 21, 22, 23, 24
+FIND_NEXT, FIND_BACK, LOG_COPY, FOLLOW, JUMP, PICK_LOG = 26, 27, 29, 31, 32, 34
+RESTART_SERVICE, ROW_APP, NEED_FIX, MORE = 4000, 6000, 8000, 999999
 OPEN_APP, COPY_SERVICE, STOP_PROGRAM, ROW_GO = 1000, 3000, 5000, 7000
 
 
@@ -144,17 +146,17 @@ def motion_story(app):
 
     app.motions()
     app.do("click %d" % TAB_LOGS)  # a real press and release
-    app.see("Log web:")
+    app.see("Log all:")
     said = app.motions()
     assert {"press", "release", "tab"} <= {k for k, _, _ in said}, said
     assert ("tab", 250, 0) in said, said
     time.sleep(0.6)
     app.do("menu %d" % TAB_OVERVIEW)
-    app.see(without=["Log web"])
+    app.see(without=["Log all:"])
     time.sleep(0.4)
     app.motions()
     app.do("key command-l")
-    app.see("Log web:")
+    app.see("Log all:")
     assert ("tab", 100, 0) in app.motions(), "⌘L must be quick"
     app.do("menu %d" % TAB_OVERVIEW)
     app.do("menu %d" % REMOVE)
@@ -176,6 +178,94 @@ def motion_story(app):
     print("        idle CPU: %.1f%%" % (share * 100), flush=True)
     assert share < 0.03, "idle CPU %.1f%%" % (share * 100)
     W.say("motions start when something changes, turn from where they are, and only fade with Reduce Motion")
+
+
+def pointer_story(app, url, path):
+    """With agent-1 ready on the window: every kind of button, a tab, a row, a result of the palette
+    and the menus behind More and the pop-up, each with the pointer."""
+    def said(command, start=""):
+        end = time.time() + 5
+        while True:
+            got = app.tell(command).strip()
+            if got.startswith(start) and got:
+                return got
+            assert time.time() < end, "%s said %r" % (command, got)
+            time.sleep(0.05)
+
+    app.do("activate")
+    app.do("sideclick This Mac")
+    app.see("This Mac  Pulo uses")
+    app.do("sideclick agent-1")
+    app.see("agent-1  notes · Ready")
+    app.do("click %d" % SIDEBAR)  # the sidebar's own button, then the header's
+    app.do("click %d" % SIDEBAR)
+    app.do("click %d" % NEW)
+    app.see("Sheet: New Workspace")
+    app.do("click 1")  # Cancel
+    app.see("Sheet: \n")
+    app.do("click %d" % PALETTE)
+    app.do("search this mac")
+    app.see("* This Mac")
+    app.do("resultclick 0")
+    app.see("Sheet: \n", "This Mac  Pulo uses")
+    app.do("sideclick agent-1")
+
+    app.do("menuclick %d 2" % MORE)  # the second line: Copy Path
+    assert said("clipboard", "/") == path
+    app.do("click %d" % COPY_SERVICE)
+    said("clipboard", "postgres://")
+    app.do("click %d" % DETAILS)
+    app.see("Details are open")
+    app.do("click %d" % DETAILS)
+    app.see(without=["Details are open"])
+
+    app.do("click %d" % TAB_LOGS)
+    app.see("Log all:", "Sources: ")
+    app.do("find listening")
+    first = said("found")
+    assert not first.startswith("0 "), first
+    app.do("click %d" % FIND_BACK)
+    app.do("click %d" % FIND_NEXT)
+    assert said("found") == first
+    app.do("click %d" % LOG_COPY)
+    assert "listening on port" in said("clipboard")
+    app.do("click %d" % FOLLOW)
+    said("following", "false")
+    app.do("click %d" % JUMP)
+    said("following", "true")
+    app.do("menuclick %d 1" % PICK_LOG)  # the first source after All
+    app.see("Log ", without=["Log all:"])
+    app.do("log 0")
+    app.do("click %d" % TAB_STATS)
+    app.see("CPU, ")
+    app.do("click %d" % TAB_OVERVIEW)
+    app.see(without=["Log "])
+
+    app.do("click %d" % RESTART_SERVICE)  # a row's button
+    app.see("Restarting")
+    app.see("notes · Ready", without=["Restarting"])
+    app.do("click %d" % START_STOP)  # Stop, in the header
+    app.see("notes · Stopped")
+    app.do("click %d" % START)  # Start, on the page's card
+    app.see("notes · Ready")
+    app.do("menu %d" % RESTART)
+    app.see("Sheet: Restart")
+    app.do("click 0")  # a dialog's filled button
+    app.see("Restarting")
+    app.see("notes · Ready", without=["Restarting"])
+
+    app.do("menu %d" % HOME)
+    app.see("Everything is running.")
+    app.do("click %d" % ROW_GO)  # Open, on Home
+    app.see("agent-1  notes · Ready")
+    W.psql(url, "drop table notes")
+    app.do("menu %d" % HOME)
+    app.see("needs you.")
+    app.do("click %d" % NEED_FIX)  # the fix, on Home
+    app.see("Everything is running.", seconds=30)
+    app.do("sideclick agent-1")
+    app.see("agent-1  notes · Ready")
+    W.say("every kind of button works under the pointer, as do tabs, rows, results and menus")
 
 
 def palette_story(app):
@@ -226,11 +316,11 @@ def palette_story(app):
     app.do("search logs")
     app.see("* Logs")
     app.do("result 0")
-    app.see(closed, "Log web:")
+    app.see(closed, "Log all:")
     app.do("menu %d" % PALETTE)
     app.do("search overview")
     app.do("key return")
-    app.see(closed, without=["Log web"])
+    app.see(closed, without=["Log all:"])
 
     app.do("menu %d" % PALETTE)
     app.do("search remove")
@@ -257,12 +347,12 @@ def story():
     W.say("opened with nothing running; the app started the daemon by itself")
 
     app.cannot("toolbar %d" % NEW)
-    app.do("menu %d" % ADD)
+    app.do("click %d" % ADD)  # the first step's button
     app.do("folder " + W.REPO)
     app.see("haven't been approved", "setup: npm ci", "app web: node server.js", "Can: trust")
     app.shot("not-approved")
     app.cannot("toolbar %d" % NEW)
-    app.do("press %d" % TRUST)
+    app.do("click %d" % TRUST)
     app.see("No workspaces in notes yet.", "Can: create")
     if SHOTS:
         app.do("activate")
@@ -302,7 +392,7 @@ def story():
     assert W.psql(url, "select count(*) from notes").strip() == "220000"
 
     app.do("tab %d" % TAB_LOGS)
-    app.see("Log web:\n", "listening on port")
+    app.see("Log all:", "Sources: ")
     assert "listening on port" in app.tell("logtext")
     W.pulo("run", "agent-1", "--", "echo", "hello from an agent")
     app.see("run-", "hello from an agent")
@@ -313,10 +403,17 @@ def story():
     app.shot("sidebar-hidden")
     app.do("toolbar %d" % SIDEBAR)  # the header's button, there while the sidebar is away
     app.cannot("toolbar %d" % OPEN_APP)
-    app.do("log 3")
-    app.see("Log run-", "\nhello from an agent")
+    sources = next(l for l in app.see("Sources: ", " run-").splitlines() if l.startswith("Sources: ")).split()[1:]
+    run = next(name for name in sources if name.startswith("run-"))
+    app.do("log %d" % (1 + sources.index(run)))
+    app.see("Log %s: " % run)
+    end = time.time() + 5
+    while "hello from an agent" not in app.tell("logtext"):
+        assert time.time() < end, app.tell("logtext")
+        time.sleep(0.1)
+    app.do("log 0")
     app.do("tab %d" % TAB_OVERVIEW)
-    app.see(without=["Log web", "Log run-"])
+    app.see(without=["Log "])
     app.do("press %d" % DETAILS)
     app.see("Details are open")
     app.do("press %d" % DETAILS)
@@ -380,7 +477,7 @@ def story():
     app.shot("home-measured")
     app.do("row agent-1")
     app.do("tab %d" % TAB_STATS)
-    app.see("  web  app  ", "  db  service  ", "% CPU")
+    app.see("  web  app  ", "  db  service  ", "% CPU", "CPU, ", "Memory, ")
     app.shot("stats")
     app.do("menu %d" % SETTINGS)
     app.see("Memory for all workspaces: ", " GB", "Stop idle workspaces after: ")
@@ -388,6 +485,7 @@ def story():
     app.do("row agent-1")
     app.see("agent-1  notes · Ready")
     W.say("Home, Stats and Settings show what the daemon measures and keeps")
+    pointer_story(app, url, w["path"])
 
     app.do("menu %d" % NEW)
     app.do("type 1 agent-1")
@@ -401,9 +499,9 @@ def story():
     app.do("row agent-1")
     app.shot("small")
     app.do("tab %d" % TAB_LOGS)
-    app.see("Log web:")
+    app.see("Log all:")
     app.do("tab %d" % TAB_OVERVIEW)
-    app.see(without=["Log web"])
+    app.see(without=["Log all:"])
     app.do("size 960 640")
     app.do("row This Mac")
     app.do("row agent-1")
@@ -464,7 +562,9 @@ def story():
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     app.motions()
-    app.do("answer 0")
+    app.do("activate")  # a window behind takes the first click to come forward
+    time.sleep(0.5)
+    app.do("click 0")  # Remove, in red
     app.see("No workspaces in notes yet.", ">1 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)

@@ -1,5 +1,5 @@
 /// What frames the content: the top of the sidebar, the header, a page's title over something
-/// that is not a form, and the head of the drawer.
+/// that is not a form, and tabs.
 namespace appkit
 
 fn row_of(spacing: f64) -> Obj needs { Raw } {
@@ -139,7 +139,7 @@ pub fn App.header(a: App) -> Header needs { Ui } {
         let actions = row_of(8.0)
         let more = new_button(a.me, "ghost")
         label_button(more, "More", "", "More actions")
-        Cocoa.set_tag(more, -1)
+        Cocoa.set_tag(more, MORE)
         Cocoa.set_action(more, sel(c"more:"))
         Cocoa.set_hidden(more, true)
         hang(actions, c"more", more)
@@ -177,12 +177,15 @@ fn say_in(box: Obj, key: std.ffi.CStr, text: str) needs { Raw } {
     Cocoa.set_hidden(field, text.is_empty())
 }
 
+/// The More button's tag, which no button of a caller's has.
+const MORE: i64 = 999_999
+
 /// Puts `buttons` in a row of the header. A button once made is kept and used again.
 fn fill_buttons(h: Header, row: Obj, buttons: Vec<Button>) needs { Raw } {
     let made = hung(h.box, c"made") ?? new_dict()
     let wanted: Vec<Obj> = []
-    // The button that holds what there is no room for stands before the rest.
-    if hung(row, c"more") is .Some(more) { wanted.push(more) }
+    // More is the last of the quiet buttons: it stands before the first that isn't one.
+    let more = hung(row, c"more")
     for b in buttons {
         let look = if b.primary { "primary" } else if b.minor || b.title.is_empty() { "ghost" } else { "secondary" }
         let key = ns("${b.id} $look ${b.title} ${b.symbol} ${b.menu_only}")
@@ -204,8 +207,10 @@ fn fill_buttons(h: Header, row: Obj, buttons: Vec<Button>) needs { Raw } {
             Cocoa.set_tooltip(button, ns(spoken))
         }
         enable(button, b.enabled)
+        if !b.minor && !b.menu_only && more is .Some(v) { wanted.push(v); more = .None }
         wanted.push(button)
     }
+    if more is .Some(v) { wanted.push(v) }
     let shown = Cocoa.arranged(row)
     let as_before = Cocoa.count(shown) == wanted.len()
     if as_before { for i in 0..wanted.len() { if !same(Cocoa.at(shown, i), wanted[i]) { as_before = false } } }
@@ -396,35 +401,6 @@ fn page_title(text: str) -> Obj needs { Raw } {
 fn put_title(field: Obj, text: str) needs { Raw } {
     if read(Cocoa.string_value(field)) == text { return }
     Cocoa.set_attributed_value(field, styled(text, font(.Semibold, 22.0), solid(TEXT), -0.4, 0))
-}
-
-/// A log on its darker ground, under a head with a name and the pop-up that picks.
-pub fn App.log_pane(_a: App, title: str, pick: Popup, body: LogView) -> View needs { Ui } {
-    objc.with_autorelease_pool() {
-        let box = keep(plain_view())
-        surface(box, solid(DRAWER), 0.0)
-        let row = row_of(8.0)
-        Cocoa.add_subview(box, row)
-        pin(Cocoa.leading(row), Cocoa.leading(box), 16.0)
-        pin(Cocoa.trailing(row), Cocoa.trailing(box), -10.0)
-        pin(Cocoa.top(row), Cocoa.top(box), 6.0)
-        pin_size(Cocoa.height(row), BUTTON)
-        Cocoa.add_arranged(row, caption(title, .Medium, 12.0, SECONDARY))
-        manual(pick.button)
-        Cocoa.set_resistance(pick.button, 260.0, 0)
-        Cocoa.add_arranged(row, pick.button)
-        Cocoa.add_arranged(row, slack())
-        let line = hairline(false)
-        Cocoa.add_subview(box, line)
-        span(line, box)
-        pin(Cocoa.top(line), Cocoa.bottom(row), 6.0)
-        manual(body.scroll)
-        Cocoa.add_subview(box, body.scroll)
-        span(body.scroll, box)
-        pin(Cocoa.top(body.scroll), Cocoa.bottom(line), 0.0)
-        pin(Cocoa.bottom(body.scroll), Cocoa.bottom(box), 0.0)
-        View { o: box }
-    }
 }
 
 /// Content that comes in, as a new page's parts do.

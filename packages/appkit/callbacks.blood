@@ -151,13 +151,27 @@ fn register() needs { Raw } {
 }
 
 @c_fn("appkit_typed") pub fn on_typed(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
-    provide { Cocoa, objc.Runtime } { emit(me, "typed", 0, 0, [read(Cocoa.string_value(notification_object(note)))]) }
+    provide { Cocoa, objc.Runtime } {
+        let field = notification_object(note)
+        emit(me, "typed", Cocoa.tag(field), 0, [read(Cocoa.string_value(field))])
+    }
 }
 
-/// The keys the palette's field leaves to the list.
-@c_fn("appkit_command") pub fn on_command(me: Obj, _cmd: objc.ObjcSel, _field: Obj, _editor: Obj, action: objc.ObjcSel) -> bool {
+/// The keys the palette's field leaves to the list, and a search field to the text.
+@c_fn("appkit_command") pub fn on_command(me: Obj, _cmd: objc.ObjcSel, field: Obj, _editor: Obj, action: objc.ObjcSel) -> bool {
     provide { Cocoa, objc.Runtime } {
-        match read(Cocoa.selector_name(action)) {
+        let name = read(Cocoa.selector_name(action))
+        if Cocoa.tag(field) != 0 {
+            let shift = Cocoa.current_event(Cocoa.shared_app(Cocoa.app_class())) is .Some(e) && Cocoa.modifiers(e) & 131072 != 0
+            let id = match name {
+                "insertNewline:" => number(hung_str(field, if shift { c"back" } else { c"next" }))
+                "cancelOperation:" => number(hung_str(field, c"close"))
+                _ => { return false }
+            }
+            emit(me, "command", id, 0, [])
+            return true
+        }
+        match name {
             "moveUp:" => emit(me, "moved", -1, 0, [])
             "moveDown:" => emit(me, "moved", 1, 0, [])
             "insertNewline:" => emit(me, "picked", PALETTE_LIST, -1, [])

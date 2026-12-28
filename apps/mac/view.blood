@@ -28,6 +28,16 @@ const TAB_OVERVIEW: i64 = 21
 const TAB_LOGS: i64 = 22
 const TAB_STATS: i64 = 23
 const DETAILS: i64 = 24
+// The Logs tab's.
+const FIND: i64 = 25
+const FIND_NEXT: i64 = 26
+const FIND_BACK: i64 = 27
+const FIND_CLOSE: i64 = 28
+const LOG_COPY: i64 = 29
+const LOG_REVEAL: i64 = 30
+const FOLLOW: i64 = 31
+const JUMP: i64 = 32
+const FIND_FIELD: i64 = 33
 const OPEN_APP: i64 = 1000
 const RESTART_APP: i64 = 2000
 const COPY_SERVICE: i64 = 3000
@@ -41,7 +51,7 @@ const NEED_GO: i64 = 9000
 
 const SIDE: i64 = 1
 const PORTS: i64 = 2
-const PICK_LOG: i64 = 3
+const PICK_LOG: i64 = 34
 
 /// What the open sheet is for.
 enum Sheet {
@@ -75,7 +85,13 @@ struct Ui {
     log: appkit.LogView
     pick: appkit.Popup
     /// The log under its head, on the Logs tab.
-    pane: appkit.View
+    pane: appkit.LogPane
+    /// Which of the log's lines are in it, what is searched for and whether it follows.
+    drawn: (u64, u64)
+    find: str = ""
+    following: bool = true
+    /// The search field is to have the keyboard once the tab shows.
+    search_next: bool = false
     palette: appkit.Palette
     /// What the palette's field holds, what matches it, and which of those is selected.
     query: str = ""
@@ -100,6 +116,11 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     let app = appkit.App.new("Pulo", dock: !testing, pasteboard: if testing { "pulo-test" } else { "" }, quits: true)
     app.set_menu([
         appkit.Menu { title: "File", items: [item(NEW, "New Workspace…", "n"), item(ADD, "Add Project…", "o")] }
+        appkit.Menu { title: "Edit", items: [
+            item(FIND, "Find in Logs…", "f")
+            item(FIND_NEXT, "Find Next", "g")
+            appkit.MenuItem { id: FIND_BACK, title: "Find Previous", key: "g", shift: true }
+        ] }
         appkit.Menu { title: "Workspace", items: [
             item(OPEN, "Open App", "return")
             item(REVEAL, "Show in Finder", "")
@@ -158,8 +179,15 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     window.set_header(header.view())
     window.set_tabs(tabs.view())
     window.set_content(form.view())
-    let pane = app.log_pane("Source", pick, log)
-    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, form: form, titled: titled, table: table, log: log, pick: pick, pane: pane, palette: palette, shown: blank(.Starting), testing: testing }
+    let pane = app.log_pane(pick, log, appkit.Search { field: FIND_FIELD, next: FIND_NEXT, back: FIND_BACK, close: FIND_CLOSE, placeholder: "Search" },
+        appkit.Button { id: FIND_BACK, symbol: "chevron.up", label: "Previous match" }, appkit.Button { id: FIND_NEXT, symbol: "chevron.down", label: "Next match" },
+        [
+            appkit.Button { id: FOLLOW, title: "Follow", label: "Follow new lines" }
+            appkit.Button { id: LOG_COPY, title: "Copy", label: "Copy the lines shown" }
+            appkit.Button { id: LOG_REVEAL, symbol: "folder", label: "Open in Finder" }
+        ], appkit.Button { id: JUMP, title: "Jump to newest" })
+    pane.set_button(FOLLOW, "Follow", "checkmark", true)
+    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, form: form, titled: titled, table: table, log: log, pick: pick, pane: pane, palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0) }
     // The blank screen is what a new window shows, but for what can be pressed.
     set_enabled(ui, ui.shown.can)
     draw_header(ui, ui.shown)
@@ -167,7 +195,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
 }
 
 fn set_enabled(ui: Ui, can: Can) needs { appkit.Ui } {
-    for id in [NEW, OPEN, REVEAL, COPY_PATH, COPY_URL, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TAB_OVERVIEW, TAB_LOGS, TAB_STATS] { ui.app.set_menu_enabled(id, command_can(can, id)) }
+    for id in [NEW, OPEN, REVEAL, COPY_PATH, COPY_URL, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TAB_OVERVIEW, TAB_LOGS, TAB_STATS, FIND, FIND_NEXT, FIND_BACK] { ui.app.set_menu_enabled(id, command_can(can, id)) }
     ui.brand.set_enabled(NEW, can.create)
 }
 
@@ -409,10 +437,11 @@ fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
         let rows: Vec<appkit.FormItem> = []
         for i in 0..s.apps.len() {
             let a = s.apps[i].clone()
-            let buttons: Vec<appkit.Button> = []
-            if a.status == "ready" || a.status == "unhealthy" { buttons.push(button(OPEN_APP + i.to_i64(), "Open", false)) }
-            if can.restart { buttons.push(appkit.Button { id: RESTART_APP + i.to_i64(), symbol: "arrow.clockwise", label: "Restart" }) }
-            rows.push(thing(a, address(a.value), move buttons))
+            // Two places in every row, so that the figures of apps and services line up.
+            rows.push(thing(a, address(a.value), [
+                appkit.Button { id: OPEN_APP + i.to_i64(), symbol: "arrow.up.right.square", label: "Open", enabled: a.status == "ready" || a.status == "unhealthy" }
+                appkit.Button { id: RESTART_APP + i.to_i64(), symbol: "arrow.clockwise", label: "Restart", enabled: can.restart }
+            ]))
         }
         out.push(.Heading { text: "Apps" })
         out.push(.Card(move rows))
@@ -421,10 +450,10 @@ fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
         let rows: Vec<appkit.FormItem> = []
         for i in 0..s.services.len() {
             let x = s.services[i].clone()
-            let buttons: Vec<appkit.Button> = []
-            if can.copy_url { buttons.push(appkit.Button { id: COPY_SERVICE + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string" }) }
-            if can.restart { buttons.push(appkit.Button { id: RESTART_SERVICE + i.to_i64(), symbol: "arrow.clockwise", label: "Restart" }) }
-            rows.push(thing(x, x.value, move buttons))
+            rows.push(thing(x, x.value, [
+                appkit.Button { id: COPY_SERVICE + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string", enabled: can.copy_url }
+                appkit.Button { id: RESTART_SERVICE + i.to_i64(), symbol: "arrow.clockwise", label: "Restart", enabled: can.restart }
+            ]))
         }
         out.push(.Heading { text: "Services" })
         out.push(.Card(move rows))
@@ -469,27 +498,40 @@ fn pair(s: Screen, name: str, value: str) -> appkit.FormItem {
 
 fn stats_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     said(s, mut out)
-    if s.usage.is_empty() {
-        let running = s.status == "ready" || s.status == "degraded"
-        out.push(.Paragraph { text: if running { "Collecting…" } else { "Nothing of it is running, so there is nothing to measure." } })
-    } else {
+    let .Some(x) = s.measured else { return }
+    if s.status != "ready" && s.status != "degraded" {
+        out.push(.Paragraph { text: "Nothing of it is running, so there is nothing to measure." })
+        return
+    }
+    out.push(.Card([chart("CPU", x.cpu), chart("Memory", x.memory)]))
+    if !x.parts.is_empty() {
         let rows: Vec<appkit.FormItem> = []
-        for x in s.usage {
-            let symbol = match x.value { "service" => "cylinder", "program" => "terminal", _ => "app" }
+        for part in x.parts {
+            let symbol = match part.kind { "service" => "cylinder", "program" => "terminal", _ => "app" }
             rows.push(.Cells(appkit.Listing {
-                symbol: symbol.clone(), tint: .Quiet, spoken: capital(x.value)
+                symbol: symbol.clone(), tint: .Quiet, spoken: capital(part.kind)
                 cells: [
-                    appkit.Cell { text: x.name.clone(), detail: capital(x.value), width: 180.0 }
-                    appkit.Cell { text: "${x.cpu} CPU", width: 80.0 }
-                    appkit.Cell { text: x.memory.clone(), width: 80.0 }
-                    appkit.Cell { text: x.limit.clone(), width: 100.0 }
+                    appkit.Cell { text: part.name.clone(), detail: capital(part.kind), width: 112.0 }
+                    appkit.Cell { text: "CPU of ${part.name} over the last 5 minutes", line: true, points: points(part.points), top: part.top, width: 160.0 }
+                    appkit.Cell { text: "${part.cpu} CPU", detail: part.memory.clone(), width: 72.0, keeps: true }
+                    appkit.Cell { text: part.limit.clone(), width: 78.0, keeps: true }
                 ]
             }))
         }
-        out.push(.Heading { text: "Used now" })
+        out.push(.Heading { text: "Each part" })
         out.push(.Card(move rows))
     }
     out.push(.Paragraph { text: "Limits cover databases and services. Apps run directly on your Mac." })
+}
+
+fn points(of: Vec<(i64, i64)>) -> Vec<appkit.Point> {
+    let out: Vec<appkit.Point> = []
+    for (x, y) in of { out.push(appkit.Point { x: x, y: y }) }
+    out
+}
+
+fn chart(label: str, x: Series) -> appkit.FormItem {
+    .Chart(appkit.Chart { label: label.clone(), value: x.now.clone(), points: points(x.points), top: x.top, limit: x.limit, limit_word: x.limit_word.clone(), spoken: x.spoken.clone() })
 }
 
 fn settings_page(s: Screen, mut out: Vec<appkit.FormItem>) {
@@ -588,8 +630,6 @@ fn draw_header(ui: Ui, s: Screen) needs { appkit.Ui } {
 /// Shows `s`, changing only what differs, so that selections, scrolling and focus stay put.
 fn page_of(s: Screen) -> (Page, Tab) { (if s.selected < 0 { Page.Nothing } else { s.rows[s.selected.to_u64()].page }, s.tab) }
 
-fn log_words(s: Screen) -> str { if s.logs.is_empty() { "No logs yet." } else { s.log_text.clone() } }
-
 fn tab_id(tab: Tab) -> i64 { match tab { .Overview => TAB_OVERVIEW, .Logs => TAB_LOGS, .Stats => TAB_STATS } }
 
 fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
@@ -612,21 +652,69 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     let swapped = content != ui.content
     if swapped {
         ui.content = content
-        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane, .Form => ui.form.view() })
+        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane.view(), .Form => ui.form.view() })
     }
     if content == .Table { ui.titled.set(s.title, s.subtitle) }
     if s.ports != old.ports { ui.table.set_rows(s.ports.view_of()) }
     if content == .Form { if turned { ui.form.turn(page(s).view_of()) } else { ui.form.set(page(s).view_of()) } }
-    if s.logs != old.logs || s.log_name != old.log_name {
-        ui.pick.set(s.logs.view_of(), s.logs.find_index { n => n == s.log_name } ?? 0)
+    if content == .Logs && (swapped || turned || s.logs != old.logs || s.log_name != old.log_name || s.log_count != old.log_count || s.log_loaded != old.log_loaded) {
+        let names: Vec<str> = ["All sources"]
+        for name in s.logs { names.push(name.clone()) }
+        let chosen = names.find_index { n => n == s.log_name } ?? 0
+        ui.pick.set(names.view_of(), chosen)
+        ui.pane.set_button(LOG_COPY, "Copy", "", s.log_count > 0)
+        ui.pane.set_button(LOG_REVEAL, "", "folder", !s.logs.is_empty())
+        ui.pane.say(if s.log_count > 0 { "" }
+            else if !s.log_loaded { "Reading…" }
+            else if s.log_name == "" { "No logs yet." }
+            else { "Nothing from ${s.log_name} yet." })
     }
-    if content == .Logs && (swapped || log_words(s) != log_words(old)) { ui.log.set(log_words(s)) }
     // Once its rows are in.
     if content == .Table && turned { ui.titled.turn() }
-    if content == .Logs && turned { ui.pane.turn() }
+    if content == .Logs && turned { ui.pane.view().turn() }
     ui.shown = move s
     // What can be done may have changed under the palette.
     if ui.sheet is .Some(.Palette) { list_found(mut ui, false) }
+}
+
+/// Puts the log's new lines in, and keeps what says whether it follows right. Often.
+fn tend_log(mut ui: Ui, m: Model) needs { appkit.Ui } {
+    if ui.content != .Logs { return }
+    if ui.search_next {
+        ui.search_next = false
+        ui.window.focus_search(ui.pane)
+    }
+    let now = log_state(m)
+    if now != ui.drawn {
+        if now.0 != ui.drawn.0 {
+            ui.log.clear()
+            ui.drawn = (now.0, 0)
+        }
+        let lines: Vec<appkit.LogLine> = []
+        for r in log_after(m, ui.drawn.1) {
+            lines.push(appkit.LogLine { time: clock(r.at_ms, m.zone), source: r.source.clone(), text: r.text.clone(), error: r.error })
+        }
+        ui.log.add(lines.view_of(), ui.shown.log_count)
+        ui.drawn = now
+        if ui.find != "" { show_count(ui) }
+    }
+    let following = ui.log.tend()
+    if following != ui.following {
+        ui.following = following
+        ui.pane.set_following(following)
+        ui.pane.set_button(FOLLOW, "Follow", if following { "checkmark" } else { "" }, true)
+    }
+}
+
+fn show_count(ui: Ui) needs { appkit.Ui } {
+    let (at, all) = ui.log.found()
+    ui.pane.set_count(if ui.find == "" { "" } else if all == 0 { "No match" } else { "$at of $all" })
+}
+
+fn search_for(mut ui: Ui, text: str) needs { appkit.Ui } {
+    ui.find = text.clone()
+    ui.log.find(text)
+    show_count(ui)
 }
 
 /// The palette's results for what it holds now. With `fresh` the first is selected; otherwise the
@@ -835,6 +923,20 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         RESET_CODE => .Some(.Reset { code: true })
         REMOVE => .Some(.Remove)
         LOGS => .Some(.Tab { tab: .Logs })
+        FIND => {
+            ui.search_next = true
+            if s.tab == .Logs { .None } else { .Some(.Tab { tab: .Logs }) }
+        }
+        FIND_NEXT => { ui.log.step(1); show_count(ui); .None }
+        FIND_BACK => { ui.log.step(-1); show_count(ui); .None }
+        FIND_CLOSE => { ui.pane.clear_search(); search_for(mut ui, ""); .None }
+        LOG_COPY => .Some(.CopyLog)
+        LOG_REVEAL => .Some(.RevealLog)
+        FOLLOW => {
+            if ui.following { ui.log.stop_following() } else { ui.log.follow_newest() }
+            .None
+        }
+        JUMP => { ui.log.follow_newest(); .None }
         TAB_OVERVIEW => .Some(.Tab { tab: .Overview })
         TAB_LOGS => .Some(.Tab { tab: .Logs })
         TAB_STATS => .Some(.Tab { tab: .Stats })
@@ -856,8 +958,9 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
 fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
     match e {
         .Command { id } => command(mut ui, id)
-        .Typed { text } => {
-            if ui.sheet is .Some(.Palette) {
+        .Typed { field, text } => {
+            if field == FIND_FIELD { search_for(mut ui, text) }
+            else if ui.sheet is .Some(.Palette) {
                 ui.query = text.clone()
                 list_found(mut ui, true)
             }
@@ -874,7 +977,8 @@ fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
         .Picked { row } => run_found(mut ui, row)
         .Dismissed => { close_palette(mut ui); .None }
         .Selected { table, row } => if table == SIDE { .Some(.Pick { row: row.to_i64() }) } else { .None }
-        .Chosen { index, .. } => if index < ui.shown.logs.len() { .Some(.PickLog { name: ui.shown.logs[index].clone() }) } else { .None }
+        // The first name stands for every source.
+        .Chosen { index, .. } => if index == 0 { .Some(.PickLog { name: "" }) } else if index <= ui.shown.logs.len() { .Some(.PickLog { name: ui.shown.logs[index - 1].clone() }) } else { .None }
         .Answered { sheet, button, texts } => if sheet == ui.sheet_id { answer(mut ui, button, texts) } else { .None }
         _ => .None
     }

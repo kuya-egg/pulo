@@ -4,7 +4,7 @@ namespace pulo_mac
 
 const POLL_NS: u64 = 1_000_000_000
 const BUSY_POLL_NS: u64 = 250_000_000
-const LOG_POLL_NS: u64 = 1_000_000_000
+const LOG_POLL_NS: u64 = 500_000_000
 const PORTS_POLL_NS: u64 = 2_000_000_000
 const DISK_POLL_NS: u64 = 30_000_000_000
 const STATS_POLL_NS: u64 = 2_000_000_000
@@ -14,7 +14,13 @@ const RATE_MS: i64 = 15_000
 /// How long a daemon may take to answer after being started before we say it can't be reached,
 /// and how long between attempts to start it.
 const DAEMON_NS: u64 = 10_000_000_000
-const LOG_LINES: u64 = 200
+/// The most of one answer, and the most lines kept.
+const LOG_LINES: u64 = 500
+const LOG_KEPT: u64 = 2000
+/// After this long without looking, the log is read from its end again instead of caught up.
+const LOG_STALE_NS: u64 = 10_000_000_000
+/// How long a chart goes back.
+const HISTORY_MS: i64 = 300_000
 
 // What the screen is made of.
 
@@ -34,6 +40,43 @@ const LOG_LINES: u64 = 200
 @derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "" }
 /// A workspace's line on Home.
 @derive(Eq) pub struct HomeRow { pub id: i64, pub name: str, pub project: str, pub status: str, pub url: str, pub cpu: str, pub memory: str, pub open: bool }
+/// A line of the log. `at_ms` is 0 when its time isn't known.
+@derive(Eq) pub struct LogRow { pub seq: u64, pub source: str, pub at_ms: i64, pub text: str, pub error: bool }
+/// A line over the last five minutes, its present number beside it.
+@derive(Eq) pub struct Series {
+    pub now: str
+    pub points: Vec<(i64, i64)>
+    pub top: i64
+    pub limit: i64 = -1
+    pub limit_word: str = ""
+    pub spoken: str
+}
+/// An app, service or program on the Stats tab.
+@derive(Eq) pub struct PartLine { pub name: str, pub kind: str, pub cpu: str, pub memory: str, pub limit: str, pub points: Vec<(i64, i64)>, pub top: i64 }
+@derive(Eq) pub struct Measured { pub cpu: Series, pub memory: Series, pub parts: Vec<PartLine> }
+/// A workspace named on a card, by number.
+@derive(Eq) pub struct Named { pub id: i64, pub name: str }
+/// A start the daemon refused for want of room: what it said, and what could be stopped.
+@derive(Eq) pub struct Room { pub message: str, pub hint: str, pub stop: Vec<Named> }
+/// The Settings page. Memory and disk in MB.
+@derive(Eq) pub struct Prefs {
+    pub memory: i64
+    pub cpus: i64
+    pub keep: i64
+    pub idle: i64
+    pub usual_memory: i64
+    pub usual_cpus: i64
+    pub usual_keep: i64
+    pub usual_idle: i64
+    pub most_memory: i64
+    pub most_cpus: i64
+    /// What running workspaces have been given now, -1 when unknown.
+    pub used: i64
+    /// The setting that was last saved, "" for none.
+    pub saved: str
+    /// Running workspaces that are over the new limits.
+    pub over: Vec<Named>
+}
 @derive(Eq) pub struct Home {
     pub headline: str
     pub hint: str
@@ -83,16 +126,24 @@ const LOG_LINES: u64 = 200
     pub steps_title: str
     /// On the Mac page: port, program, pid, project, workspace, address.
     pub ports: Vec<Vec<str>>
+    /// The sources of the log, and the one shown; "" for all of them.
     pub logs: Vec<str>
     pub log_name: str
-    pub log_text: str
+    /// How many lines are shown, and whether any answer has come yet.
+    pub log_count: u64
+    pub log_loaded: bool
     pub tab: Tab
     /// Whether a workspace's details are open.
     pub details: bool
     pub home: Option<Home>
-    /// The Stats tab's lines.
-    pub usage: Vec<Item>
-    pub settings: Vec<(str, str)>
+    /// The Stats tab's charts and lines.
+    pub measured: Option<Measured>
+    pub prefs: Option<Prefs>
+    pub room: Option<Room>
+    /// This Mac: what the table is narrowed to, and how many lines that leaves out.
+    pub filter: str
+    pub only_ours: bool
+    pub hidden: u64
     pub can: Can
 }
 /// What the person did.
@@ -105,7 +156,25 @@ pub enum Ask {
     /// The main app of a workspace that need not be the selected one.
     OpenApp { id: i64 }
     Fix { page: Page, fix: Fix, what: str }
+    /// "" shows every source.
     PickLog { name: str }
+    CopyLog
+    /// Shows a log's file in the Finder.
+    RevealLog
+    /// A setting while it is being dragged, and once it is chosen. `name` is the daemon's.
+    Draft { name: str, value: i64 }
+    Change { name: str, value: i64 }
+    /// What was typed in a setting's field, in GB.
+    Typed { name: str, text: str }
+    Usual { name: str }
+    StopWorkspace { id: i64 }
+    /// Stops it and starts it again, so that new limits apply.
+    RestartWorkspace { id: i64 }
+    /// The refused start once more, or the card about it put away.
+    Again
+    Dismiss
+    Filter { text: str }
+    OnlyOurs { on: bool }
     /// `app` "" opens the main one.
     Open { app: str }
     CopyPath
@@ -147,7 +216,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save }
 
 struct Flight {
     id: u64
@@ -168,6 +237,9 @@ struct Flight {
     /// An overview asked for before something changed, so not to be believed.
     stale: bool = false
 }
+
+/// A request that found no room, kept to be sent again.
+struct Refusal { message: str, hint: str, call: Call, target: str, body: str, ws: i64, project: i64, name: str }
 
 pub struct Model {
     link: Link = .Starting
@@ -194,15 +266,35 @@ pub struct Model {
     asked_disk: Option<u64> = .None
     asked_stats: Option<u64> = .None
     asked_settings: Option<u64> = .None
-    /// The last two looks at what is used.
-    stats: Option<client.Stats> = .None
-    before: Option<client.Stats> = .None
+    /// The looks at what is used of the last five minutes, oldest first, and whether the latest
+    /// request was answered.
+    history: Vec<client.Stats> = []
+    stats_known: bool = false
     settings: Option<client.Settings> = .None
-    log_name: str = ""
-    /// Whose text `log_text` is.
-    log_of: i64 = 0
-    log_from: str = ""
-    log_text: str = ""
+    /// A setting that is shown before the daemon has it.
+    draft: Option<(str, i64)> = .None
+    saved: str = ""
+    over: Vec<str> = []
+    refusal: Option<Refusal> = .None
+    /// Workspaces to start as soon as they have stopped.
+    restarting: Vec<i64> = []
+    filter: str = ""
+    only_ours: bool = false
+    /// The log of one workspace: what is kept of it, where to go on from and what is picked.
+    log_ws: i64 = 0
+    log_rows: Vec<LogRow> = []
+    log_seq: u64 = 0
+    log_after: str = ""
+    log_sources: Vec<str> = []
+    log_source: str = ""
+    /// The picked source had nothing among the last lines of all, so its own log is read.
+    log_own: bool = false
+    /// Changes when the lines shown are not those of before with more at the end.
+    log_gen: u64 = 1
+    log_heard: Option<u64> = .None
+    log_loaded: bool = false
+    /// Seconds ahead of UTC.
+    zone: i64 = 0
     ports: Vec<client.PortInfo> = []
     ports_known: bool = false
     disk: Option<client.Disk> = .None
@@ -211,6 +303,9 @@ pub struct Model {
 }
 
 pub fn new() -> Model { Model {} }
+
+/// How far the Mac's clock is ahead of UTC.
+pub fn zone(mut m: Model, seconds: i64) { m.zone = seconds }
 
 /// Whether the window can be seen.
 pub fn visible(mut m: Model, visible: bool) { m.visible = visible }
@@ -283,16 +378,110 @@ fn log_names(m: Model, w: client.Workspace) -> Vec<str> {
     out
 }
 
-/// The log to read: the one picked, or the one that most likely says what is wrong.
-fn log_choice(m: Model, w: client.Workspace) -> str {
-    let names = log_names(m, w)
-    if names.contains(m.log_name) { return m.log_name.clone() }
-    if w.operation is .Some(op) && op.status == "failed" {
-        for s in op.steps { if s.status == "failed" && names.contains(s.name) { return s.name.clone() } }
+/// Empties the log, to be read again. The picked source stays with its workspace.
+fn reset_log(mut m: Model, ws: i64) {
+    if m.log_ws != ws { m.log_source = "" }
+    m.log_ws = ws
+    m.log_rows = []
+    m.log_after = ""
+    m.log_sources = []
+    m.log_own = false
+    m.log_heard = .None
+    m.log_loaded = false
+    m.log_gen += 1
+    m.asked_logs = .None
+}
+
+/// Whether a line reads like something went wrong.
+fn looks_wrong(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text.clone())
+    if low.contains("0 errors") || low.contains("no errors") { return false }
+    for word in ["error", "exception", "panic", "fatal", "failed", "traceback"] { if low.contains(word) { return true } }
+    false
+}
+
+fn keep_line(mut m: Model, source: str, at_ms: i64, text: str) {
+    m.log_seq += 1
+    let said = client.clean(text, false)
+    let error = looks_wrong(said)
+    m.log_rows.push(LogRow { seq: m.log_seq, source: client.clean(source, false), at_ms: at_ms, text: move said, error: error })
+}
+
+/// Lines beyond what is kept go, oldest first.
+fn trim_log(mut m: Model) {
+    if m.log_rows.len() <= LOG_KEPT { return }
+    let oldest = m.log_rows[m.log_rows.len() - LOG_KEPT].seq
+    m.log_rows.retain { r => r.seq >= oldest }
+}
+
+fn picked(m: Model, r: LogRow) -> bool { m.log_source == "" || r.source == m.log_source }
+
+/// Which lines are shown: a new generation starts over, and lines come at the end of it.
+pub fn log_state(m: Model) -> (u64, u64) { (m.log_gen, m.log_seq) }
+
+/// The shown lines after `seq`, oldest first.
+pub fn log_after(m: Model, seq: u64) -> Vec<LogRow> {
+    let out: Vec<LogRow> = []
+    for r in m.log_rows { if r.seq > seq && picked(m, r) { out.push(r.clone()) } }
+    out
+}
+
+fn log_count(m: Model) -> u64 {
+    let n: u64 = 0
+    for r in m.log_rows { if picked(m, r) { n += 1 } }
+    n
+}
+
+/// The time of day as `HH:MM:SS`, "" when unknown.
+fn clock(at_ms: i64, zone_s: i64) -> str {
+    if at_ms <= 0 { return "" }
+    let s = ((at_ms / 1000 + zone_s) % 86400 + 86400) % 86400
+    "${two(s / 3600)}:${two(s % 3600 / 60)}:${two(s % 60)}"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The shown lines as they are copied.
+fn log_text(m: Model) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in m.log_rows {
+        if !picked(m, r) { continue }
+        let time = clock(r.at_ms, m.zone)
+        if time != "" { out.push_str(time); out.push_str("  ") }
+        out.push_str(r.source)
+        out.push_str("  ")
+        out.push_str(r.text)
+        out.push_byte(10)
     }
-    for a in w.apps { if a.status != "ready" && names.contains(a.name) { return a.name.clone() } }
-    for s in w.services { if s.status != "ready" && names.contains(s.name) { return s.name.clone() } }
-    if names.is_empty() { "" } else { names[0].clone() }
+    out.to_str() ?? ""
+}
+
+/// Whether a source has a log but no line of it is among those kept.
+fn lacks(m: Model, source: str) -> bool {
+    source != "" && m.log_sources.contains(source) && !(m.log_rows.any { r => r.source == source })
+}
+
+/// Reads the picked source by itself from now on.
+fn read_own(mut m: Model) {
+    m.log_own = true
+    m.log_rows = []
+    m.log_gen += 1
+    m.asked_logs = .None
+}
+
+fn pick_source(mut m: Model, name: str) {
+    if name == m.log_source || (name != "" && !plain_name(name)) { return }
+    m.log_source = name.clone()
+    m.log_gen += 1
+    // What was read of one source alone says nothing of the others.
+    if m.log_own {
+        let ws = m.log_ws
+        let sources = m.log_sources.clone()
+        reset_log(mut m, ws)
+        m.log_sources = sources
+    }
+    if m.log_loaded && lacks(m, name) { read_own(mut m) }
+    m.asked_logs = .None
 }
 
 fn what_can(m: Model) -> Can {
@@ -369,17 +558,22 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
     // Until the disk has been told once, ask as often as for the rest.
     let disk_every = if m.disk is .Some(_) { DISK_POLL_NS } else { PORTS_POLL_NS }
     if (m.selected is .Mac || m.selected is .Home) && due(m.asked_disk, disk_every, now_ns) && send(mut m, mut out, get(.Disk, "/v1/disk")) { m.asked_disk = .Some(now_ns) }
-    let measured = match m.selected { .Home => true, .Workspace { .. } => m.tab != .Logs, _ => false }
+    let measured = match m.selected { .Home => true, .Settings => true, .Workspace { .. } => m.tab != .Logs, _ => false }
     if measured && m.visible && due(m.asked_stats, STATS_POLL_NS, now_ns) && send(mut m, mut out, get(.Stats, "/v1/stats")) { m.asked_stats = .Some(now_ns) }
     if m.selected is .Settings && due(m.asked_settings, SETTINGS_POLL_NS, now_ns) && send(mut m, mut out, get(.Settings, "/v1/settings")) { m.asked_settings = .Some(now_ns) }
     if m.tab == .Logs && current(m) is .Some(i) {
-        let w = m.workspaces[i].clone()
-        let name = log_choice(m, w)
-        if name != "" && due(m.asked_logs, LOG_POLL_NS, now_ns) {
-            m.log_name = name.clone()
-            let f = get(.Logs, "/v1/workspaces/${w.id}/logs/$name?lines=$LOG_LINES")
-            f.ws = w.id
-            f.name = move name
+        let id = m.workspaces[i].id
+        let stale = if m.log_heard is .Some(t) { now_ns >= t + LOG_STALE_NS } else { false }
+        if m.log_ws != id || stale { reset_log(mut m, id) }
+        if due(m.asked_logs, LOG_POLL_NS, now_ns) {
+            let target = "/v1/workspaces/$id/logs"
+            let f = if m.log_own { get(.Logs, "$target/${m.log_source}?lines=$LOG_LINES") }
+                else if m.log_after == "" { get(.Logs, "$target?lines=$LOG_LINES") }
+                else { get(.Logs, "$target?lines=$LOG_LINES&after=${m.log_after}") }
+            f.ws = id
+            f.name = if m.log_own { m.log_source.clone() } else { "" }
+            // An answer to what was asked before the log started over is not for it.
+            f.from = "${m.log_gen}"
             if send(mut m, mut out, move f) { m.asked_logs = .Some(now_ns) }
         }
     }
@@ -398,7 +592,74 @@ fn show(mut m: Model, page: Page) {
     m.asked_disk = .None
     m.asked_stats = .None
     m.asked_settings = .None
-    m.log_name = ""
+    m.saved = ""
+    m.draft = .None
+}
+
+/// The least and most of a setting.
+fn range(m: Model, name: str) -> (i64, i64) {
+    let (memory, cpus) = if m.settings is .Some(x) { (x.most.memory_mb, x.most.cpus) } else { (0, 0) }
+    match name {
+        "memory_mb" => (1024, memory)
+        "cpus" => (1, cpus)
+        "keep_free_mb" => (0, 1_048_576)
+        _ => (0, 10_080)
+    }
+}
+
+/// Sends one setting, unless it is what the daemon has.
+fn save(mut m: Model, mut out: Vec<Do>, name: str, value: i64) {
+    let .Some(x) = m.settings else { return }
+    let was = match name { "memory_mb" => x.memory_mb, "cpus" => x.cpus, "keep_free_mb" => x.keep_free_mb, "idle_minutes" => x.idle_minutes, _ => -1 }
+    let (least, most) = range(m, name)
+    if was == value || value < least || value > most { m.draft = .None; return }
+    m.draft = .Some((name.clone(), value))
+    m.saved = ""
+    let f = Flight { id: 0, call: .Save, method: "PUT", target: "/v1/settings", body: "{\"$name\":$value}" }
+    f.name = name.clone()
+    let _ = send(mut m, mut out, move f)
+}
+
+/// `12` or `1.5` GB in MB.
+fn gigabytes(text: str) -> Option<i64> {
+    let parts = text.trim().split(".")
+    if parts.len() > 2 || parts[0] == "" || parts[0].len() > 6 { return .None }
+    let whole = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    let tenth: u64 = 0
+    if parts.len() == 2 && parts[1] != "" {
+        let digits = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+        let all = digits
+        while all >= 10 { all = all / 10 }
+        tenth = if parts[1].starts_with("0") { 0 } else { all }
+    }
+    .Some(whole.to_i64() * 1024 + tenth.to_i64() * 1024 / 10)
+}
+
+/// Stops a workspace named on a card. False when it can't be now.
+fn stop_named(mut m: Model, mut out: Vec<Do>, id: i64) -> bool {
+    let .Some(i) = ws_at(m, id) else { return false }
+    let w = m.workspaces[i].clone()
+    if !(m.link is .Up) || busy(m, w) { not_now(mut out, "stop", w); return false }
+    let _ = send(mut m, mut out, action(w, .Stop, "stop", "{}"))
+    true
+}
+
+/// The workspaces a refusal's hint names as taking the room, in its order.
+fn named_in(m: Model, hint: str, project: i64) -> Vec<Named> {
+    let found: Vec<(u64, Named)> = []
+    for w in m.workspaces {
+        if w.status != "ready" && w.status != "degraded" { continue }
+        let owner = if project_at(m, w.project) is .Some(p) { m.projects[p].name.clone() } else { "" }
+        // The daemon says which project only of another one's.
+        let said = if w.project == project { "${w.name} (" } else { "${w.name} in $owner (" }
+        for before in [": ", ", "] {
+            if hint.find("$before$said") is .Ok(at) { found.push((at, Named { id: w.id, name: client.clean(w.name, false) })); break }
+        }
+    }
+    found.sort_by_key { f => f.0 }
+    let out: Vec<Named> = []
+    for (_, named) in found { out.push(named.clone()) }
+    out
 }
 
 /// A page asked for by name, as a click in the sidebar would.
@@ -489,14 +750,62 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
                 show(mut m, list[row.to_u64()].page)
             }
         }
+        .Draft { name, value } => m.draft = .Some((name.clone(), value))
+        .Change { name, value } => save(mut m, mut out, name, value)
+        .Typed { name, text } => {
+            let (least, most) = range(m, name)
+            let value = gigabytes(text)
+            if value is .Some(mb) && mb >= least && mb <= most { save(mut m, mut out, name, mb) }
+            else { alert(mut out, "That can't be saved", "Give a number from ${least / 1024} to ${most / 1024}, in GB.") }
+        }
+        .Usual { name } => {
+            if m.settings is .Some(x) {
+                let u = x.usual.clone()
+                let value = match name { "memory_mb" => u.memory_mb, "cpus" => u.cpus, "keep_free_mb" => u.keep_free_mb, _ => u.idle_minutes }
+                save(mut m, mut out, name, value)
+            }
+        }
+        .StopWorkspace { id } => { if stop_named(mut m, mut out, id) { m.over.retain { n => !(m.workspaces.any { w => w.id == id && w.name == n }) } } }
+        .RestartWorkspace { id } => {
+            if stop_named(mut m, mut out, id) {
+                m.restarting.push(id)
+                m.over.retain { n => !(m.workspaces.any { w => w.id == id && w.name == n }) }
+            }
+        }
+        .Again => {
+            if m.refusal is .Some(r) && m.link is .Up {
+                let f = post(r.call, r.target.clone(), r.body.clone())
+                f.ws = r.ws
+                f.project = r.project
+                f.name = r.name.clone()
+                m.refusal = .None
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        .Dismiss => m.refusal = .None
+        .Filter { text } => m.filter = text.clone()
+        .OnlyOurs { on } => m.only_ours = on
         .Go { page } => go(mut m, page)
         .Tab { tab } => set_tab(mut m, tab)
         .Details { shown } => m.details = shown
         .OpenApp { id } => { if ws_at(m, id) is .Some(i) { open(mut out, m.workspaces[i].clone(), "") } }
         .Fix { page, fix: what, what: name } => fix(mut m, mut out, page, what, name)
-        .PickLog { name } => {
-            m.log_name = name.clone()
-            m.asked_logs = .None
+        .PickLog { name } => pick_source(mut m, name)
+        .CopyLog => {
+            let text = log_text(m)
+            if text != "" { out.push(.Copy { text: move text }) }
+        }
+        .RevealLog => {
+            // The file of the picked source, or of the first there is, which shows their folder.
+            if current(m) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                let name = m.log_source.clone()
+                if name == "" && !m.log_sources.is_empty() {
+                    name = m.log_sources[0].clone()
+                    for a in w.apps { if m.log_sources.contains(a.name) { name = a.name.clone(); break } }
+                }
+                if plain_name(name) { let _ = send(mut m, mut out, about(w, get(.LogFile, "/v1/workspaces/${w.id}/logs/$name?lines=1"))) }
+            }
         }
         .Open { app } => { if can.open && current(m) is .Some(i) { open(mut out, m.workspaces[i].clone(), app) } }
         .CopyPath => { if can.copy_path && current(m) is .Some(i) { out.push(.Copy { text: m.workspaces[i].path.clone() }) } }
@@ -614,6 +923,19 @@ fn app_url(w: client.Workspace, name: str) -> str {
 
 // What the daemon answered.
 
+/// A cursor goes back into the address of a request.
+fn plain_cursor(s: str) -> bool { std.bytes.of_str(s).all { b => std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 46 } }
+
+/// One source's own log, which has no times: it is shown again only when it says something else.
+fn own_lines(mut m: Model, source: str, lines: Vec<str>) {
+    let same = m.log_rows.len() == lines.len()
+    for i in 0..lines.len() { if same && m.log_rows[i].text != client.clean(lines[i], false) { same = false } }
+    if same { return }
+    m.log_rows = []
+    m.log_gen += 1
+    for l in lines { keep_line(mut m, source, 0, l) }
+}
+
 fn alert(mut out: Vec<Do>, move title: str, text: str) {
     out.push(.Alert { title: title, text: client.clean(text, true) })
 }
@@ -631,6 +953,7 @@ fn doing(f: Flight) -> str {
         .StopProgram => "stop the program in $name"
         .Trust => "approve the commands of $name"
         .AddProject => "add the project"
+        .Save => "save the setting"
         .Changes => "remove $name"
         .Env => "copy the connection string"
         _ => "do that"
@@ -701,15 +1024,29 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
         }
         // Reads for a page that is gone are dropped.
         .Logs => {
-            if m.selected != (Page.Workspace { id: f.ws }) || m.tab != .Logs || f.name != m.log_name { return out }
-            m.log_of = f.ws
-            m.log_from = f.name.clone()
-            m.log_text = ""
-            if ok && (try std.json.decode<client.LogLines>(body)) is .Ok(got) {
-                let lines: Vec<str> = []
-                for line in got.lines { lines.push(client.clean(line, false)) }
-                m.log_text = std.text.join(lines, "\n")
+            if m.selected != (Page.Workspace { id: f.ws }) || m.tab != .Logs || f.from != "${m.log_gen}" { return out }
+            // A place the daemon no longer takes: start again from the end.
+            if status == 422 { reset_log(mut m, f.ws); return out }
+            if !ok { return out }
+            m.log_heard = .Some(now_ns)
+            m.log_loaded = true
+            if f.name != "" {
+                if (try std.json.decode<client.LogLines>(body)) is .Ok(got) { own_lines(mut m, f.name, got.lines.clone()) }
+            } else if (try std.json.decode<client.LogStream>(body)) is .Ok(got) {
+                m.log_after = if plain_cursor(got.next) { got.next.clone() } else { "" }
+                m.log_sources = got.sources.clone()
+                m.log_sources.retain { n => plain_name(n) }
+                for l in got.lines { keep_line(mut m, l.source, l.at_ms, l.text) }
+                trim_log(mut m)
+                // More waits than one answer holds.
+                if got.lines.len() >= LOG_LINES { m.asked_logs = .None }
+                let source = m.log_source.clone()
+                if lacks(m, source) { read_own(mut m) }
             }
+        }
+        .LogFile => {
+            if ok && (try std.json.decode<client.LogLines>(body)) is .Ok(got) && got.path != "" { out.push(.RevealFolder { path: got.path.clone() }) }
+            else { alert(mut out, "Couldn't find the log", "The daemon didn't say where its file is.") }
         }
         .Ports => {
             if m.selected != .Mac || !ok { return out }
@@ -724,11 +1061,27 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
         }
         // A daemon that can't tell leaves what is shown unknown.
         .Stats => {
-            m.before = std.mem.replace(mut m.stats, .None)
-            if ok && (try std.json.decode<client.Stats>(body)) is .Ok(got) { m.stats = .Some(got.clone()) }
+            m.stats_known = false
+            if ok && (try std.json.decode<client.Stats>(body)) is .Ok(got) {
+                m.stats_known = true
+                if m.history.is_empty() || got.at_ms > m.history[m.history.len() - 1].at_ms { m.history.push(got.clone()) }
+                let now = got.at_ms
+                m.history.retain { h => h.at_ms >= now - HISTORY_MS && h.at_ms <= now }
+            }
         }
         .Settings => {
-            if ok && (try std.json.decode<client.Settings>(body)) is .Ok(got) { m.settings = .Some(got.clone()) }
+            // One on its way while a setting is saved says what was there before.
+            if ok && !(m.flights.any { g => g.call is .Save }) && (try std.json.decode<client.Settings>(body)) is .Ok(got) { m.settings = .Some(got.clone()) }
+        }
+        .Save => {
+            if !(m.flights.any { g => g.call is .Save }) { m.draft = .None }
+            if status == 0 { alert(mut out, "Couldn't save the setting", "Pulo's daemon didn't answer: $body.") }
+            else if !ok { refused(mut out, f, status, body) }
+            else if (try std.json.decode<client.Settings>(body)) is .Ok(got) {
+                m.settings = .Some(got.clone())
+                m.over = got.running_over.clone()
+                m.saved = f.name.clone()
+            }
         }
         .Changes => {
             // Answered already, a removal goes on wherever the person is looking by now.
@@ -755,11 +1108,32 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
             for i in 0..m.flights.len() { if m.flights[i].call is .Overview { m.flights[i].stale = true } }
             m.asked_overview = .None
             if status == 0 { unreachable(mut out, f, body) }
-            else if !ok { refused(mut out, f, status, body) }
-            else { done(mut m, f, body) }
+            else if !ok {
+                if f.call is .Stop { m.restarting.retain { id => id != f.ws } }
+                if refusal(body) is .Some(p) && p.code == "over_limit" && no_room(f.call) { note_room(mut m, f, p.message, p.hint) }
+                else { refused(mut out, f, status, body) }
+            } else {
+                if no_room(f.call) { m.refusal = .None }
+                done(mut m, f, body)
+            }
         }
     }
     out
+}
+
+/// What takes room, so that a want of it gets the card rather than an alert.
+fn no_room(call: Call) -> bool {
+    match call {
+        .Create => true
+        .Start => true
+        .Reset => true
+        .Restart => true
+        _ => false
+    }
+}
+
+fn note_room(mut m: Model, f: Flight, message: str, hint: str) {
+    m.refusal = .Some(Refusal { message: client.clean(message, true), hint: client.clean(hint, true), call: f.call, target: f.target.clone(), body: f.body.clone(), ws: f.ws, project: f.project, name: f.name.clone() })
 }
 
 fn unreachable(mut out: Vec<Do>, f: Flight, why: str) {
@@ -775,7 +1149,7 @@ fn done(mut m: Model, f: Flight, body: str) {
                 let p = opened.project.clone()
                 let id = p.id
                 if project_at(m, id) is .Some(i) { m.projects[i] = move p } else { m.projects.push(move p) }
-                m.projects.sort_by_key { p => (p.name.clone(), p.id) }
+                m.projects.sort_by_key { p => (counted(p.name), p.id) }
                 if f.picks == m.picks { show(mut m, .Project { id: id }) }
             }
         }
@@ -866,11 +1240,27 @@ fn holds(value: str, address: str) -> bool {
     false
 }
 
+/// A name as people count: its numbers by size, so that agent-2 comes before agent-10.
+fn counted(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] >= 48 && b[end] <= 57 { end += 1 }
+        if end == i { out.push_byte(b[i]); i += 1; continue }
+        for _ in end - i..12 { out.push_byte(48) }
+        for j in i..end { out.push_byte(b[j]) }
+        i = end
+    }
+    out.into_str_lossy()
+}
+
 /// Takes a new overview, keeping the selection on the same thing.
 fn apply(mut m: Model, mut out: Vec<Do>, move projects: Vec<client.Project>, move workspaces: Vec<client.Workspace>) {
     let before = rows(m)
-    projects.sort_by_key { p => (p.name.clone(), p.id) }
-    workspaces.sort_by_key { w => (w.name.clone(), w.id) }
+    projects.sort_by_key { p => (counted(p.name), p.id) }
+    workspaces.sort_by_key { w => (counted(w.name), w.id) }
     m.projects = move projects
     m.workspaces = move workspaces
     m.link = .Up
@@ -893,6 +1283,16 @@ fn apply(mut m: Model, mut out: Vec<Do>, move projects: Vec<client.Project>, mov
         }
     }
     m.removing = move left
+
+    // Those to be started again, once they have stopped.
+    let waiting: Vec<i64> = []
+    for id in m.restarting.clone() {
+        let .Some(i) = ws_at(m, id) else { continue }
+        let w = m.workspaces[i].clone()
+        if w.status == "stopped" && !busy(m, w) { let _ = send(mut m, mut out, action(w, .Start, "start", "{}")) }
+        else if w.status != "failed" { waiting.push(id) }
+    }
+    m.restarting = move waiting
 
     if m.want != 0 && ws_at(m, m.want) is .Some(_) {
         show(mut m, .Workspace { id: m.want })
@@ -943,7 +1343,9 @@ fn neighbour(m: Model, before: Vec<Row>, page: Page) -> Page {
 // Words.
 
 /// What the daemon advises for the terminal, and what that is here. `*` stands for a name.
-const ADVICE: [(str, str); 25] = [
+const ADVICE: [(str, str); 27] = [
+    ("Allow Pulo more with 'pulo settings set memory *', or lower vm.memory or the services' memory in pulo.yaml.", "Allow Pulo more in Settings, or lower vm.memory or the services' memory in pulo.yaml."),
+    ("Free some space, such as by removing workspaces you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.", "Free some space, such as by removing workspaces you're done with, or keep less free in Settings."),
     ("Run 'pulo start *' to finish creating it.", "Press Start to finish creating it."),
     ("Run 'pulo start *' to continue it.", "Press Start to continue it."),
     ("Start it first: 'pulo start *'.", "Press Start first."),
@@ -1124,7 +1526,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_text: "", tab: .Overview, details: false, home: .None, usage: [], settings: [], can: Can {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
     }
 }
 
@@ -1144,15 +1546,15 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     s.facts.push(("Folder", client.clean(w.path, false)))
     s.facts.push(("Agents", if w.agents > 0 { "${w.agents} connected" } else { "None" }))
     s.facts.push(("Uncommitted changes", "${w.changes}"))
-    for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "", cpu: cpu_text(m, w.id, a.name), memory: memory_text(used(m.stats, w.id, a.name).1) }) }
-    for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "", cpu: cpu_text(m, w.id, x.name), memory: memory_text(used(m.stats, w.id, x.name).1) }) }
+    for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "", cpu: cpu_text(m, w.id, a.name), memory: memory_now(m, w.id, a.name) }) }
+    for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "", cpu: cpu_text(m, w.id, x.name), memory: memory_now(m, w.id, x.name) }) }
     let gone: u64 = 0
     for x in w.programs { if x.status == "exited" { gone += 1 } }
     for x in w.programs {
         // Of those that have ended, only the last few still matter.
         if x.status == "exited" { gone -= 1; if gone >= 3 { continue } }
         let name = "run-${x.id}"
-        s.programs.push(Item { name: name.clone(), value: "port ${x.port}", status: client.clean(x.status, false), note: client.clean(x.command, false), id: x.id, cpu: cpu_text(m, w.id, name), memory: memory_text(used(m.stats, w.id, name).1) })
+        s.programs.push(Item { name: name.clone(), value: "port ${x.port}", status: client.clean(x.status, false), note: client.clean(x.command, false), id: x.id, cpu: cpu_text(m, w.id, name), memory: memory_now(m, w.id, name) })
     }
 
     let failure: Option<client.Problem> = .None
@@ -1175,20 +1577,15 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
         for note in op.notes { s.facts.push(("Note", client.clean(note, false))) }
     }
 
-    s.logs = log_names(m, w)
-    s.log_name = log_choice(m, w)
     s.tab = m.tab
     s.details = m.details
-    if m.tab == .Logs && m.log_of == w.id && m.log_from == s.log_name { s.log_text = m.log_text.clone() }
-    if m.tab == .Stats && m.stats is .Some(stats) {
-        for u in stats.workspaces {
-            if u.id != w.id { continue }
-            for part in u.parts {
-                let limit = if part.memory_limit > 0 { "of ${memory_text(part.memory_limit)}" } else { "no limit" }
-                s.usage.push(Item { name: client.clean(part.name, false), value: part.kind.clone(), status: "", note: "", cpu: cpu_text(m, w.id, part.name), memory: memory_text(part.memory), limit: move limit })
-            }
-        }
+    if m.tab == .Logs && m.log_ws == w.id {
+        s.logs = m.log_sources.clone()
+        s.log_name = m.log_source.clone()
+        s.log_count = log_count(m)
+        s.log_loaded = m.log_loaded
     }
+    if m.tab == .Stats { s.measured = .Some(measured(m, w)) }
 
     if failure is .Some(p) {
         let kind = if w.operation is .Some(op) { kind_word(op.kind) } else { "Operation" }
@@ -1243,7 +1640,13 @@ fn mac_screen(m: Model, mut s: Screen) {
         s.facts.push(("Pulo uses", used))
         s.facts.push(("Free on disk", free))
     }
+    s.filter = m.filter.clone()
+    s.only_ours = m.only_ours
+    let wanted = std.text.ascii_lower_str(m.filter.trim())
     for p in m.ports {
+        if m.only_ours && !p.managed { s.hidden += 1; continue }
+        let line = std.text.ascii_lower_str("${p.port} ${p.program} ${p.project} ${p.workspace}")
+        if wanted != "" && !line.contains(wanted) { s.hidden += 1; continue }
         s.ports.push([
             "${p.port}", client.clean(p.program, false), "${p.pid}", client.clean(p.project, false), client.clean(p.workspace, false), client.clean(p.address, false),
         ])
@@ -1251,116 +1654,43 @@ fn mac_screen(m: Model, mut s: Screen) {
     if m.ports_known && m.ports.is_empty() { tell(mut s, "Nothing is listening.", "") }
 }
 
-/// What a workspace, or one part of it (`part` not ""), has used: CPU time and memory, -1 when
-/// it can't be told.
-fn used(stats: Option<client.Stats>, id: i64, part: str) -> (i64, i64) {
-    if stats is .Some(s) {
-        for u in s.workspaces {
-            if u.id != id { continue }
-            if part == "" { return (u.cpu_ms, u.memory) }
-            for p in u.parts { if p.name == part { return (p.cpu_ms, p.memory) } }
-        }
-    }
-    (-1, -1)
-}
-
-/// The share of one core used between the last two looks.
-fn cpu_text(m: Model, id: i64, part: str) -> str {
-    let .Some(now) = m.stats else { return "–" }
-    let .Some(before) = m.before else { return "–" }
-    let took = now.at_ms - before.at_ms
-    let (was, _) = used(m.before, id, part)
-    let (is, _) = used(m.stats, id, part)
-    // A smaller counter means something started again, so there is no rate yet.
-    if took <= 0 || took > RATE_MS || was < 0 || is < was { return "–" }
-    "${(is - was) * 100 / took}%"
-}
-
-const MIB: i64 = 1_048_576
-
-/// Memory as it is bought: in thousands of 1024.
-fn memory_text(bytes: i64) -> str {
-    if bytes < 0 { return "–" }
-    let mb = (bytes + MIB / 2) / MIB
-    if mb < 1000 { return "$mb MB" }
-    let tenths = (mb * 10 + 512) / 1024
-    if tenths % 10 == 0 { "${tenths / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
-}
-
-/// What needs the person about `w`, when something does.
-fn need(m: Model, w: client.Workspace, project: str) -> Option<Need> {
-    if busy(m, w) || (w.status != "failed" && w.status != "degraded") { return .None }
-    let ok = trusted(m, w.project)
-    let why = ""
-    let fix: Fix = .Look
-    let what = ""
-    if w.status == "failed" {
-        if w.operation is .Some(op) && op.status == "failed" && op.error is .Some(p) { why = "${kind_word(op.kind)} failed: ${client.clean(p.message, true)}" }
-        else if w.error != "" { why = client.clean(w.error, true) }
-        else { why = "It failed." }
-        if ok { fix = .Start }
-    } else {
-        for a in w.apps { if a.status == "unhealthy" && why == "" { why = "${client.clean(a.name, false)} says something is wrong. Its data may be damaged."; if ok { fix = .Reset } } }
-        for x in w.apps {
-            if x.status != "ready" && why == "" { why = "${client.clean(x.name, false)} isn't running."; what = x.name.clone(); if ok { fix = .Restart } }
-        }
-        for x in w.services {
-            if x.status != "ready" && why == "" { why = "${client.clean(x.name, false)} isn't running."; what = x.name.clone(); if ok { fix = .Restart } }
-        }
-        if why == "" { why = "Something in it isn't running." }
-    }
-    .Some(Need { page: .Workspace { id: w.id }, name: client.clean(w.name, false), detail: "$project · $why", status: w.status.clone(), fix: fix, what: move what })
-}
-
-fn home_screen(m: Model, mut s: Screen) {
-    s.title = "Home"
-    let home = Home { headline: "", hint: "", needs: [], rows: [], held: -1, memory: "–", disk: "–" }
-    let running: u64 = 0
-    let working: Vec<str> = []
-    for p in m.projects {
-        let project = client.clean(p.name, false)
-        if !p.trusted {
-            home.needs.push(Need { page: .Project { id: p.id }, name: project.clone(), detail: "Its commands haven't been approved, so nothing of it runs.", status: "degraded", fix: .Review })
-        }
-        for w in m.workspaces {
-            if w.project != p.id { continue }
-            if need(m, w, project) is .Some(n) { home.needs.push(n.clone()) }
-            let stopped = w.status == "stopped"
-            if busy(m, w) { working.push(client.clean(w.name, false)) }
-            else if w.status == "ready" { running += 1 }
-            home.rows.push(HomeRow {
-                id: w.id, name: client.clean(w.name, false), project: project.clone(), status: w.status.clone(), url: if stopped { "" } else { app_url(w, "") }
-                cpu: if stopped { "–" } else { cpu_text(m, w.id, "") }, memory: if stopped { "–" } else { memory_text(used(m.stats, w.id, "").1) }
-                open: m.link is .Up && (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
-            })
-        }
-    }
-    let total = home.rows.len()
-    home.headline = if home.needs.len() == 1 { "${home.needs[0].name} needs you." }
-        else if !home.needs.is_empty() { "${home.needs.len()} things need you." }
-        else if working.len() == 1 { "${working[0]} is being worked on." }
-        else if !working.is_empty() { "${working.len()} workspaces are being worked on." }
-        else if running == 0 { "Nothing is running." }
-        else if running == total { "Everything is running." }
-        else { "$running of $total workspaces are running." }
-    if total == 0 { home.hint = "Press New Workspace to give an agent its own copy." }
-    if m.stats is .Some(stats) && stats.limit.memory > 0 && stats.limit.reserved >= 0 {
-        home.held = std.num.min(stats.limit.reserved * 1000 / stats.limit.memory, 1000)
-        home.memory = "${memory_text(stats.limit.reserved)} of ${memory_text(stats.limit.memory)} allowed"
-    }
-    if m.disk is .Some(d) { home.disk = "Pulo uses ${human_bytes(d.bytes)} of disk · ${human_bytes(d.free)} free" }
-    if m.loaded && m.projects.is_empty() { tell(mut s, "No projects yet.", "Choose Add Project and pick a folder that has a pulo.yaml.") }
-    s.home = .Some(move home)
-}
-
 fn settings_screen(m: Model, mut s: Screen) {
     s.title = "Settings"
-    let (memory, cpus, keep, idle) = if m.settings is .Some(x) {
-        (memory_text(x.memory_mb * MIB), "${x.cpus}", memory_text(x.keep_free_mb * MIB), if x.idle_minutes == 0 { "Never" } else { "${x.idle_minutes} minutes" })
-    } else {
-        ("–", "–", "–", "–")
+    let .Some(x) = m.settings else { return }
+    let memory = x.memory_mb
+    let cpus = x.cpus
+    let keep = x.keep_free_mb
+    let idle = x.idle_minutes
+    if m.draft is .Some(d) {
+        match d.0 {
+            "memory_mb" => { memory = d.1 }
+            "cpus" => { cpus = d.1 }
+            "keep_free_mb" => { keep = d.1 }
+            _ => { idle = d.1 }
+        }
     }
-    s.settings = [("Memory for all workspaces", move memory), ("Cores for each workspace", move cpus), ("Keep free on disk", move keep), ("Stop idle workspaces after", move idle)]
+    let reserved = if m.stats_known && !m.history.is_empty() { m.history[m.history.len() - 1].limit.reserved } else { -1 }
+    let over: Vec<Named> = []
+    for name in m.over {
+        for w in m.workspaces {
+            if w.name == name && (w.status == "ready" || w.status == "degraded") { over.push(Named { id: w.id, name: client.clean(name, false) }); break }
+        }
+    }
+    s.prefs = .Some(Prefs {
+        memory: memory, cpus: cpus, keep: keep, idle: idle
+        usual_memory: x.usual.memory_mb, usual_cpus: x.usual.cpus, usual_keep: x.usual.keep_free_mb, usual_idle: x.usual.idle_minutes
+        most_memory: x.most.memory_mb, most_cpus: x.most.cpus
+        used: if reserved < 0 { -1 } else { reserved / MIB }
+        saved: m.saved.clone(), over: move over
+    })
+}
+
+/// The card about a refused start.
+fn room(m: Model) -> Option<Room> {
+    let .Some(r) = m.refusal else { return .None }
+    let stop = named_in(m, r.hint, r.project)
+    let hint = if stop.is_empty() { app_words(r.hint) } else { "Stop one of these to make room, or allow Pulo more memory." }
+    .Some(Room { message: r.message.clone(), hint: move hint, stop: move stop })
 }
 
 pub fn screen(m: Model, now_ns: u64) -> Screen {
@@ -1376,6 +1706,7 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Settings => settings_screen(m, mut s)
         .Nothing => {}
     }
+    if !(m.selected is .Settings) && !(m.selected is .Mac) { s.room = room(m) }
     // The daemon's state comes before anything about the page.
     match m.link {
         .Up => {}

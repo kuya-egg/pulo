@@ -69,7 +69,8 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     let header = app.header()
     window.set_header(header.view())
     window.set_sidebar_top(app.brand("Demo", [appkit.Button { id: NEW, symbol: "plus", label: "New Workspace" }], appkit.Button { id: PAGE, title: "Search…", label: "Search" }, "⌘K").view())
-    let pane = app.log_pane("Logs", pick, log)
+    let pane = app.log_pane(pick, log, appkit.Search { field: 30, next: 31, back: 32, close: 33, placeholder: "Search" },
+        appkit.Button { id: 31, title: "Next" }, appkit.Button { id: 32, title: "Back" }, [], appkit.Button { id: 34, title: "Newest" }).view()
     let ui = Ui { app, window, side, table, header, form, log, pick, pane, form_shown: true }
     ui.header.set(heading("Reset Data", true))
     ui.side.set_rows(rows(3, "running").view_of())
@@ -156,7 +157,7 @@ fn describe(e: appkit.Event) -> str {
         .DoubleClicked { table, row } => "double $table $row",
         .Chosen { popup, index } => "chosen $popup $index",
         .Answered { sheet, button, texts } => "answered $sheet $button [${std.text.join(texts, "|")}]",
-        .Typed { text } => "typed $text",
+        .Typed { text, .. } => "typed $text",
         .Moved { by } => "moved $by",
         .Picked { row } => "picked $row",
         .Dismissed => "dismissed",

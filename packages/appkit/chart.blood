@@ -1,0 +1,150 @@
+/// A line over time, drawn with layers: the same view and layers show each new sample, which
+/// slides in from the right.
+namespace appkit
+
+/// Where a sample stands: how far along the time shown, in thousandths, and its value; -1 is a
+/// gap in the line.
+@derive(Copy, Eq) pub struct Point { pub x: i64, pub y: i64 }
+
+/// A chart under its name and present value.
+pub struct Chart {
+    label: str,
+    value: str,
+    points: Vec<Point>,
+    /// The value the chart's full height stands for.
+    top: i64,
+    /// A line across at this value, with its words under the chart; -1 for none.
+    limit: i64 = -1,
+    limit_word: str = "",
+    /// What VoiceOver says for the whole chart.
+    spoken: str,
+}
+
+const CHART: f64 = 64.0
+const SPARK: f64 = 22.0
+/// How long a new sample takes to come in.
+const GLIDE: f64 = 0.3
+
+/// An empty chart of this height; `draw_line` fills it.
+fn line_view(high: f64) -> Obj needs { Raw } {
+    let v = auto(Cocoa.init_frame(Cocoa.alloc(fit_class()), zero_rect()))
+    manual(v)
+    Cocoa.set_masks(layer(v), true)
+    pin_size(Cocoa.height(v), high)
+    let across = stroke_layer(v, color(WHITE, LINE_STRONG), 1.0)
+    Cocoa.set_dashes(across, dashes())
+    hang(v, c"across", across)
+    hang(v, c"line", stroke_layer(v, solid(TEXT), 1.5))
+    Cocoa.set_accessibility_element(v, true)
+    Cocoa.set_accessibility_role(v, ns("AXImage"))
+    v
+}
+
+fn dashes() -> Obj needs { Raw } {
+    let list = new_list()
+    for _ in 0..2 { Cocoa.push(list, Cocoa.number(Cocoa.number_class(), 3.0)) }
+    list
+}
+
+fn stroke_layer(v: Obj, ink: Obj, wide: f64) -> Obj needs { Raw } {
+    let l = make(Cocoa.shape_class())
+    Cocoa.set_fill(l, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_stroke(l, Cocoa.cg(ink))
+    Cocoa.set_line_width(l, wide)
+    Cocoa.set_line_join(l, ns("round"))
+    Cocoa.set_line_cap(l, ns("round"))
+    Cocoa.set_scale(l, 2.0)
+    Cocoa.add_sublayer(layer(v), l)
+    l
+}
+
+/// Shows `points` in `v`. A sample that came since the last time slides in, unless the Mac asks
+/// for less motion or this is another page.
+fn set_line(v: Obj, points: Vec<Point>, top: i64, limit: i64, spoken: str) needs { Raw } {
+    Cocoa.set_accessibility(v, ns(spoken))
+    let list = new_list()
+    let numbers = Cocoa.number_class()
+    let said = std.bytes.Bytes.new()
+    for p in points {
+        Cocoa.push(list, Cocoa.number(numbers, p.x.to_f64()))
+        Cocoa.push(list, Cocoa.number(numbers, p.y.to_f64()))
+        said.push_str("${p.y} ")
+    }
+    let values = said.to_str() ?? ""
+    let before = hung_str(v, c"values")
+    let was = hung_str(v, c"points")
+    hang(v, c"data", list)
+    hang_str(v, c"top", "$top")
+    hang_str(v, c"limit", "$limit")
+    hang_str(v, c"values", values)
+    hang_str(v, c"points", "${points.len()}")
+    draw_line(v)
+    // Only a line that already showed something moves on; a first one is just there.
+    if before == values || was == "" || was == "0" || points.len() < 2 || reduced() { return }
+    let step = points[points.len() - 1].x - points[points.len() - 2].x
+    let by = Cocoa.bounds(v).size.width * step.to_f64() / 1000.0
+    if by <= 0.0 || by > 24.0 { return }
+    if hung(v, c"line") is .Some(line) {
+        ease(line, "transform.translation.x", "shift", by, 0.0, GLIDE, 0.0)
+        note("glide", GLIDE, 0.0)
+    }
+}
+
+fn draw_line(v: Obj) needs { Raw } {
+    let .Some(data) = hung(v, c"data") else { return }
+    let .Some(line) = hung(v, c"line") else { return }
+    let .Some(across) = hung(v, c"across") else { return }
+    let size = Cocoa.bounds(v).size
+    let top = std.num.max(number(hung_str(v, c"top")), 1).to_f64()
+    let limit = number(hung_str(v, c"limit"))
+    // The view counts downwards. Room for the stroke at the top and the bottom.
+    let high = if size.height > 3.0 { size.height - 3.0 } else { 0.0 }
+    let path = Cocoa.new_path()
+    let pen = false
+    let i: u64 = 0
+    while i + 1 < Cocoa.count(data) {
+        let x = Cocoa.double(Cocoa.at(data, i)) * size.width / 1000.0
+        let value = Cocoa.double(Cocoa.at(data, i + 1))
+        i += 2
+        if value < 0.0 { pen = false; continue }
+        let y = 1.5 + high - (if value > top { top } else { value }) * high / top
+        if pen { Cocoa.line_to(path, 0, x, y) } else { Cocoa.move_to(path, 0, x, y) }
+        pen = true
+    }
+    Cocoa.set_path(line, path)
+    Cocoa.release_path(path)
+    let level = Cocoa.new_path()
+    if limit >= 0 {
+        let y = 1.5 + high - limit.to_f64() * high / top
+        Cocoa.move_to(level, 0, 0.0, y)
+        Cocoa.line_to(level, 0, size.width, y)
+    }
+    Cocoa.set_path(across, level)
+    Cocoa.release_path(level)
+}
+
+fn chart_row(parts: Obj) -> Obj needs { Raw } {
+    let column = column_stack(6.0)
+    let top = row_stack(10)
+    let label = caption("", .Medium, 13.0, TEXT)
+    let value = caption("", .Mono, 12.0, TEXT)
+    Cocoa.add_arranged(top, label)
+    Cocoa.add_arranged(top, slack())
+    Cocoa.add_arranged(top, value)
+    let chart = line_view(CHART)
+    let limit = caption("", .Regular, 12.0, SECONDARY)
+    for v in [top, chart, limit] {
+        Cocoa.add_arranged(column, v)
+        pin(Cocoa.width(v), Cocoa.width(column), -32.0)
+    }
+    Cocoa.set_insets(column, objc.CgRect.new(12.0, 16.0, 12.0, 16.0))
+    for v in [label, value, chart, limit] { Cocoa.push(parts, v) }
+    column
+}
+
+fn fill_chart(parts: Obj, x: Chart) needs { Raw } {
+    put_text(Cocoa.at(parts, 0), x.label)
+    put_text(Cocoa.at(parts, 1), x.value)
+    set_line(Cocoa.at(parts, 2), x.points.clone(), x.top, x.limit, x.spoken)
+    show_text(Cocoa.at(parts, 3), x.limit_word)
+}

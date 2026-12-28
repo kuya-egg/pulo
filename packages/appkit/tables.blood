@@ -470,6 +470,16 @@ pub fn Sidebar.choose(s: Sidebar, row: u64) needs { Ui } {
     }
 }
 
+/// The same as clicking a row of the list with the pointer. For tests.
+pub fn Sidebar.click(s: Sidebar, row: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if row.to_i64() >= Cocoa.row_total(s.table) { return false }
+        let at = Cocoa.row_rect(s.table, row.to_i64())
+        // Where its words are: a row with room above it is picked there.
+        point_at(s.table, objc.CgPoint.new(at.size.width / 2.0, at.origin.y + at.size.height - row_high(s.table) / 2.0))
+    }
+}
+
 /// The menu of a row, after selecting it as a click would.
 fn row_menu(table: Obj, row: i64) -> Option<Obj> needs { Raw } {
     if row < 0 || row >= Cocoa.row_total(table) || is_header(table, row) { return .None }
@@ -688,7 +698,8 @@ fn fill_cell(cell: Obj, text: str) needs { Raw } {
     Cocoa.set_tooltip(field, ns(text))
 }
 
-const DETAIL_TAG: i64 = 7
+/// No button of a caller's has it.
+const DETAIL_TAG: i64 = 999_998
 
 fn tint_word(t: Tint) -> str {
     match t { .Plain => "", .Bright => "bright", .Good => "good", .Warning => "warning", .Bad => "bad", .Quiet => "quiet" }
