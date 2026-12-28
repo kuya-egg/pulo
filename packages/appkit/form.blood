@@ -815,6 +815,10 @@ fn step_row(me: Obj, parts: Obj, open: bool) -> Obj needs { Raw } {
     pin(Cocoa.center_y(took), Cocoa.top(row), STEP / 2.0)
     Cocoa.set_resistance(took, 1000.0, 0)
     Cocoa.set_hugging(took, 750.0, 0)
+    // A column as wide as the longest time, so that the Log buttons stand in one line whether or
+    // not a step has a time.
+    Cocoa.set_text_alignment(took, 2)
+    pin_size(Cocoa.width(took), 80.0)
     for v in [above, below, mark, wheel, name, detail, took, done_above, done_below] { Cocoa.push(parts, v) }
     if log is .Some(b) { Cocoa.push(parts, b) }
     row
@@ -1144,6 +1148,9 @@ fn fill_setting(parts: Obj, x: Setting) needs { Raw } {
         let field = Cocoa.at(parts, next)
         // What is being typed isn't written over.
         if Cocoa.current_editor(field) is .None { Cocoa.set_string_value(field, ns(v.text)) }
+        // A row may have been another setting's before: it must send as this one.
+        Cocoa.set_tag(field, v.id)
+        Cocoa.set_accessibility(field, ns(v.spoken))
         put_text(Cocoa.at(parts, next + 1), v.unit)
         next += 2
     }

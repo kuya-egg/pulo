@@ -1,0 +1,436 @@
+/// What this Mac has, what projects lack, installing it, and macOS jobs. No AppKit.
+namespace pulo_mac
+
+const TOOLS_NS: u64 = 30_000_000_000
+/// On a page that only asks about what is missing.
+const MISSING_NS: u64 = 60_000_000_000
+const LOOKING_NS: u64 = 1_000_000_000
+const INSTALL_NS: u64 = 500_000_000
+/// How many lines of an install are shown; Copy takes them all.
+const INSTALL_SHOWN: u64 = 14
+
+/// This Mac's tabs.
+@derive(Copy, Eq) pub enum MacTab { Ports, Tools, Databases, Containers }
+
+/// An install that was asked for, followed until the person puts it away.
+pub struct Installing {
+    tool: str
+    project: str
+    command: str
+    /// The daemon's number for it, 0 until it has answered.
+    id: i64 = 0
+    status: str = "starting"
+    lines: Vec<str> = []
+    asked: Option<u64> = .None
+    /// Whether the look after it found what was missing; .None until that look.
+    found: Option<bool> = .None
+}
+
+pub struct Tools {
+    list: Option<client.ToolList> = .None
+    asked: Option<u64> = .None
+    install: Option<Installing> = .None
+    /// The macOS licence step is shown.
+    agreeing: bool = false
+    /// Why a macOS setup asked for from here ended badly.
+    jobs_asked: Option<u64> = .None
+}
+
+@derive(Eq) pub struct MissingView {
+    pub tool: str
+    pub project: str
+    /// `shop needs pnpm 10`.
+    pub title: str
+    pub why: str
+    /// What would run; "" when there is nothing Pulo can run.
+    pub command: str
+    pub by: str
+    /// Whether another install is under way.
+    pub waits: bool
+}
+@derive(Eq) pub struct InstallView {
+    pub title: str
+    pub command: str
+    /// "Run the command" and "Check it is there".
+    pub run: str
+    pub check: str
+    pub detail: str
+    pub lines: str
+    pub running: bool
+    pub done: bool
+}
+@derive(Eq) pub struct ToolsScreen {
+    pub known: bool
+    pub looking: bool
+    /// Missing things of the page: all on This Mac and Home, the island's project on a failed island.
+    pub missing: Vec<MissingView>
+    pub install: Option<InstallView>
+    pub tools: Vec<ToolLine>
+    pub databases: Vec<DbLine>
+    pub containers: ContainerView
+    pub managers: str
+    /// Neither Homebrew nor mise is on this Mac.
+    pub no_manager: bool
+}
+@derive(Eq) pub struct ToolLine { pub name: str, pub version: str, pub from: str, pub path: str, pub others: str }
+@derive(Eq) pub struct DbLine { pub name: str, pub detail: str, pub running: bool }
+@derive(Eq) pub struct ContainerLine { pub name: str, pub image: str, pub ports: str, pub running: bool }
+@derive(Eq) pub struct ContainerView { pub engine: str, pub summary: str, pub items: Vec<ContainerLine> }
+
+/// What macOS jobs need, and where that stands.
+@derive(Eq) pub struct JobsView {
+    /// "unknown", "ready", "off" or "busy".
+    pub state: str
+    pub title: str
+    pub detail: str
+    pub can_setup: bool
+    pub agreeing: bool
+    /// Why the last setup asked for here failed, "" otherwise.
+    pub failed: str
+    /// The run that prepares, to stop it.
+    pub run: i64
+}
+
+fn missing_title(x: client.ToolMissing) -> str {
+    let project = client.clean(x.project, false)
+    let wanted = client.clean(x.wanted, false)
+    let tool = client.clean(x.tool, false)
+    if wanted == "" { "$project needs $tool" } else { "$project needs $tool $wanted" }
+}
+
+/// Why it says so, and what is there now.
+fn missing_why(x: client.ToolMissing) -> str {
+    let why = client.clean(x.why, false)
+    let have = client.clean(x.have, false)
+    let tool = client.clean(x.tool, false)
+    let now = if have == "" { "This Mac has no $tool." } else { "This Mac has $tool $have." }
+    if why == "" { now } else { "Asked for by $why. $now" }
+}
+
+fn installing(m: Model) -> bool {
+    if m.tools.install is .Some(x) { x.status == "starting" || x.status == "running" } else { false }
+}
+
+fn missing_view(m: Model, x: client.ToolMissing) -> MissingView {
+    MissingView {
+        tool: x.tool.clone(), project: x.project.clone(), title: missing_title(x), why: missing_why(x)
+        command: client.visible(x.how.command), by: client.clean(x.how.by, false), waits: installing(m)
+    }
+}
+
+/// The missing things, but for the one being installed: its progress stands for it.
+fn missing_list(m: Model) -> Vec<client.ToolMissing> {
+    let .Some(list) = m.tools.list else { return [] }
+    let out: Vec<client.ToolMissing> = []
+    for x in list.missing {
+        if m.tools.install is .Some(i) && installing(m) && i.tool == x.tool && i.project == x.project { continue }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// Whether `word` stands by itself in `text`.
+fn names(text: str, word: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let found = text.find_from(word, at) catch { std.NotFound { .. } => { return false } }
+        let end = found + word.len()
+        let before = found == 0 || !part_of_name(text.byte(found - 1))
+        let after = end == text.len() || !part_of_name(text.byte(end))
+        if before && after && !word.is_empty() { return true }
+        at = found + 1
+    }
+    false
+}
+
+fn part_of_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 45 || b == 95 }
+
+/// Whether an island failed because a program wasn't found, and it was this one.
+fn not_found_in(m: Model, w: client.Workspace, tool: str) -> bool {
+    if w.status != "failed" { return false }
+    let said: Vec<str> = [w.error.clone()]
+    let code = ""
+    if w.operation is .Some(op) && op.status == "failed" {
+        if op.error is .Some(p) { said.push(p.message.clone()); said.push(p.hint.clone()); code = p.code.clone() }
+        for step in op.steps { if step.status == "failed" { said.push(step.detail.clone()) } }
+    }
+    let text = std.text.ascii_lower_str(std.text.join(said, "\n"))
+    (text.contains("not found") || text.contains("no such file") || code == "dependency_missing") && names(text, std.text.ascii_lower_str(tool.clone()))
+}
+
+fn words_of_version(version: str) -> str { if version == "" { "unknown" } else { client.clean(version, false) } }
+
+fn install_view(m: Model) -> Option<InstallView> {
+    let .Some(x) = m.tools.install else { return .None }
+    let project = client.clean(x.project, false)
+    let tool = client.clean(x.tool, false)
+    let running = x.status == "starting" || x.status == "running"
+    let done = x.status == "done"
+    let run = if running { "running" } else if done { "done" } else { "failed" }
+    let check = if running { "waiting" }
+        else if !done { "waiting" }
+        else if x.found is .Some(found) { if found { "done" } else { "failed" } }
+        else { "running" }
+    let title = if running { "Installing $tool for $project…" }
+        else if x.status == "stopped" { "Installing $tool was stopped" }
+        else if !done { "Couldn't install $tool" }
+        else if x.found is .Some(found) { if found { "$tool is installed" } else { "$tool still isn't found" } }
+        else { "Checking $tool…" }
+    let detail = if done && x.found is .Some(found) && !found { "The command ended well, but Pulo still doesn't see what $project asks for. Read what it said." }
+        else if x.status == "failed" { "Read what it said below. Nothing was removed." }
+        else { "" }
+    let first = if x.lines.len() > INSTALL_SHOWN { x.lines.len() - INSTALL_SHOWN } else { 0 }
+    let shown: Vec<str> = []
+    for i in first..x.lines.len() { shown.push(client.clean(x.lines[i], false)) }
+    .Some(InstallView {
+        title: move title, command: x.command.clone(), run: run.clone(), check: check.clone(), detail: move detail
+        lines: std.text.join(shown, "\n"), running: running, done: done
+    })
+}
+
+fn container_view(list: client.ToolList) -> ContainerView {
+    let c = list.containers.clone()
+    let items: Vec<ContainerLine> = []
+    for x in c.items {
+        let ports: Vec<str> = []
+        for p in x.ports { ports.push("$p") }
+        items.push(ContainerLine { name: client.clean(x.name, false), image: client.clean(x.image, false), ports: std.text.join(ports, ", "), running: x.running })
+    }
+    let engine = client.clean(c.engine, false)
+    let summary = if engine == "" { "" } else { "${c.running} running · ${count_word(c.images, "image")} taking ${human_bytes(c.image_bytes)}" }
+    ContainerView { engine: move engine, summary: move summary, items: move items }
+}
+
+/// What This Mac's tabs, Home and a failed island show of all this.
+fn tools_screen(m: Model, island: Option<client.Workspace>, full: bool) -> ToolsScreen {
+    let out = ToolsScreen {
+        known: m.tools.list is .Some(_), looking: false, missing: [], install: install_view(m), tools: [], databases: []
+        containers: ContainerView { engine: "", summary: "", items: [] }, managers: "", no_manager: false
+    }
+    let .Some(list) = m.tools.list else { return move out }
+    out.looking = list.looking
+    out.no_manager = list.managers.is_empty()
+    let only = ""
+    if island is .Some(w) {
+        if project_at(m, w.project) is .Some(p) { only = m.projects[p].name.clone() }
+        // Of an install elsewhere nothing is said here.
+        if !(m.tools.install is .Some(i) && i.project == only) { out.install = .None }
+    }
+    for x in missing_list(m) {
+        if island is .Some(w) && (x.project != only || !not_found_in(m, w, x.tool)) { continue }
+        out.missing.push(missing_view(m, x))
+    }
+    if !full { return move out }
+    for t in list.tools {
+        let others: Vec<str> = []
+        for o in t.others { others.push("${words_of_version(o.version)} from ${client.clean(o.from, false)}") }
+        out.tools.push(ToolLine { name: client.clean(t.name, false), version: words_of_version(t.version), from: client.clean(t.from, false), path: client.clean(t.path, false), others: std.text.join(others, ", ") })
+    }
+    for d in list.databases {
+        let parts: Vec<str> = []
+        if !d.from.is_empty() { parts.push(client.clean(d.from, false)) }
+        parts.push(if d.running { if d.port > 0 { "Running on port ${d.port}" } else { "Running" } } else { "Not running" })
+        if !d.island.is_empty() { parts.push("for ${client.clean(d.island, false)}") }
+        out.databases.push(DbLine { name: client.clean(d.name, false), detail: std.text.join(parts, " · "), running: d.running })
+    }
+    out.containers = container_view(list)
+    let managers: Vec<str> = []
+    for x in list.managers { managers.push("${client.clean(x.name, false)} ${client.clean(x.version, false)}".trim().clone()) }
+    out.managers = std.text.join(managers, ", ")
+    move out
+}
+
+/// Whether the page shows what is missing, and how often to ask.
+fn wants_tools(m: Model) -> Option<u64> {
+    match m.selected {
+        .Mac => if m.mac_tab == .Ports { .None } else { .Some(TOOLS_NS) }
+        .Home => .Some(MISSING_NS)
+        .Workspace { .. } => if current(m) is .Some(i) && m.workspaces[i].status == "failed" && m.tab == .Overview { .Some(MISSING_NS) } else { .None }
+        _ => .None
+    }
+}
+
+fn tools_tick(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    // An install is followed wherever one looks, until it has ended and been checked.
+    let following: Option<i64> = if m.tools.install is .Some(x) && x.id > 0 && x.status == "running" && due(x.asked, INSTALL_NS, now_ns) { Option.Some(x.id) } else { Option.None }
+    if following is .Some(id) && send(mut m, mut out, get(.InstallState, "/v1/tools/install/$id")) {
+        if m.tools.install.clone() is .Some(y) {
+            let x = y
+            x.asked = .Some(now_ns)
+            m.tools.install = .Some(move x)
+        }
+    }
+    let checking = if m.tools.install is .Some(x) { x.status == "done" && x.found is .None } else { false }
+    let every: Option<u64> = if wants_tools(m) is .Some(n) { .Some(n) } else if checking { .Some(MISSING_NS) } else { .None }
+    let .Some(n) = every else { return }
+    if !m.visible { return }
+    let looking = if m.tools.list is .Some(l) { l.looking } else { false }
+    let wait = if looking || checking { LOOKING_NS } else { n }
+    if due(m.tools.asked, wait, now_ns) && send(mut m, mut out, get(.Tools, "/v1/tools")) { m.tools.asked = .Some(now_ns) }
+}
+
+fn tools_answer(mut m: Model, body: str) {
+    let .Ok(got) = try std.json.decode<client.ToolList>(body) else { return }
+    if m.tools.install.clone() is .Some(y) && y.status == "done" && y.found is .None && !got.looking {
+        let x = y
+        x.found = .Some(!(got.missing.any { n => n.tool == x.tool && n.project == x.project }))
+        m.tools.install = .Some(move x)
+    }
+    m.tools.list = .Some(got.clone())
+}
+
+fn install_answer(mut m: Model, got: client.Install) {
+    let .Some(x) = m.tools.install.clone() else { return }
+    let y = x
+    // Asked for, then heard of: it must be the same one.
+    if y.id != 0 && y.id != got.id { return }
+    y.id = got.id
+    y.status = got.status.clone()
+    y.lines = got.lines.clone()
+    if y.status != "running" && y.status != "starting" {
+        // What is on the way was asked before it ended.
+        for i in 0..m.flights.len() { if m.flights[i].call is .Tools { m.flights[i].stale = true } }
+        m.tools.asked = .None
+    }
+    m.tools.install = .Some(move y)
+}
+
+/// Runs the command shown for `tool` of `project`.
+fn install(mut m: Model, mut out: Vec<Do>, tool: str, project: str) {
+    if !(m.link is .Up) { alert(mut out, "Couldn't install ${client.clean(tool, false)}", "Pulo's daemon can't be reached. Try again once it answers."); return }
+    if installing(m) { alert(mut out, "One at a time", "Wait for the install under way, or stop it."); return }
+    let .Some(list) = m.tools.list else { return }
+    let command = ""
+    for x in list.missing { if x.tool == tool && x.project == project { command = client.visible(x.how.command) } }
+    if command.is_empty() { return }
+    let f = post(.Install, "/v1/tools/install", std.json.encode(client.InstallOrder { tool: tool.clone(), project: project.clone() }))
+    f.name = tool.clone()
+    if send(mut m, mut out, f) { m.tools.install = .Some(Installing { tool: tool.clone(), project: project.clone(), command: move command }) }
+}
+
+fn stop_install(mut m: Model, mut out: Vec<Do>) {
+    if m.tools.install is .Some(x) && x.id > 0 && installing(m) {
+        let f = post(.InstallStop, "/v1/tools/install/${x.id}/stop", "")
+        f.name = x.tool.clone()
+        let _ = send(mut m, mut out, f)
+    }
+}
+
+/// All an install said, to be copied.
+fn install_text(m: Model) -> str {
+    let .Some(x) = m.tools.install else { return "" }
+    let out: Vec<str> = ["$$ ${x.command}"]
+    for l in x.lines { out.push(client.clean(l, false)) }
+    std.text.join(out, "\n")
+}
+
+// macOS jobs.
+
+/// The run that prepares macOS, when it is the one under way or the last asked for here.
+fn mac_run(m: Model) -> Option<client.CiRun> {
+    if m.ci.setup is .Some(r) && r.job == "mac" { .Some(r.clone()) } else { .None }
+}
+
+fn jobs_view(m: Model) -> JobsView {
+    let out = JobsView { state: "unknown", title: "macOS jobs", detail: "Asking what this Mac has…", can_setup: false, agreeing: false, failed: "", run: 0 }
+    let run = mac_run(m)
+    if run is .Some(r) && active(r.status) {
+        out.state = "busy"
+        out.run = r.id
+        out.title = "Setting up macOS jobs…"
+        out.detail = if r.status == "waiting" { if r.waiting_for.is_empty() { "It starts when the run before it is done." } else { client.clean(r.waiting_for, true) } }
+            else if m.ci.reading != r.id || m.ci.said_last.is_empty() { "Getting started…" }
+            else { "${m.ci.said_last}\nIt goes on if you leave this page." }
+        return move out
+    }
+    if run is .Some(r) && r.status == "failed" {
+        out.failed = if r.error is .Some(p) { client.clean(p.message, true) } else { "It didn't finish." }
+    }
+    let .Some(x) = m.ci.machine else { return move out }
+    if x.mac_ready {
+        out.state = "ready"
+        out.title = "Ready for macOS jobs"
+        out.detail = "runs-on: macos-* jobs run here, in a VM of their own. It takes ${human_bytes(x.mac_bytes)} of disk."
+        return move out
+    }
+    out.state = "off"
+    out.title = "macOS jobs aren't set up"
+    let room = if x.mac_free_mb > 0 { " The disk has ${gb(x.mac_free_mb)} free." } else { "" }
+    let how = match x.mac_setup {
+        "resume" => "The last setup stopped part way and goes on from there. It takes a few minutes."
+        "reuse" => "A macOS base is already on this Mac and is copied, so nothing is downloaded. It takes a few minutes."
+        _ => "Downloads about 26 GB from Apple, takes about an hour and keeps about 35 GB of disk."
+    }
+    out.detail = "$how It needs ${gb(x.mac_need_mb)} free while it works.$room"
+    let short = x.mac_free_mb > 0 && x.mac_free_mb < x.mac_need_mb
+    if short { out.detail = "${out.detail} Free some space first." }
+    out.can_setup = m.link is .Up && !short
+    out.agreeing = m.tools.agreeing && out.can_setup
+    move out
+}
+
+fn gb(mb: i64) -> str { "${(mb + 1023) / 1024} GB" }
+
+/// Whether a run has a macOS job that didn't run for want of the base.
+fn lacks_mac(r: client.CiRun) -> bool { (r.jobs.any { j => j.status == "unsupported" && j.note.starts_with(NO_BASE) }) }
+
+/// How the daemon's note of such a job starts.
+const NO_BASE: str = "There is no macOS base"
+
+fn jobs_tick(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    let settings = m.selected is .Settings
+    if !m.visible || !(settings || on_ci(m)) { return }
+    let busy = if mac_run(m) is .Some(r) { active(r.status) } else { false }
+    if settings && due(m.ci.asked_machine, if busy { LOOKING_NS } else { MACHINE_NS }, now_ns) && send(mut m, mut out, get(.CiMachine, "/v1/ci-setup")) { m.ci.asked_machine = .Some(now_ns) }
+    if !settings { return }
+    let .Some(r) = mac_run(m) else { return }
+    if !active(r.status) { return }
+    if due(m.ci.asked_setup, CI_BUSY_NS, now_ns) && send(mut m, mut out, get(.CiRun, "/v1/ci/${r.id}")) { m.ci.asked_setup = .Some(now_ns) }
+    if m.ci.reading != r.id || m.log_ws != -r.id { read_run(mut m, r.id) }
+    if due(m.ci.asked_log, LOG_POLL_NS, now_ns) {
+        let f = get(.CiLog, "/v1/ci/${r.id}/logs?after=${m.ci.after}")
+        f.ws = r.id
+        f.from = "${m.log_gen}"
+        if send(mut m, mut out, f) { m.ci.asked_log = .Some(now_ns) }
+    }
+}
+
+const XCODE_LICENCE: str = "https://www.apple.com/legal/sla/docs/xcode.pdf"
+const MACOS_LICENCE: str = "https://www.apple.com/legal/sla/"
+const HOMEBREW: str = "https://brew.sh"
+
+fn tools_asked(mut m: Model, mut out: Vec<Do>, a: Ask) {
+    match a {
+        .Install { tool, project } => install(mut m, mut out, tool, project)
+        .StopInstall => stop_install(mut m, mut out)
+        .CloseInstall => { if !installing(m) { m.tools.install = .None } }
+        .CopyInstall => out.push(.Copy { text: install_text(m) })
+        .GetBrew => out.push(.OpenUrl { url: HOMEBREW.clone() })
+        .JobsSetup { on } => m.tools.agreeing = on
+        .JobsAgree => {
+            if m.tools.agreeing && m.link is .Up {
+                m.tools.agreeing = false
+                let f = post(.CiSetup, "/v1/ci-setup", "{\"mac\":true,\"xcode_license\":true}")
+                f.name = "macOS jobs"
+                let _ = send(mut m, mut out, f)
+            }
+        }
+        .JobsLicence { xcode } => out.push(.OpenUrl { url: if xcode { XCODE_LICENCE.clone() } else { MACOS_LICENCE.clone() } })
+        .JobsRemove => {
+            if m.ci.machine is .Some(x) && x.mac_ready {
+                out.push(.Confirm {
+                    title: "Remove the macOS base?", text: "This frees ${human_bytes(x.mac_bytes)}. macOS jobs stop running until you set it up again, which may take an hour."
+                    button: "Remove", then: .JobsRemoveSure
+                })
+            }
+        }
+        .JobsRemoveSure => {
+            if m.link is .Up {
+                let f = Flight { id: 0, call: .MacRemove, method: "DELETE", target: "/v1/ci-setup/mac", body: "" }
+                f.name = "the macOS base"
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        _ => {}
+    }
+}

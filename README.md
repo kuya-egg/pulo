@@ -67,6 +67,16 @@ A job gets a secret only from `.pulo/ci-secrets` in your project, `NAME=value` l
 
 Linux jobs run, `ubuntu-latest` through Rosetta, and `runs-on: macos-*` jobs in a throwaway macOS VM once `pulo ci setup --mac` has made its base. It says the size and time and asks first: it downloads about 26 GB, takes about an hour, needs about 60 GB free while it works and keeps about 35 GB, with a copy of this Mac's Xcode, after you agree to Xcode's licence. If it is interrupted, running it again goes on; `pulo ci setup --mac --clear` removes it. Each macOS job gets a fresh VM of 4 GB (`pulo settings set ci-mac-memory`) that reaches the internet and nothing else: not your Mac, not your network, even as administrator. In a run with a macOS job each job has a machine of its own, so artifacts (`upload-artifact`) go from job to job, but a workflow that reads `needs.*` outputs or results is refused. Every `macos-*` label means that one macOS and Xcode. A `runs-on` from a matrix works when the values are a plain list. Windows jobs are shown as unsupported. There is no GitHub behind them: `GITHUB_TOKEN` is empty, and caches last one run.
 
+## What a project lacks
+
+```console
+$ pulo doctor
+pnpm 10 is missing (packageManager in package.json)
+  brew install pnpm
+```
+
+`pulo doctor` reads the project's version files (`package.json`, `.nvmrc`, `.tool-versions`, `go.mod` and more) and says only what surely isn't met. `pulo doctor --fix` asks before running each command, with mise, asdf or Homebrew, as you and never with `sudo`. `pulo tools` lists what your Mac has: tools and versions, databases and containers. Pulo never updates or removes any of it.
+
 ## The app
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
@@ -106,7 +116,7 @@ Then ask for something like *"make an island called fix-login and fix the login 
 - link its island to another island's app, and remove the link
 - run the project's GitHub workflows on its own code, and read what failed
 
-It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
+It can see which programs are missing, but not install them. It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
 ## Try it
 

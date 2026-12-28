@@ -22,6 +22,7 @@ pub fn main() -> u8 {
         if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "work" { return daemon.work(home, lib, std.num.parse_i64(a[2]) ?? 0) }
         if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "ci" { return daemon.ci_work(home, lib, std.num.parse_i64(a[2]) ?? 0, std.sys.Env.var("PULO_TEST_CI") ?? "") }
         if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "warm" { return daemon.warm_work(home, lib, std.num.parse_i64(a[2]) ?? 0, std.sys.Env.var("PULO_TEST_CI") ?? "") }
+        if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && (a[1] == "look" || a[1] == "install") { return daemon.tools_work(home, a[1], std.num.parse_i64(a[2]) ?? 0) }
         std.sys.Stdio.eprintln("usage: PULO_HOME=DIR daemon_tool daemon serve|work OP|ci RUN")
         2
     }

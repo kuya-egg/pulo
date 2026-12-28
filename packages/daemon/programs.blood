@@ -19,6 +19,8 @@ pub extern service Sys {
     fn ioctl(fd: i32, request: u64) -> i32 = "ioctl"
     fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
     fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    /// Without O_CREAT only: a third argument would be passed in another way.
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
     /// macOS `libproc`. Sizes are in bytes, and so is what `proc_pidinfo` returns: 0 when there's no such process.
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo"
     fn proc_listpgrppids(group: i32, @ptr mut into: [i32], size: i32) -> i32 = "proc_listpgrppids"

@@ -32,6 +32,28 @@ class Refused(Exception):
         self.code, self.message, self.hint = code, message, hint
 
 
+def made_up_tools(project):
+    """What a made-up Mac has, and what `project` lacks on it."""
+    def tool(name, version, source, path, others=()):
+        return {"name": name, "version": version, "path": path, "from": source, "others": list(others)}
+
+    def lacks(name, wanted, why, have, command, by):
+        return {"tool": name, "wanted": wanted, "why": why, "project": project, "have": have, "how": {"command": command, "by": by}}
+
+    older = {"version": "18.19.0", "path": "/Users/sam/.nvm/versions/node/v18.19.0/bin/node", "from": "nvm"}
+    return {
+        "at_ms": 1700000000000, "looking": False,
+        "managers": [{"name": "Homebrew", "version": "5.0.1", "path": "/opt/homebrew/bin/brew"}],
+        "tools": [tool("node", "22.1.0", "Homebrew", "/opt/homebrew/bin/node", [older]), tool("git", "2.49.0", "Apple", "/usr/bin/git")],
+        "databases": [{"name": "PostgreSQL 18", "from": "Homebrew", "running": True, "port": 5432, "island": ""},
+                      {"name": "Redis", "from": "Pulo", "running": False, "port": 0, "island": "shop/fix-cart"}],
+        "containers": {"engine": "OrbStack", "running": 1, "images": 3, "image_bytes": 734003200,
+                       "items": [{"name": "mailbox\x1b[31m", "image": "mail/catcher:1", "running": True, "ports": [8025]}]},
+        "missing": [lacks("pnpm", "10", "packageManager in package.json", "", "brew install pnpm", "Homebrew"),
+                    lacks("node", ">=24", "engines in package.json", "22.1.0", "", "")],
+    }
+
+
 class Fake:
     """One project and its islands. Change the attributes to shape what happens."""
 
@@ -50,6 +72,10 @@ class Fake:
         self.notes = []
         self.vanish_after = None    # operation reads before the daemon goes away
         self.ports = []
+        self.tools = made_up_tools(self.name)   # GET /v1/tools
+        self.still_looking = 1      # answers that say a look is under way
+        self.installs = []          # in the shape of docs/api.md
+        self.install_ends = "done"  # "done", "failed", or "" for one that goes on
         self.runs = []              # CI runs, newest last, in the shape of docs/api.md
         self.run_ends = "passed"    # "passed", "failed", or "" for one that goes on
         self.run_waits = ""         # why the next run waits, "" when it doesn't
@@ -222,6 +248,8 @@ class Fake:
             return 200, {"bytes": 7340032000, "free": 48318382080}
         if (method, path) == ("GET", "/v1/ports"):
             return 200, {"ports": self.ports}
+        if path == "/v1/tools" or path.startswith("/v1/tools/"):
+            return self.tool_route(method, path, body)
         if (method, path) == ("POST", "/v1/projects/open"):
             return 200, self.open(self.want(body, dir=str)["dir"])
         m = re.fullmatch(r"/v1/projects/(\d+)/(trust|workspaces)", path)
@@ -275,6 +303,40 @@ class Fake:
                 raise Refused("not_found", "There is no such island.")
             return self.island(method, w, m[2] or "", query, body)
         raise Refused("not_found", "There is nothing at this address.")
+
+    def tool_route(self, method, path, body):
+        if (method, path) == ("GET", "/v1/tools"):
+            looking, self.still_looking = self.still_looking > 0, max(0, self.still_looking - 1)
+            return 200, dict(self.tools, looking=looking)
+        if (method, path) == ("POST", "/v1/tools/install"):
+            order = self.want(body, tool=str, project=str)
+            found = [m for m in self.tools["missing"] if (m["tool"], m["project"]) == (order["tool"], order["project"])]
+            if not found:
+                raise Refused("not_found", "No trusted project of that name lacks that.", "'pulo doctor' says what is missing.")
+            job = {"id": len(self.installs) + 1, "status": "running", "lines": [], "missing": found[0]}
+            self.installs.append(job)
+            self.install_says(job, "$ " + found[0]["how"]["command"])
+            return 202, {k: job[k] for k in ("id", "status", "lines")}
+        m = re.fullmatch(r"/v1/tools/install/(\d+)(/stop)?", path)
+        if not m or int(m[1]) > len(self.installs):
+            raise Refused("not_found", "There is no such install.")
+        job = self.installs[int(m[1]) - 1]
+        if m[2] and method == "POST":
+            job["status"] = "stopped"
+        elif job["status"] == "running":
+            self.install_says(job, "==> Fetching " + job["missing"]["tool"])
+            if self.install_ends:
+                job["status"] = self.install_ends
+                if job["status"] == "done":
+                    self.tools["missing"].remove(job["missing"])
+        return 200, {k: job[k] for k in ("id", "status", "lines")}
+
+    def install_says(self, job, line):
+        job["lines"].append(line)
+        logs = os.path.join(os.path.dirname(self.sock), "logs")
+        os.makedirs(logs, exist_ok=True)
+        with open(os.path.join(logs, "install-%d.log" % job["id"]), "a") as f:
+            f.write(line + "\n")
 
     def machine(self):
         return {"ready": self.ci_ready, "base_bytes": 512000000 if self.ci_ready else 0, "warm": self.warm, "making": "",

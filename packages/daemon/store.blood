@@ -2,7 +2,7 @@
 /// memory, so the daemon or a worker can be killed at any moment.
 namespace daemon
 
-const SCHEMA: [str; 16] = [
+const SCHEMA: [str; 18] = [
     "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, root TEXT NOT NULL UNIQUE, approved TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id), name TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', error TEXT NOT NULL DEFAULT '', kept INTEGER NOT NULL DEFAULT 1, agents INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, seed_key TEXT NOT NULL DEFAULT '', inputs TEXT NOT NULL DEFAULT '', box_key TEXT NOT NULL DEFAULT '', changes INTEGER NOT NULL DEFAULT 0, copies TEXT NOT NULL DEFAULT '', UNIQUE (project, name))",
     "CREATE TABLE IF NOT EXISTS apps (workspace INTEGER NOT NULL REFERENCES workspaces(id), ord INTEGER NOT NULL, name TEXT NOT NULL, port INTEGER NOT NULL, health TEXT NOT NULL)",
@@ -29,6 +29,9 @@ const SCHEMA: [str; 16] = [
     // What a run's VM gets, when it isn't the usual: a macOS job's, or setting macOS up.
     "CREATE TABLE IF NOT EXISTS ci_mb (run INTEGER PRIMARY KEY, mb INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS ci_warm (project INTEGER PRIMARY KEY, wanted INTEGER NOT NULL DEFAULT 0, pid INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0)",
+    // The one look at the Mac's tools that may be under way, and installs; see install.blood.
+    "CREATE TABLE IF NOT EXISTS looks (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, pid INTEGER NOT NULL, started INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS installs (id INTEGER PRIMARY KEY, tool TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, status TEXT NOT NULL, at_ms INTEGER NOT NULL, pid INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0)",
 ]
 
 fn num(n: i64) -> bsqlite.OwnedVal { .Int(n) }

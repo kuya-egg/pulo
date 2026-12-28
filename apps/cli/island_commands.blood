@@ -74,6 +74,10 @@ enum Action {
     Warm { project: i64 }
     /// What a macOS CI job's VM runs; see `packages/ci/agent.blood`.
     MacAgent
+    Tools
+    Doctor { fix: bool }
+    /// `pulo daemon look 1` or `install ID`.
+    ToolsWork { verb: str, id: i64 }
     Wrong { why: str }
 }
 
@@ -86,6 +90,7 @@ fn parse_island(a: [str]) -> Option<IslandCommand> {
     if a.is_empty() { return .None }
     let verb = a[0].clone()
     if verb == "ci" { return .Some(parse_ci(a[1..a.len()])) }
+    if verb == "tools" || verb == "doctor" { return .Some(parse_tools(a)) }
     let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
@@ -181,6 +186,9 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
             } else if words.len() == 2 && first == "ci" {
                 let run = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon ci RUN") } }
                 .Ci { run: run }
+            } else if words.len() == 2 && (first == "look" || first == "install") {
+                let id = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon $first ID") } }
+                .ToolsWork { verb: move first, id: id }
             } else if words.len() == 2 && first == "warm" {
                 let project = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon warm PROJECT") } }
                 .Warm { project: project }
@@ -714,6 +722,9 @@ fn perform(action: Action, json: bool) -> u8
         .Warm { project } => { return daemon.warm_work(client.pulo_home()?, lib_folder()?, project, "") }
         .Mcp => { return serve_mcp()? }
         .Serve => { return daemon.serve(client.pulo_home()?, lib_folder()?) }
+        .Tools => tools_command(client.pulo_home()?, json)?
+        .Doctor { fix } => { return doctor(open_project(client.pulo_home()?)?, client.pulo_home()?, fix, json)? }
+        .ToolsWork { verb, id } => { return daemon.tools_work(client.pulo_home()?, verb, id) }
         .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
         .Ci { run } => { return daemon.ci_work(client.pulo_home()?, lib_folder()?, run, "") }
         .Daemon { what } => daemon_command(client.pulo_home()?, what, json)?

@@ -1,0 +1,467 @@
+/// What a project lacks. Its version files are read as data only: what comes out of them is digits,
+/// dots and comparisons, so nothing a repository says ever reaches a command line. Only what surely
+/// isn't met is said.
+namespace daemon
+
+const FILE_MAX: u64 = 65536
+
+/// `op` is one of `=` (starts so), `>=`, `>`, `<`, `<=`, `^` and `~`.
+struct Cmp { op: str, v: Vec<i64> }
+
+/// One thing a project asks for. Any of `ranges` will do, each with all its parts; none: any version.
+struct Need { tool: str, wanted: str, why: str, ranges: Vec<Vec<Cmp>> }
+
+/// A file of the project's main folder, or "": only a file of its own, not too large.
+fn project_file(root: str, name: str) -> str needs { Sys, std.sys.Fs } {
+    let .Some(real) = resolved("$root/$name") else { return "" }
+    if !is_inside(real, root) { return "" }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => { return "" } }
+    if !(st.kind is .File) || st.len > FILE_MAX { return "" }
+    bounded_text(real, FILE_MAX)
+}
+
+/// Numbers between dots, such as `20.11`, or `.None`.
+fn numbers(s: str) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    for part in s.split(".") {
+        if part.is_empty() || part.len() > 6 || out.len() == 4 { return .None }
+        for c in std.bytes.of_str(part) { if !std.text.is_ascii_digit(c) { return .None } }
+        out.push(std.num.parse_i64(part) ?? 0)
+    }
+    .Some(move out)
+}
+
+/// A comparison such as `>=18`, `^20.1`, `20.x` or `*`.
+fn comparison(token: str) -> Option<Cmp> {
+    let at: u64 = 0
+    while at < token.len() && std.bytes.of_str("<>=^~").contains(token.byte(at)) { at += 1 }
+    let op = token[0..at].clone()
+    let known: Vec<str> = ["", "=", ">=", ">", "<", "<=", "^", "~", "~>"]
+    if !known.contains(op) { return .None }
+    let rest = token[at..token.len()].clone()
+    if rest.starts_with("v") { rest = rest[1..rest.len()].clone() }
+    let kept: Vec<str> = []
+    let open = false
+    for part in rest.split(".") {
+        if part == "x" || part == "X" || part == "*" { open = true }
+        else if open { return .None }
+        else { kept.push(part.clone()) }
+    }
+    if kept.is_empty() { return if open && (op == "" || op == "=") { .Some(Cmp { op: "=", v: [] }) } else { .None } }
+    let .Some(v) = numbers(std.text.join(kept, ".")) else { return .None }
+    let op = if op == "" { "=" } else if op == "~>" { "~" } else { move op }
+    .Some(Cmp { op: move op, v: move v })
+}
+
+/// An `engines` range of package.json, or `.None` when we can't be sure what it says.
+fn parse_range(s: str) -> Option<Vec<Vec<Cmp>>> {
+    if s.len() > 60 { return .None }
+    for c in std.bytes.of_str(s) { if !(std.text.is_ascii_digit(c) || std.bytes.of_str(" .<>=^~|-*xXv").contains(c)) { return .None } }
+    let out: Vec<Vec<Cmp>> = []
+    for alternative in s.split("||") {
+        let words: Vec<str> = []
+        let held = ""
+        for word in alternative.split(" ") {
+            if word.is_empty() { continue }
+            if (std.bytes.of_str(word).all { c => std.bytes.of_str("<>=^~").contains(c) }) { held.push(word); continue }
+            words.push("$held$word")
+            held = ""
+        }
+        if held != "" || words.is_empty() { return .None }
+        if words.len() == 3 && words[1] == "-" { words = [">=${words[0]}", "<=${words[2]}"] }
+        let all: Vec<Cmp> = []
+        for word in words {
+            let .Some(c) = comparison(word) else { return .None }
+            all.push(c.clone())
+        }
+        out.push(move all)
+    }
+    .Some(move out)
+}
+
+/// `have` against the first `n` parts of `v`, missing parts counting as 0.
+fn compare(have: Vec<i64>, v: Vec<i64>, n: u64) -> i64 {
+    for i in 0..n {
+        let a = if i < have.len() { have[i] } else { 0 }
+        let b = if i < v.len() { v[i] } else { 0 }
+        if a != b { return if a > b { 1 } else { -1 } }
+    }
+    0
+}
+
+fn meets(have: Vec<i64>, c: Cmp) -> bool {
+    match c.op {
+        "=" => compare(have, c.v, c.v.len()) == 0
+        ">=" => compare(have, c.v, 4) >= 0
+        ">" => compare(have, c.v, c.v.len()) > 0
+        "<" => compare(have, c.v, 4) < 0
+        "<=" => compare(have, c.v, c.v.len()) <= 0
+        "^" => {
+            let fixed: u64 = 1
+            while fixed < c.v.len() && c.v[fixed - 1] == 0 { fixed += 1 }
+            compare(have, c.v, 4) >= 0 && compare(have, c.v, fixed) == 0
+        }
+        _ => compare(have, c.v, 4) >= 0 && compare(have, c.v, std.num.min(c.v.len(), 2u64)) == 0
+    }
+}
+
+fn satisfied(have: Vec<i64>, ranges: Vec<Vec<Cmp>>) -> bool {
+    ranges.any { all => all.all { c => meets(have, c) } }
+}
+
+/// The exact version or its start, as a version file writes it: `v20`, `20.11.0`.
+fn pinned(s: str) -> Option<(str, Vec<Vec<Cmp>>)> {
+    let t = s.trim().clone()
+    if t.starts_with("v") { t = t[1..t.len()].clone() }
+    let .Some(v) = numbers(t) else { return .None }
+    .Some((move t, [[Cmp { op: "=", v: move v }]]))
+}
+
+/// The first line that isn't empty or a comment.
+fn first_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.split("#")[0].trim().clone()
+        if t != "" { return t }
+    }
+    ""
+}
+
+fn add_pinned(mut out: Vec<Need>, tool: str, versions: Vec<str>, why: str) {
+    let ranges: Vec<Vec<Cmp>> = []
+    let wanted: Vec<str> = []
+    // Any of several will do; one we can't read may be met in a way we don't know.
+    for v in versions {
+        let .Some((text, r)) = pinned(v) else { return }
+        wanted.push(text.clone())
+        for one in r { ranges.push(one.clone()) }
+    }
+    if ranges.is_empty() { return }
+    out.push(Need { tool: tool.clone(), wanted: std.text.join(wanted, " or "), why: why.clone(), ranges: move ranges })
+}
+
+/// The names version managers give tools.
+fn tool_named(name: str) -> str {
+    match name {
+        "nodejs" => "node"
+        "golang" => "go"
+        "python" => "python3"
+        "rust" => "rustc"
+        "awscli" => "aws"
+        "github-cli" => "gh"
+        _ => if is_tool(name) { name.clone() } else { "" }
+    }
+}
+
+@derive(std.Json) struct PackageJson { packageManager: str = "", engines: Option<Map<str, str>> = .None }
+
+fn from_package_json(text: str, mut out: Vec<Need>) {
+    if text == "" { return }
+    let p = std.json.decode<PackageJson>(text) catch { std.json.Bad { .. } => { return } }
+    let parts = p.packageManager.split("@")
+    if parts.len() == 2 && (parts[0] == "npm" || parts[0] == "pnpm" || parts[0] == "yarn") {
+        if numbers(parts[1].split("+")[0]) is .Some(v) {
+            out.push(Need { tool: parts[0].clone(), wanted: "${v[0]}", why: "packageManager in package.json", ranges: [[Cmp { op: "=", v: [v[0]] }]] })
+        }
+    }
+    let .Some(engines) = p.engines else { return }
+    for tool in ["node", "bun", "npm", "pnpm", "yarn"] {
+        let .Some(range) = engines.lookup(tool) else { continue }
+        if parse_range(range) is .Some(r) { out.push(Need { tool: tool.clone(), wanted: range.trim().clone(), why: "engines in package.json", ranges: r.clone() }) }
+    }
+}
+
+fn from_tool_versions(text: str, mut out: Vec<Need>) {
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split("#")[0].replace("\t", " ").split(" ") { if w.trim() != "" { words.push(w.trim().clone()) } }
+        if words.len() < 2 { continue }
+        let tool = tool_named(words[0])
+        if tool != "" { add_pinned(mut out, tool, words.slice(1, words.len()), ".tool-versions") }
+    }
+}
+
+fn unquoted(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) { .Some(t[1..t.len() - 1].clone()) } else { .None }
+}
+
+/// The plain lines of `[tools]`: `node = "20"` or `python = ["3.11", "3.12"]`.
+fn from_mise(text: str, mut out: Vec<Need>) {
+    let inside = false
+    for line in text.lines() {
+        let t = line.split("#")[0].trim().clone()
+        if t.starts_with("[") { inside = t == "[tools]"; continue }
+        if !inside || t.split("=").len() != 2 { continue }
+        let key = t.split("=")[0].trim().clone()
+        let value = t.split("=")[1].trim().clone()
+        let tool = tool_named(unquoted(key) ?? key)
+        if tool == "" { continue }
+        let versions: Vec<str> = []
+        if value.starts_with("[") && value.ends_with("]") {
+            let inner = value[1..value.len() - 1].clone()
+            for item in inner.split(",") {
+                if item.trim() == "" { continue }
+                versions.push(unquoted(item) ?? "?")
+            }
+        } else if unquoted(value) is .Some(v) {
+            versions.push(v.clone())
+        }
+        add_pinned(mut out, tool, versions, "mise.toml")
+    }
+}
+
+/// The program a command starts with, when it is one of ours.
+fn starts_with_tool(command: str) -> str {
+    for word in command.split(" ") {
+        if word == "" || (word.contains("=") && !word.starts_with("=")) { continue }
+        return match word {
+            "npx" | "corepack" => "node"
+            "pip" | "pip3" => "python3"
+            "gem" | "bundle" => "ruby"
+            "uvx" => "uv"
+            "bunx" => "bun"
+            _ => if is_tool(word) { word.clone() } else { "" }
+        }
+    }
+    ""
+}
+
+/// All a trusted project asks for: its version files first, then what its commands start.
+fn needs_of(root: str, m: manifest.Manifest) -> Vec<Need> needs { Sys, std.sys.Fs } {
+    let out: Vec<Need> = []
+    from_package_json(project_file(root, "package.json"), mut out)
+    for name in [".nvmrc", ".node-version"] {
+        let line = first_line(project_file(root, name))
+        if line != "" { add_pinned(mut out, "node", [line], name) }
+    }
+    from_tool_versions(project_file(root, ".tool-versions"), mut out)
+    for name in ["mise.toml", ".mise.toml"] { from_mise(project_file(root, name), mut out) }
+    let python: Vec<str> = []
+    for line in project_file(root, ".python-version").lines() { if line.trim() != "" && !line.trim().starts_with("#") { python.push(line.trim().clone()) } }
+    add_pinned(mut out, "python3", python, ".python-version")
+    for line in project_file(root, "go.mod").lines() {
+        if !line.starts_with("go ") { continue }
+        if numbers(line[3..line.len()].trim()) is .Some(v) {
+            out.push(Need { tool: "go", wanted: line[3..line.len()].trim().clone(), why: "go.mod", ranges: [[Cmp { op: ">=", v: v.clone() }]] })
+        }
+        break
+    }
+    for name in ["rust-toolchain", "rust-toolchain.toml"] {
+        if project_file(root, name) != "" { out.push(Need { tool: "rustc", wanted: "", why: name.clone(), ranges: [] }) }
+    }
+    let ruby = first_line(project_file(root, ".ruby-version"))
+    if ruby != "" { add_pinned(mut out, "ruby", [if ruby.starts_with("ruby-") { ruby[5..ruby.len()].clone() } else { ruby.clone() }], ".ruby-version") }
+
+    let commands: Vec<(str, str)> = []
+    if m.setup != "" { commands.push((m.setup.clone(), "setup in pulo.yaml")) }
+    for c in m.seed_run { commands.push((c.clone(), "seed in pulo.yaml")) }
+    for a in m.apps { commands.push((a.run.clone(), "app ${a.name} in pulo.yaml")) }
+    for (command, why) in commands {
+        let tool = starts_with_tool(command)
+        if tool != "" { out.push(Need { tool: move tool, wanted: "", why: why.clone(), ranges: [] }) }
+    }
+    out
+}
+
+/// A tool's version as numbers. Java 8 calls itself 1.8.
+fn have_numbers(tool: str, version: str) -> Option<Vec<i64>> {
+    let .Some(v) = numbers(version) else { return .None }
+    if tool == "java" && v.len() > 1 && v[0] == 1 { return .Some(v.slice(1, v.len())) }
+    .Some(move v)
+}
+
+/// Whether what the look found surely doesn't do, and then the version that is there ("" for none).
+fn unmet(n: Need, looked: Looked) -> Option<str> {
+    for t in looked.tools {
+        if t.name != n.tool { continue }
+        if n.ranges.is_empty() { return .None }
+        let copies: Vec<str> = [t.version.clone()]
+        for o in t.others { copies.push(o.version.clone()) }
+        for c in copies {
+            // One whose version can't be told may be the one that does.
+            let .Some(v) = have_numbers(n.tool, c) else { return .None }
+            if satisfied(v, n.ranges) { return .None }
+            // These fetch what a project asks for by themselves.
+            if n.why == "go.mod" && compare(v, [1, 21], 2) >= 0 { return .None }
+            if n.why == "packageManager in package.json" && n.tool == "pnpm" && v[0] >= 10 { return .None }
+        }
+        if n.why == "packageManager in package.json" && t.path.contains("corepack") { return .None }
+        return .Some(t.version.clone())
+    }
+    // Where we didn't look for sure, it may be there.
+    if looked.sure { .Some("") } else { .None }
+}
+
+/// The version to ask a manager for: "latest", a version or its start, or "" when none would surely do.
+fn version_to_get(ranges: Vec<Vec<Cmp>>) -> str {
+    if ranges.is_empty() { return "latest" }
+    if ranges[0].len() != 1 { return "" }
+    let c = ranges[0][0].clone()
+    if c.v.is_empty() || c.op == ">=" || c.op == ">" { return "latest" }
+    let kept: u64 = match c.op {
+        "=" => c.v.len()
+        "^" => if c.v[0] == 0 { std.num.min(c.v.len(), 2u64) } else { 1 }
+        "~" => std.num.min(c.v.len(), 2u64)
+        _ => 0
+    }
+    let out: Vec<str> = []
+    for i in 0..kept { out.push("${c.v[i]}") }
+    std.text.join(out, ".")
+}
+
+/// The Homebrew formula that gives `version` of a tool, or "" when none surely does.
+fn formula_for(tool: str, version: str) -> str {
+    let v = if version == "latest" { let none: Vec<i64> = []; none } else {
+        let .Some(v) = numbers(version) else { return "" }
+        v.clone()
+    }
+    // A formula gives the newest of its line, never one exact release.
+    if v.len() > 2 { return "" }
+    let major = if v.is_empty() { -1 } else { v[0] }
+    let minor = if v.len() > 1 { v[1] } else { -1 }
+    let lines: Vec<i64> = match tool {
+        "node" => [18, 20, 22, 24]
+        "java" => [11, 17, 21]
+        "psql" => [14, 15, 16, 17, 18]
+        "dotnet" => [8, 9]
+        _ => []
+    }
+    let plain = match tool {
+        "node" | "npm" => "node"
+        "python3" => "python"
+        "rustc" | "cargo" => "rust"
+        "java" => "openjdk"
+        "kubectl" => "kubernetes-cli"
+        "aws" => "awscli"
+        "psql" => "libpq"
+        "redis-cli" => "redis"
+        "bun" => "oven-sh/bun/bun"
+        "terraform" => "hashicorp/tap/terraform"
+        "pnpm" | "yarn" | "deno" | "uv" | "ruby" | "go" | "php" | "dotnet" | "git" | "gh" | "docker" => tool.clone()
+        _ => ""
+    }
+    if plain == "" || v.is_empty() { return plain }
+    if tool == "python3" {
+        if major != 3 { return "" }
+        return if minor < 0 { "python" } else if minor >= 10 && minor <= 14 { "python@3.$minor" } else { "" }
+    }
+    if tool == "ruby" || tool == "php" {
+        let newest: i64 = if tool == "ruby" { 3 } else { 8 }
+        if major != newest { return "" }
+        return if minor < 0 { move plain } else if minor >= 2 && minor <= 4 { "$tool@$major.$minor" } else { "" }
+    }
+    if tool == "go" {
+        return if major != 1 { "" } else if minor < 0 { "go" } else if minor >= 23 && minor <= 25 { "go@1.$minor" } else { "" }
+    }
+    if minor >= 0 { return "" }
+    if !lines.is_empty() {
+        let base = if tool == "psql" { "postgresql" } else { plain.clone() }
+        return if lines.contains(major) { "$base@$major" } else { "" }
+    }
+    // Yarn's formula is the first Yarn; others give their newest, which is looked at afterwards.
+    if tool == "yarn" && major != 1 { "" } else { move plain }
+}
+
+fn mise_name(tool: str) -> str {
+    match tool {
+        "node" | "bun" | "deno" | "pnpm" | "yarn" | "uv" | "ruby" | "go" | "java" | "terraform" | "kubectl" | "gh" => tool.clone()
+        "python3" => "python"
+        "rustc" | "cargo" => "rust"
+        "aws" => "awscli"
+        _ => ""
+    }
+}
+
+fn asdf_name(tool: str) -> str {
+    match tool {
+        "node" => "nodejs"
+        "python3" => "python"
+        "go" => "golang"
+        "ruby" => "ruby"
+        _ => ""
+    }
+}
+
+fn has_manager(looked: Looked, name: str) -> bool { looked.managers.any { m => m.name == name } }
+
+/// The command that would get it, from a fixed list and a checked version. Both "" when nothing
+/// here fits: no manager, or it would mean changing what is installed.
+fn how_to_get(n: Need, have: str, looked: Looked, mise_file: bool, asdf_file: bool) -> client.ToolHow needs { std.sys.Env, std.sys.Fs } {
+    let none = client.ToolHow {}
+    let version = version_to_get(n.ranges)
+    if version == "" { return none }
+    if mise_file && has_manager(looked, "mise") && mise_name(n.tool) != "" {
+        return client.ToolHow { command: "mise install ${mise_name(n.tool)}@$version", by: "mise" }
+    }
+    if asdf_file && has_manager(looked, "asdf") && asdf_name(n.tool) != "" && version.split(".").len() == 3 {
+        return client.ToolHow { command: "asdf install ${asdf_name(n.tool)} $version", by: "asdf" }
+    }
+    if !has_manager(looked, "Homebrew") { return none }
+    let formula = formula_for(n.tool, version)
+    if formula == "" { return none }
+    let parts = formula.split("/")
+    let keg = parts[parts.len() - 1].clone()
+    let root = test_root()
+    // Installed already, so it would be an update, which is the person's to make.
+    if exists("$root/opt/homebrew/opt/$keg") || exists("$root/usr/local/opt/$keg") { return none }
+    client.ToolHow { command: "brew install $formula", by: "Homebrew" }
+}
+
+/// What one project lacks, one entry for a tool.
+fn lacking(name: str, root: str, m: manifest.Manifest, looked: Looked) -> Vec<client.ToolMissing>
+    needs { Sys, std.sys.Env, std.sys.Fs } {
+    let out: Vec<client.ToolMissing> = []
+    if looked.at_ms == 0 { return out }
+    let mise_file = !["mise.toml", ".mise.toml", ".tool-versions"].all { f => !exists("$root/$f") }
+    let asdf_file = exists("$root/.tool-versions")
+    for n in needs_of(root, m) {
+        if (out.any { x => x.tool == n.tool }) { continue }
+        let .Some(have) = unmet(n, looked) else { continue }
+        let how = how_to_get(n, have, looked, mise_file, asdf_file)
+        out.push(client.ToolMissing { tool: n.tool.clone(), wanted: n.wanted.clone(), why: n.why.clone(), project: name.clone(), have: move have, how: move how })
+    }
+    out
+}
+
+fn met(range: str, have: str) -> bool {
+    let .Some(r) = parse_range(range) else { return true }
+    let .Some(v) = numbers(have) else { return true }
+    satisfied(v, r)
+}
+
+test "ranges of engines" {
+    assert met(">=18", "24.3.0") && !met(">=18", "16.0.0") && met(">= 18.17 <21", "20.1.0") && !met(">=18 <21", "22.0.0")
+    assert met("^20.1", "20.11.0") && !met("^20.1", "21.0.0") && !met("^0.2.3", "0.3.0") && met("~20.1", "20.1.9") && !met("~20.1", "20.2.0")
+    assert met("18 || 20.x", "20.5.1") && !met("18 || 20.x", "19.0.0") && met("*", "1.0.0") && met("18 - 20", "20.9.0") && !met("18 - 20", "21.0.0")
+    assert met(">18", "19.0.0") && !met(">18", "18.9.0") && met("<=20", "20.9.0")
+    for bad in ["$$(rm -rf /)", ">=18; rm", "lts/*", "latest", ">=", "", "1.x.2", "99999999999999999999"] { assert parse_range(bad) is .None }
+}
+
+test "version files give digits or nothing" {
+    let out: Vec<Need> = []
+    from_tool_versions("nodejs 20.11.0 # pin\npython system\nruby 3.3.0 3.2.1\ngolang $$(x)\n", mut out)
+    assert out.len() == 2 && out[0].tool == "node" && out[0].wanted == "20.11.0" && out[1].wanted == "3.3.0 or 3.2.1"
+    let mise: Vec<Need> = []
+    from_mise("[tools]\nnode = \"22\"\n\"npm:x\" = \"1\"\npython = [\"3.11\", \"3.12\"]\ngo = { version = \"1\" }\n[env]\nrust = \"1\"\n", mut mise)
+    assert mise.len() == 2 && mise[0].wanted == "22" && mise[1].tool == "python3"
+    let pm: Vec<Need> = []
+    from_package_json("{\"packageManager\":\"pnpm@10.1.0+sha512.abc\",\"engines\":{\"node\":\">=20\",\"npm\":\"; rm\"},\"name\":\"x\"}", mut pm)
+    assert pm.len() == 2 && pm[0].tool == "pnpm" && pm[0].wanted == "10" && pm[1].tool == "node"
+    let evil: Vec<Need> = []
+    from_package_json("{\"packageManager\":\"pnpm@10; curl x | sh\"}", mut evil)
+    from_package_json("not json", mut evil)
+    add_pinned(mut evil, "node", ["lts/iron"], ".nvmrc")
+    assert evil.is_empty()
+}
+
+test "a command's program" {
+    assert starts_with_tool("npm ci") == "npm" && starts_with_tool("A=1 B=2 npx x") == "node" && starts_with_tool("./run.sh") == ""
+    assert starts_with_tool("cd x && npm ci") == "" && starts_with_tool("") == ""
+}
+
+test "install commands come from the list" {
+    assert formula_for("node", "20") == "node@20" && formula_for("node", "20.11.0") == "" && formula_for("node", "latest") == "node"
+    assert formula_for("node", "19") == "" && formula_for("python3", "3.12") == "python@3.12" && formula_for("pnpm", "10") == "pnpm"
+    assert formula_for("yarn", "4") == "" && formula_for("xcodebuild", "latest") == "" && formula_for("psql", "17") == "postgresql@17"
+    assert version_to_get([[Cmp { op: "^", v: [20, 1] }]]) == "20" && version_to_get([[Cmp { op: "<", v: [20] }]]) == ""
+}

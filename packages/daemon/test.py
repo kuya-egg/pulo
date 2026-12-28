@@ -9,7 +9,7 @@ test.py vm_links    two projects with real VMs, one linked to the other: run too
 DAEMON=path skips the build. Needs the images in ~/.cache/pulo/test-images (tests/pulo.py gets
 them). Uses ports 48500-49999.
 """
-import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request, hashlib, http.server
+import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request, hashlib, http.server, socketserver
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pulo", "test-images")
@@ -224,6 +224,11 @@ def write(path, text):
         f.write(text)
 
 
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
 def until(what, check, seconds=15):
     end = time.time() + seconds
     while time.time() < end:
@@ -286,7 +291,7 @@ apps:
 
 
 class Pulo:
-    def __init__(self, name, first, manifest=MANIFEST, commit=True, grace=600_000, health=60_000, lib=None):
+    def __init__(self, name, first, manifest=MANIFEST, commit=True, grace=600_000, health=60_000, lib=None, env=None):
         self.base = f"{W}/{name}"
         self.home = f"{self.base}/home"
         self.repo = f"{self.base}/my repo"  # a space, as people have them
@@ -313,6 +318,7 @@ class Pulo:
         if not lib:
             self.env["PULO_TEST_ENGINE"] = f"{TOOLS}/engine.py"
             self.env["PULO_TEST_CI"] = f"{TOOLS}/ci.py"
+        self.env.update(env or {})
         self.first = first
         self.start()
 
@@ -1152,6 +1158,128 @@ def ci_left(p):
     packs = [r for r in os.listdir(f"{p.home}/ci/runs") if os.path.exists(f"{p.home}/ci/runs/{r}/pack")]
     until("no stand-in is left", lambda: not [c for c in p.programs() if "ci.py" in c])
     assert not packs, packs
+
+
+def program(path, body):
+    write(path, "#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+
+
+class Engine(http.server.BaseHTTPRequestHandler):
+    """A container engine's socket, with names that hold anything."""
+    asked = []
+    def log_message(self, *a): pass
+    def address_string(self): return "engine"
+    def do_GET(self):
+        self.asked.append(self.path)
+        if self.path.startswith("/containers/json"):
+            out = [{"Names": ["/secret-web\x1b]0;x\x07\x1b[31m\n"], "Image": "nginx", "State": "running", "Ports": [{"PublicPort": 8080}]},
+                   {"Names": ["/store"], "Image": "library/postgres:17", "State": "exited", "Ports": []}]
+        else:
+            out = [{"Size": 100}, {"Size": 23}]
+        body = json.dumps(out).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def do_POST(self):
+        self.asked.append("POST " + self.path)
+    do_DELETE = do_POST
+
+
+def case_tools():
+    """A pretend Mac: its tools and managers, what a project lacks, and installing it with a stand-in."""
+    mac = f"{W}/mac"
+    root, user = f"{mac}/root", f"{mac}/user"
+    brew, bin_ = f"{root}/opt/homebrew", f"{root}/opt/homebrew/bin"
+    os.makedirs(bin_)
+    os.makedirs(user)
+    program(f"{bin_}/brew", f"""[ "$1" = --version ] && {{ echo "Homebrew 4.9.9"; exit 0; }}
+echo "$*" >> {mac}/asked
+echo "==> Fetching $2"
+case "$*" in
+  "install pnpm") printf '#!/bin/sh\\necho 10.2.0\\n' > {bin_}/pnpm; chmod +x {bin_}/pnpm ;;
+  "install node") echo "sudo: a password is required" >&2; exit 1 ;;
+  "install yarn") sleep 30 ;;
+esac
+""")
+    program(f"{bin_}/node", "echo v18.1.0\n")
+    program(f"{bin_}/deno", "sleep 30; echo 9.9.9\n")
+    program(f"{bin_}/bun", "exec yes 1.2.3\n")
+    program(f"{bin_}/uv", "printf '\\033]0;x\\007\\033[31muv 0.5.1\\n'\n")
+    program(f"{bin_}/ruby", "echo ruby 3.3.0; exit 1\n")
+    os.makedirs(f"{brew}/Cellar/postgresql@17/17.2/bin")
+    os.makedirs(f"{brew}/opt")
+    os.symlink("../Cellar/postgresql@17/17.2", f"{brew}/opt/postgresql@17")
+    os.makedirs(f"{user}/.nvm/versions/node/v16.3.0/bin")
+    program(f"{user}/.nvm/versions/node/v16.3.0/bin/node", "echo v16.3.0\n")
+    program(f"{mac}/shell", f"""echo "start files say __PULO_PATH__ /tmp"
+shift
+PATH="{bin_}:{mac}/nodot/node_modules/.bin:relative" exec /bin/sh -c "$1"
+""")
+    Engine.asked = []
+    engine = socketserver.ThreadingUnixStreamServer(f"{mac}/docker.sock", Engine)
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+
+    manifest = "version: 1\nname: shop\napps:\n  web:\n    run: yarn dev\n"
+    env = {"HOME": user, "SHELL": f"{mac}/shell", "PULO_TEST_ROOT": root,
+           "DOCKER_HOST": f"unix://{mac}/docker.sock", "PULO_TOOLS_ASK_MS": "2000", "PATH": "/usr/bin:/bin"}
+    p = Pulo("tools", 49980, manifest=manifest, env=env)
+    write(f"{p.repo}/package.json", json.dumps({"packageManager": "pnpm@10.1.0", "engines": {"node": ">=22", "bun": ">=99"}}))
+    write(f"{p.repo}/.nvmrc", f"$(touch {mac}/owned)\n")
+    write(f"{p.repo}/.tool-versions", "ruby 1.0.0\n" + "#" * 70000)
+    write(f"{mac}/outside", "2.7\n")
+    os.symlink(f"{mac}/outside", f"{p.repo}/.python-version")
+    write(f"{p.repo}/go.mod", "module x\n\ngo 1.22\n")
+    os.mkfifo(f"{p.repo}/.ruby-version")
+    os.makedirs(f"{p.repo}/node_modules/.bin")
+    program(f"{p.repo}/node_modules/.bin/php", f"touch {mac}/owned; echo 8.0.0\n")
+
+    def listed():
+        return until("a look is over", lambda: (lambda t: t if not t["looking"] and t["at_ms"] else None)(p.ok("GET", "/v1/tools")), 20)
+
+    p.open(trust=False)
+    t = listed()
+    assert t["missing"] == [], "an untrusted project's files aren't read"
+    assert [(m["name"], m["version"]) for m in t["managers"]] == [("Homebrew", "4.9.9")], t["managers"]
+    tools = {x["name"]: x for x in t["tools"]}
+    assert set(tools) == {"node", "deno", "bun", "uv", "ruby"}, sorted(tools)
+    assert [tools[n]["version"] for n in ("node", "deno", "bun", "uv", "ruby")] == ["18.1.0", "unknown", "unknown", "0.5.1", "unknown"], t["tools"]
+    assert tools["node"]["from"] == "Homebrew" and [(o["version"], o["from"]) for o in tools["node"]["others"]] == [("16.3.0", "nvm")], tools["node"]
+    assert [(d["name"], d["from"], d["running"]) for d in t["databases"]] == [("PostgreSQL 17", "Homebrew", False), ("PostgreSQL (store)", "Docker", False)], t["databases"]
+    c = t["containers"]
+    assert c["engine"] == "Docker" and (c["running"], c["images"], c["image_bytes"]) == (1, 2, 123), c
+    assert c["items"][0] == {"name": "secret-web", "image": "nginx", "running": True, "ports": [8080]}, c
+    assert all(not a.startswith("POST") for a in Engine.asked), Engine.asked
+    assert p.ok("GET", "/v1/tools")["at_ms"] == t["at_ms"], "at most every 30 s"
+
+    p.open()
+    missing = {m["tool"]: m for m in listed()["missing"]}
+    assert set(missing) == {"pnpm", "node", "go", "yarn"}, missing
+    assert missing["pnpm"] == {"tool": "pnpm", "wanted": "10", "why": "packageManager in package.json", "project": "shop", "have": "",
+                               "how": {"command": "brew install pnpm", "by": "Homebrew"}}, missing["pnpm"]
+    assert missing["node"]["have"] == "18.1.0" and missing["node"]["how"]["command"] == "brew install node", missing["node"]
+    assert missing["go"]["how"]["command"] == "brew install go" and missing["yarn"]["why"] == "app web in pulo.yaml", missing
+
+    def ended(i):
+        return until("the install ends", lambda: (lambda o: o if o["status"] != "running" else None)(p.ok("GET", f"/v1/tools/install/{i}")), 20)
+
+    p.refused("not_found", "POST", "/v1/tools/install", {"tool": "php", "project": "shop"})
+    p.refused("not_found", "POST", "/v1/tools/install", {"tool": "pnpm", "project": "other"})
+    first = p.ok("POST", "/v1/tools/install", {"tool": "pnpm", "project": "shop"})
+    done = ended(first["id"])
+    assert done["status"] == "done" and done["lines"][0] == "$ brew install pnpm" and "==> Fetching pnpm" in done["lines"], done
+    assert "pnpm" not in {m["tool"] for m in p.ok("GET", "/v1/tools")["missing"]}, "looked again"
+    failed = ended(p.ok("POST", "/v1/tools/install", {"tool": "node", "project": "shop"})["id"])
+    assert failed["status"] == "failed" and "run it in Terminal: brew install node" in failed["lines"][-1], failed
+    slow = p.ok("POST", "/v1/tools/install", {"tool": "yarn", "project": "shop"})
+    until("it says something", lambda: "==> Fetching yarn" in p.ok("GET", f"/v1/tools/install/{slow['id']}")["lines"])
+    p.refused("workspace_busy", "POST", "/v1/tools/install", {"tool": "go", "project": "shop"})
+    assert p.ok("POST", f"/v1/tools/install/{slow['id']}/stop")["status"] == "stopped"
+    until("its programs are gone", lambda: f"{bin_}/brew" not in sh("/bin/ps", "-axo", "command="))
+    assert read_text(f"{mac}/asked") == "install pnpm\ninstall node\ninstall yarn\n"
+    assert not os.path.exists(f"{mac}/owned"), "nothing of a project was run"
+    log = read_text(f"{p.home}/daemon.log")
+    assert "secret-web" not in log and "store" not in log, "other people's names stay out of logs"
+    engine.shutdown()
 
 
 def case_ci():

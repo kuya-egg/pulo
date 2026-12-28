@@ -1,0 +1,130 @@
+/// This Mac's Tools, Databases and Containers, the missing things wherever they are told of, the
+/// progress of an install, and macOS jobs, as they are drawn.
+namespace pulo_mac
+
+fn mac_page(s: Screen, mut out: Vec<appkit.FormItem>) {
+    if message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) }
+    let .Some(t) = s.tools else { return }
+    if s.mac_tab == .Tools { install_card(t, mut out) }
+    if !t.known {
+        out.push(.Card([.Row(appkit.Line { symbol: appkit.BUSY.clone(), tint: .Bright, strong: true, title: "Looking at this Mac…", detail: "What is installed, what runs and what your projects lack." })]))
+        return
+    }
+    match s.mac_tab {
+        .Tools => tools_tab(s, t, mut out)
+        .Databases => databases_tab(t, mut out)
+        _ => containers_tab(t, mut out)
+    }
+    out.push(.Paragraph { text: "${if s.mac_tab == .Tools { "Pulo installs only what you ask it to." } else { "Pulo only looks." }} It never stops, updates or removes anything it didn't make." })
+}
+
+fn tools_tab(s: Screen, t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
+    if !t.missing.is_empty() {
+        out.push(.Heading { text: "Missing for your projects" })
+        missing_cards(t, mut out)
+    }
+    out.push(.Heading { text: "Installed" })
+    let rows: Vec<appkit.FormItem> = []
+    for x in t.tools {
+        let detail = if x.others.is_empty() { x.path.clone() } else { "${x.path} · also ${x.others}" }
+        rows.push(.Row(appkit.Line { title: "${x.name} ${x.version}", detail: move detail, mono_detail: true, inline: true, trailing: x.from.clone() }))
+    }
+    if rows.is_empty() { rows.push(.Row(appkit.Line { symbol: "wrench.and.screwdriver", tint: .Quiet, title: "No developer tools found", detail: "Pulo looks in your shell's PATH and the usual managers' folders." })) }
+    out.push(.Card(move rows))
+    out.push(.Paragraph { text: if t.managers.is_empty() { "No installer found: Pulo installs with Homebrew or mise. Homebrew is a free installer for developer tools." } else { "Installs use ${t.managers}." } })
+}
+
+fn databases_tab(t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
+    let rows: Vec<appkit.FormItem> = []
+    for d in t.databases {
+        rows.push(.Row(appkit.Line { symbol: if d.running { "play.circle" } else { "pause.circle" }, tint: if d.running { .Good } else { .Quiet }, spoken: if d.running { "Running" } else { "Not running" }, title: d.name.clone(), detail: d.detail.clone() }))
+    }
+    if rows.is_empty() { rows.push(.Row(appkit.Line { symbol: "cylinder", tint: .Quiet, title: "No databases found", detail: "Pulo looks for Homebrew's, Postgres.app's, containers and its own." })) }
+    out.push(.Card(move rows))
+}
+
+fn containers_tab(t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
+    let c = t.containers.clone()
+    if c.engine.is_empty() {
+        out.push(.Card([.Row(appkit.Line { symbol: "shippingbox", tint: .Quiet, strong: true, title: "No container engine is running", detail: "Docker Desktop and OrbStack show here once one runs. Pulo doesn't start one." })]))
+        return
+    }
+    out.push(.Card([.Row(appkit.Line { symbol: "shippingbox", tint: .Bright, strong: true, title: c.engine.clone(), detail: c.summary.clone() })]))
+    let rows: Vec<appkit.FormItem> = []
+    for x in c.items {
+        let state = if !x.running { "Stopped" } else if x.ports.is_empty() { "Running" } else { "Port ${x.ports}" }
+        rows.push(.Row(appkit.Line { symbol: if x.running { "play.circle" } else { "pause.circle" }, tint: if x.running { .Good } else { .Quiet }, spoken: if x.running { "Running" } else { "Stopped" }, title: x.name.clone(), detail: x.image.clone(), mono_detail: true, trailing: state }))
+    }
+    if rows.is_empty() { return }
+    out.push(.Heading { text: "Containers" })
+    out.push(.Card(move rows))
+}
+
+/// Each missing thing with what would run, so that Install says nothing the person hasn't read.
+fn missing_cards(t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
+    for i in 0..t.missing.len() {
+        let x = t.missing[i].clone()
+        let asks = appkit.Line { symbol: "exclamationmark.triangle.fill", tint: .Warning, spoken: "Missing", strong: true, title: x.title.clone(), detail: x.why.clone() }
+        let answer = if !x.command.is_empty() {
+            let with = if x.by.is_empty() { "" } else { " with ${x.by}" }
+            appkit.Line {
+                title: x.command.clone(), mono_title: true, strong: true
+                detail: if x.waits { "Waits for the install under way." } else { "Install runs exactly this$with, as you, without sudo." }
+                buttons: [appkit.Button { id: INSTALL + i.to_i64(), title: "Install", label: "Install ${x.tool}", primary: !x.waits, enabled: !x.waits }]
+            }
+        } else if t.no_manager {
+            appkit.Line {
+                title: "Pulo has no installer to use", strong: true
+                detail: "It installs with Homebrew or mise, and this Mac has neither. Homebrew is a free installer for developer tools."
+                buttons: [button(INSTALL + i.to_i64(), "Get Homebrew", false)]
+            }
+        } else {
+            appkit.Line { title: "Pulo has no command that installs this", strong: true, detail: "Install it the way you usually would, then look here again." }
+        }
+        out.push(.Card([.Row(asks), .Row(answer)]))
+    }
+}
+
+fn step_mark(word: str) -> appkit.Mark { match word { "done" => .Done, "failed" => .Failed, "running" => .Running, _ => .Waiting } }
+
+/// An install as two joined steps and what it said.
+fn install_card(t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
+    let .Some(x) = t.install else { return }
+    let buttons: Vec<appkit.Button> = if x.running { [button(INSTALL_STOP, "Stop", false)] } else { [button(INSTALL_COPY, "Copy Output", false), button(INSTALL_CLOSE, "Close", false)] }
+    let rows: Vec<appkit.FormItem> = [
+        .Row(appkit.Line { symbol: if x.running { appkit.BUSY.clone() } else if x.done { "checkmark.circle" } else { "xmark.octagon.fill" }, tint: if x.running { .Bright } else if x.done { .Good } else { .Bad }, strong: true, title: x.title.clone(), detail: x.detail.clone(), buttons: move buttons })
+        .Step(appkit.Step { mark: step_mark(x.run), name: "Run the command", detail: x.command.clone(), first: true, key: "run" })
+        .Step(appkit.Step { mark: step_mark(x.check), name: "Check that it is there", after: x.run == "done", last: true, key: "check" })
+    ]
+    if !x.lines.is_empty() { rows.push(.Row(appkit.Line { title: x.lines.clone(), mono_title: true })) }
+    out.push(.Card(move rows))
+}
+
+fn jobs_card(j: JobsView, mut out: Vec<appkit.FormItem>) {
+    out.push(.Heading { text: "macOS jobs" })
+    if j.agreeing {
+        out.push(.Card([
+            .Row(appkit.Line {
+                symbol: "doc.text", tint: .Bright, strong: true, title: "Last step: agree to Xcode's licence"
+                detail: "The VM gets a copy of this Mac's Xcode, under your licence for it (the Xcode and Apple SDKs Agreement) and macOS's."
+                buttons: [button(JOBS_XCODE_LICENCE, "Read Xcode's", false), button(JOBS_MAC_LICENCE, "Read macOS's", false)]
+            })
+            .Row(appkit.Line { title: "Nothing is downloaded until you agree.", buttons: [button(JOBS_CANCEL, "Cancel", false), button(JOBS_AGREE, "Agree and Set Up", true)] })
+        ]))
+        return
+    }
+    let (symbol, tint) = match j.state {
+        "ready" => ("checkmark.circle", appkit.Tint.Good)
+        "busy" => (appkit.BUSY.clone(), appkit.Tint.Bright)
+        "off" => ("arrow.down.circle", appkit.Tint.Plain)
+        _ => (appkit.BUSY.clone(), appkit.Tint.Bright)
+    }
+    let buttons: Vec<appkit.Button> = if j.state == "ready" { [button(JOBS_REMOVE, "Remove…", false)] }
+        else if j.state == "busy" { [button(JOBS_STOP, "Stop", false)] }
+        else if j.can_setup { [button(JOBS_SETUP, "Set Up…", false)] }
+        else { [] }
+    let rows: Vec<appkit.FormItem> = []
+    if !j.failed.is_empty() { rows.push(.Row(appkit.Line { symbol: "xmark.octagon.fill", tint: .Bad, strong: true, title: "The last setup didn't finish", detail: j.failed.clone() })) }
+    rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, strong: true, title: j.title.clone(), detail: j.detail.clone(), buttons: move buttons }))
+    out.push(.Card(move rows))
+}

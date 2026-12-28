@@ -17,5 +17,5 @@ Package {
         Dep { name: "vz", allow_ffi: true }
         Dep { name: "wire" }
     ]
-    ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "ioctl", "kill", "mach_timebase_info", "poll", "proc_listchildpids", "proc_listpgrppids", "proc_listpids", "proc_pid_rusage", "proc_pidfdinfo", "proc_pidinfo", "proc_pidpath", "read", "sysctlbyname", "unlink", "waitpid", "write"] }
+    ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "ioctl", "kill", "mach_timebase_info", "open", "poll", "proc_listchildpids", "proc_listpgrppids", "proc_listpids", "proc_pid_rusage", "proc_pidfdinfo", "proc_pidinfo", "proc_pidpath", "read", "sysctlbyname", "unlink", "waitpid", "write"] }
 }

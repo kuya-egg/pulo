@@ -45,7 +45,7 @@ It fixes three problems:
 - Freezing a running VM and resuming it later. Apple's framework offers this, but [others found](https://encore.dev/blog/firecracker-apple-silicon) it needs a permission Apple doesn't give outside developers. A stopped island boots again instead.
 - Mounting Mac folders into containers
 - amd64 images, private registries, GPUs and Kubernetes
-- Local CI, and managing Node, Python or other runtimes
+- Updating or removing Node, Python or other runtimes, or installing a package manager
 - Deleting things Pulo didn't create
 - Launching the agents themselves
 - HTTPS for local URLs, teams, accounts and telemetry
@@ -211,7 +211,8 @@ Every command accepts `--json`.
 | `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--mac] [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, makes (`--mac`) or removes (`--mac --clear`) the macOS base, or removes the warm disks |
 | `pulo seed` | Rebuilds the seed disk |
 | `pulo export compose` | Writes a Compose file for deployment, with a test |
-| `pulo doctor` | Checks the setup and prints a fix for each problem |
+| `pulo tools` | Lists the Mac's developer tools, databases and containers |
+| `pulo doctor [--fix]` | Says what the project here lacks and the command for each; `--fix` asks before running each. Exits 1 when something is missing |
 | `pulo mcp` | Runs the MCP server for the current folder |
 | `pulo daemon start\|stop\|status` | Controls the daemon, which starts by itself when needed |
 | `pulo box <command>` | Runs containers without a project; see [the engine](engine.md) |
@@ -344,8 +345,9 @@ Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` 
 | `run` and `stop` | Start and stop a long-running command that Pulo tracks |
 | `connect` and `disconnect` | Link the session's own island to an app of any island on the Mac, or remove the link |
 | `ci_run`, `ci_status`, `ci_logs` and `ci_stop` | Run the project's workflows on the session's own island, and follow or stop those runs |
+| `tools_missing` | Lists what the project needs that the Mac lacks; agents can't install it |
 
-No tool destroys an island. That stays with you.
+No tool destroys an island or installs anything. That stays with you.
 
 ### Cleanup
 
@@ -356,6 +358,13 @@ No tool destroys an island. That stays with you.
 5. Pulo never stops a program outside its islands unless you ask it to in the app.
 
 `pulo stop` turns the automatic stop back on.
+
+## Tools
+
+Pulo shows what a developer has on the Mac: tools and their versions, databases and containers, and what a trusted project lacks. It looks; it changes only what the person asks for, and never removes, stops or updates what it didn't make.
+
+- Looking runs no project code: a fixed list of tools is asked its version outside any project, with a time limit. A repository's version files are read as data: only digits and comparisons come out of them.
+- Installing takes a click or a yes to the exact command, which comes from a fixed list and a checked version. It uses the manager that is there (mise, asdf or Homebrew), runs as you without `sudo`, one at a time, and can be stopped.
 
 ## Mac app
 

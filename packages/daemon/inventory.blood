@@ -1,0 +1,209 @@
+/// The databases and containers on this Mac. Only looked at: the container engine is asked over
+/// its own socket with GET, and nothing is asked when none runs. Other people's names and values
+/// never go to logs.
+namespace daemon
+
+const ENGINE_MS: u64 = 3000
+const CONTAINERS_MAX: u64 = 200
+
+@derive(std.Json) struct EnginePort { PublicPort: i64 = 0 }
+@derive(std.Json) struct EngineContainer { Names: Vec<str>, Image: str = "", State: str = "", Ports: Vec<EnginePort> = [] }
+@derive(std.Json) struct EngineImage { Size: i64 = 0 }
+
+/// Other programs' names can hold anything.
+fn shown_name(s: str, max: u64) -> str {
+    let out = client.clean(s, false).trim().clone()
+    if out.len() > max { out = out[0..out.floor_char_boundary(max)].clone() }
+    out
+}
+
+/// The engine sockets to try, each with the name of its engine.
+fn engine_sockets() -> Vec<(str, str)> needs { std.sys.Env } {
+    let said = std.sys.Env.var("DOCKER_HOST") ?? ""
+    let paths: Vec<str> = []
+    if said != "" {
+        if said.starts_with("unix://") { paths.push(said[7..said.len()].clone()) }
+    } else {
+        let user = user_home()
+        paths = ["$user/.orbstack/run/docker.sock", "$user/.docker/run/docker.sock", "$user/.colima/default/docker.sock", "${test_root()}/var/run/docker.sock"]
+    }
+    let out: Vec<(str, str)> = []
+    for p in paths {
+        let engine = if p.contains(".orbstack") { "OrbStack" } else if p.contains("/.docker/") { "Docker Desktop" } else if p.contains("/.colima/") { "Colima" } else { "Docker" }
+        out.push((p.clone(), engine.clone()))
+    }
+    out
+}
+
+/// One GET of an engine, or `.None` when it isn't answered well and in time.
+fn engine_get(socket: str, target: str) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let r = client.Request.begin(socket, "GET", target, "")
+    let until = std.perf.now_ns() + ENGINE_MS * 1_000_000
+    let got: Option<str> = .None
+    while true {
+        if r.advance() is .Some(o) {
+            if o is .Answered { status: 200, body } { got = .Some(body.clone()) }
+            break
+        }
+        if std.perf.now_ns() > until { break }
+        std.time.sleep(std.time.millis(5))
+    }
+    r.cancel()
+    got
+}
+
+fn parse_containers(body: str) -> Option<Vec<client.ToolContainer>> {
+    let list = std.json.decode<Vec<EngineContainer>>(body) catch { std.json.Bad { .. } => { return .None } }
+    let out: Vec<client.ToolContainer> = []
+    for c in list {
+        if out.len() >= CONTAINERS_MAX { break }
+        let first = if c.Names.is_empty() { "" } else { c.Names[0].clone() }
+        let name = if first.starts_with("/") { first[1..first.len()].clone() } else { first.clone() }
+        let ports: Vec<i64> = []
+        for p in c.Ports { if p.PublicPort > 0 && p.PublicPort < 65536 && !ports.contains(p.PublicPort) && ports.len() < 32 { ports.push(p.PublicPort) } }
+        ports.sort()
+        out.push(client.ToolContainer { name: shown_name(name, 100), image: shown_name(c.Image, 150), running: c.State == "running", ports: move ports })
+    }
+    .Some(move out)
+}
+
+/// The containers of the first engine that answers. No engine: `engine` is "".
+fn containers() -> client.ToolContainers needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for (socket, engine) in engine_sockets() {
+        // Not there: nothing runs, and nothing is asked.
+        if !exists(socket) { continue }
+        let .Some(body) = engine_get(socket, "/containers/json?all=1") else { continue }
+        let .Some(items) = parse_containers(body) else { continue }
+        let running: i64 = 0
+        for c in items { if c.running { running += 1 } }
+        let images: i64 = 0
+        let bytes: i64 = 0
+        if engine_get(socket, "/images/json") is .Some(said) {
+            let list: Vec<EngineImage> = std.json.decode<Vec<EngineImage>>(said) catch { std.json.Bad { .. } => { let none: Vec<EngineImage> = []; none } }
+            images = list.len().to_i64()
+            for i in list { if i.Size > 0 && i.Size < 1_000_000_000_000_000 { bytes += i.Size } }
+        }
+        return client.ToolContainers { engine: engine.clone(), running: running, items: move items, images: images, image_bytes: bytes }
+    }
+    client.ToolContainers {}
+}
+
+/// What a database is called, from a formula's, image's or program's name, or "".
+fn database_name(word: str) -> str {
+    let parts = word.split("@")[0].split("/")
+    let base = parts[parts.len() - 1].split(":")[0].clone()
+    match base {
+        "postgresql" | "postgres" | "postgis" | "pgvector" => "PostgreSQL"
+        "mysql" | "mysqld" | "mysql-server" => "MySQL"
+        "mariadb" | "mariadbd" => "MariaDB"
+        "redis" | "redis-server" => "Redis"
+        "valkey" | "valkey-server" => "Valkey"
+        "mongo" | "mongod" | "mongodb-community" => "MongoDB"
+        "clickhouse" | "clickhouse-server" => "ClickHouse"
+        _ => ""
+    }
+}
+
+fn db_named(kind: str, version: str) -> str { if version == "" { kind.clone() } else { "$kind $version" } }
+
+/// The first part of a version, or two for MySQL and MariaDB, which number releases that way.
+fn release(kind: str, version: str) -> str {
+    let parts = version.split(".")
+    if (kind == "MySQL" || kind == "MariaDB") && parts.len() > 1 { "${parts[0]}.${parts[1]}" } else { parts[0].clone() }
+}
+
+/// A listening program: the port, its own name and where its file is.
+struct Listener { port: i64, program: str, exe: str, managed: bool }
+
+fn exe_of(pid: i64) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    let b: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let n = Sys.proc_pidpath(pid.to_i32(), mut b, 4096)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(b[0..n.to_u64()]) ?? ""
+}
+
+/// The databases installed with Homebrew and Postgres.app, those in containers and Pulo's islands,
+/// and any other that listens.
+fn databases(home: str, items: Vec<client.ToolContainer>) -> Vec<client.ToolDb>
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let listeners: Vec<Listener> = []
+    let ports: Vec<Port> = []
+    if (try list_ports(home)) is .Ok(found) { ports = found.clone() }
+    for p in ports { listeners.push(Listener { port: p.port, program: p.program.clone(), exe: exe_of(p.pid), managed: p.managed }) }
+    let out: Vec<client.ToolDb> = []
+    let claimed: Vec<i64> = []
+    let root = test_root()
+
+    for brew in ["$root/opt/homebrew", "$root/usr/local"] {
+        let seen: Vec<str> = []
+        for formula in names_in("$brew/opt") {
+            let kind = database_name(formula)
+            if kind == "" { continue }
+            let .Some(keg) = resolved("$brew/opt/$formula") else { continue }
+            // An alias leads to the same keg.
+            if seen.contains(keg) { continue }
+            seen.push(keg.clone())
+            let parts = keg.split("/")
+            let version = version_in(parts[parts.len() - 1].split("_")[0])
+            let port: i64 = 0
+            let mine = listeners.len()
+            for i in 0..listeners.len() { if listeners[i].exe.starts_with("$keg/") { mine = i; break } }
+            if mine < listeners.len() { port = listeners[mine].port; claimed.push(port) }
+            out.push(client.ToolDb { name: db_named(kind, release(kind, version)), from: "Homebrew", running: port != 0, port: port, island: "" })
+        }
+    }
+
+    for v in names_in("$root/Applications/Postgres.app/Contents/Versions") {
+        if version_in("$v.0") != "$v.0" { continue }
+        let port: i64 = 0
+        for l in listeners { if l.exe.contains("/Postgres.app/Contents/Versions/$v/") { port = l.port; claimed.push(port); break } }
+        out.push(client.ToolDb { name: "PostgreSQL $v", from: "Postgres.app", running: port != 0, port: port, island: "" })
+    }
+
+    for c in items {
+        let kind = database_name(c.image)
+        if kind == "" { continue }
+        let port: i64 = if c.running && !c.ports.is_empty() { c.ports[0] } else { 0 }
+        if port != 0 { claimed.push(port) }
+        out.push(client.ToolDb { name: shown_name("$kind (${c.name})", 100), from: "Docker", running: c.running, port: port, island: "" })
+    }
+
+    let owners = projects(home)?
+    for w in islands(home)? {
+        let spec = try boxes.spec(home, box_id(w.id))
+        let .Ok(s) = spec else { continue }
+        for service in s.services {
+            let kind = database_name(service.image)
+            if kind == "" { continue }
+            let port: i64 = if service.ports.is_empty() { 0 } else { service.ports[0].host.to_i64() }
+            let running = listeners.any { l => l.managed && l.port == port }
+            if running { claimed.push(port) }
+            let project = ""
+            for p in owners { if p.id == w.project { project = p.name.clone() } }
+            out.push(client.ToolDb { name: kind.clone(), from: "Pulo", running: running, port: if running { port } else { 0 }, island: "$project/${w.name}" })
+        }
+    }
+
+    // A pretend Mac has no other programs.
+    if root == "" {
+        for l in listeners {
+            let kind = database_name(l.program)
+            if kind == "" || l.managed || claimed.contains(l.port) { continue }
+            claimed.push(l.port)
+            out.push(client.ToolDb { name: kind.clone(), from: "other", running: true, port: l.port, island: "" })
+        }
+    }
+    out
+}
+
+test "databases are known by their names" {
+    assert database_name("postgresql@17") == "PostgreSQL" && database_name("ghcr.io/a/postgres:18-alpine") == "PostgreSQL"
+    assert database_name("redis-server") == "Redis" && database_name("node") == "" && database_name("") == ""
+    assert release("PostgreSQL", "17.2") == "17" && release("MySQL", "8.4.1") == "8.4"
+}
+
+test "an engine's containers are read and their text cleaned" {
+    let got = parse_containers("[{\"Names\":[\"/web\\u001b[31m\\n\"],\"Image\":\"postgres:16\",\"State\":\"running\",\"Ports\":[{\"PublicPort\":5432},{\"PublicPort\":5432},{\"PrivatePort\":1}],\"Extra\":{}}]")
+    assert got is .Some(list) && list.len() == 1 && list[0].name == "web" && list[0].running && list[0].ports == [5432]
+    assert parse_containers("nope") is .None
+}

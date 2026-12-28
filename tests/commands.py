@@ -733,7 +733,41 @@ def init_meanwhile():
         assert "pulo" in f.read()
 
 
-CASES = [init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
+def tools():
+    c = Case()
+    with c.fake() as fake:
+        said = c.run("tools").stdout
+        assert "node" in said and "18.19.0" in said and "PostgreSQL 18" in said and "shop/fix-cart" in said, said
+        assert "OrbStack: 1 of 1 containers running, 3 images" in said and "mailbox" in said, said
+        no_controls(said)
+        assert json.loads(c.run("tools", "--json").stdout)["managers"][0]["name"] == "Homebrew"
+        assert "pulo tools [--json]" in c.run("tools", "--fix", code=2).stderr
+        assert "--json" in c.run("doctor", "--fix", "--json", code=2).stderr
+
+
+def doctor():
+    c = Case()
+    with c.fake() as fake:
+        said = c.run("doctor", code=1).stdout
+        assert "pnpm 10 is missing (packageManager in package.json)\n  brew install pnpm\n" in said, said
+        assert "node >=24 is needed, and 22.1.0 is here" in said and "install it yourself" in said, said
+        shown = json.loads(c.run("doctor", "--json", code=1).stdout)
+        assert shown["project"] == "notes" and [m["tool"] for m in shown["missing"]] == ["pnpm", "node"], shown
+        # Without a terminal nothing is asked or installed.
+        assert "no terminal" in c.run("doctor", "--fix", code=4).stderr
+        assert not posted(fake, "/v1/tools/install")
+        c.terminal("doctor", "--fix", say="n", code=1)
+        assert not posted(fake, "/v1/tools/install")
+        out = c.terminal("doctor", "--fix", say="y", code=1)
+        assert "Run 'brew install pnpm'?" in out and "==> Fetching pnpm" in out and "pnpm: done" in out, out
+        assert posted(fake, "/v1/tools/install") == [{"tool": "pnpm", "project": "notes"}]
+        fake.tools["missing"] = []
+        assert "notes has what it needs." in c.run("doctor").stdout
+        fake.trusted = False
+        assert "pulo trust" in c.run("doctor", code=1).stderr
+
+
+CASES = [tools, doctor, init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
          trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci]
 
 

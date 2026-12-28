@@ -170,6 +170,35 @@ Runs the `.github/workflows` of a folder, as it is now with uncommitted changes,
 - The VM's network is Pulo's own (`packages/outbound/gate.blood`), not macOS's NAT. The guest has a network card whose only other end is Pulo, which gives it an address (10.0.2.2), answers its DNS questions and makes each TCP connection on the Mac, under the same rules as a Linux job's: the public internet, never the Mac, the home network or private addresses. There is no IPv6, no UDP but DNS and no ping. The job is an administrator in the guest and reaches no more for it. Refused connections are noted in the log.
 - Running macOS in VMs is under [Apple's licence](https://www.apple.com/legal/sla/): up to two more copies on your own Mac, for developing and testing your software. Pulo never ships a base: each person makes their own.
 
+## Tools and what is missing
+
+What the Mac has for projects, and what trusted projects lack. Pulo only looks, until someone asks it to install one thing, and it never updates or removes anything.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/tools` | | Tools, below |
+| `POST /v1/tools/install` | `{"tool", "project"}` | 202 Install |
+| `GET /v1/tools/install/{id}` | | Install: `{"id", "status", "lines"}` |
+| `POST /v1/tools/install/{id}/stop` | | Install |
+
+```json
+{"at_ms": 0, "looking": false,
+ "managers": [{"name": "Homebrew", "version": "5.0.1", "path": "/opt/homebrew/bin/brew"}],
+ "tools": [{"name": "node", "version": "24.3.0", "path": "/…/bin/node", "from": "mise", "others": [{"version": "22.1.0", "path": "/…", "from": "Homebrew"}]}],
+ "databases": [{"name": "PostgreSQL 18", "from": "Homebrew", "running": true, "port": 5432, "island": ""}],
+ "containers": {"engine": "OrbStack", "running": 3, "items": [{"name": "", "image": "", "running": true, "ports": [8080]}], "images": 12, "image_bytes": 0},
+ "missing": [{"tool": "pnpm", "wanted": "10", "why": "packageManager in package.json", "project": "shop", "have": "", "how": {"command": "brew install pnpm", "by": "Homebrew"}}]}
+```
+
+- A look is made when asked, at most every 30 s, by a process of its own; nothing is looked at while nobody asks. `looking` says one is under way, and `at_ms` is when the rest was looked at, `0` before the first: ask again. `missing` is worked out at each call from the last look.
+- `tools` are node, bun, deno, npm, pnpm, yarn, python3, uv, ruby, go, rustc, cargo, java, php, dotnet, swift, xcodebuild, git, gh, docker, kubectl, terraform, aws, psql and redis-cli, found on your shell's `PATH` and in the folders of Homebrew, mise, asdf and nvm, never in a project's. Each is asked its version in `/`, with a time limit; one that hangs, fails or says nonsense is `unknown`. `from` is `mise`, `Homebrew`, `nvm`, `Apple` or `other`.
+- `databases` are those of Homebrew, Postgres.app, containers, Pulo's islands (`island` is `project/island`) and any other that listens. `from` is `Homebrew`, `Postgres.app`, `Docker`, `Pulo` or `other`.
+- `containers` are read from the engine's own socket (`DOCKER_HOST`, else OrbStack's, Docker Desktop's, Colima's or `/var/run/docker.sock`), only with `GET`. `engine` is `""` when none answers; none is started.
+- `missing` comes from each trusted project's main folder: `packageManager` and `engines` in `package.json`, `.nvmrc`, `.node-version`, `.tool-versions`, `mise.toml`, `.python-version`, `go.mod`, `rust-toolchain(.toml)`, `.ruby-version` and the programs `setup`, `seed` and the apps in `pulo.yaml` start with. Files are read as data only, and only what surely isn't met is listed. `have` is `""` when there is none at all.
+- `how` is the command that would install it, and by whom: mise or asdf when the project has their file and they are installed, else Homebrew. Both are `""` when nothing fits: no manager, Xcode's tools, or it would mean updating what is installed.
+- `install` runs exactly `how.command` for that tool in that project, as you, never with `sudo`; `not_found` when the project doesn't lack it, `workspace_busy` while another install runs. Its `status` is `running`, `done`, `failed` or `stopped`, and `lines` are the last 200 it said. It is `done` only when a new look no longer finds the tool missing. One that needs a password fails and says to run the command in Terminal. Stopping ends the manager; what it had already done stays.
+- Without a manager, nothing is installed: Pulo doesn't install Homebrew by itself.
+
 ## Shapes
 
 **project**: `{"id", "name", "root", "trusted", "commands": ["setup: bun install", ...]}`. `root` is the main checkout. `name` comes from `pulo.yaml`, with `-2` added when another repo has it.

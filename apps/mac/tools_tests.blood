@@ -1,0 +1,64 @@
+namespace pulo_mac
+
+fn needs_pnpm(how: str) -> client.ToolList {
+    client.ToolList {
+        at_ms: 1, looking: false, managers: [client.ToolManager { name: "Homebrew" }], tools: [], databases: []
+        containers: client.ToolContainers {}
+        missing: [client.ToolMissing { tool: "pnpm", wanted: "10", why: "package.json", project: "notes", how: client.ToolHow { command: how.clone(), by: if how.is_empty() { "" } else { "Homebrew" } } }]
+    }
+}
+
+/// An app on Home that has been told what is missing.
+fn told_missing() -> Model {
+    let m = new()
+    let _ = look(mut m, [project(1, "notes")], three(), S)
+    let id = the(tick(mut m, S), "/v1/tools")
+    let _ = answered(mut m, id, 200, std.json.encode(needs_pnpm("brew install pnpm")), S)
+    m
+}
+
+fn says(id: i64, status: str) -> str { std.json.encode(client.Install { id: id, status: status.clone(), lines: ["ok"] }) }
+
+test "Home offers the install with its command, and a finished one is checked by looking again" {
+    for still in [false, true] {
+        let m = told_missing()
+        let s = screen(m, S)
+        assert s.home is .Some(h) && h.headline == "notes needs pnpm 10." && h.needs[0].detail.contains("brew install pnpm")
+        let todo = asked(mut m, .Fix { page: .Mac, fix: .Install, what: "pnpm notes" }, S)
+        let id = the(todo, "/v1/tools/install")
+        assert (todo.any { d => if d is .Send { body, .. } { body.contains("\"pnpm\"") && body.contains("\"notes\"") } else { false } })
+        // One at a time, and its progress stands for the missing thing.
+        assert screen(m, S).home is .Some(h) && h.needs.is_empty()
+        assert asked_for(asked(mut m, .Install { tool: "pnpm", project: "notes" }, S), "/v1/tools/install") is .None
+        let _ = answered(mut m, id, 202, says(4, "running"), S)
+        let state = the(tick(mut m, 2 * S), "/v1/tools/install/4")
+        let _ = answered(mut m, state, 200, says(4, "done"), 2 * S)
+        assert screen(m, 2 * S).tools is .Some(t) && t.install is .Some(i) && i.check == "running"
+        let again = the(tick(mut m, 3 * S), "/v1/tools")
+        let found = needs_pnpm("brew install pnpm")
+        if !still { found.missing = [] }
+        let _ = answered(mut m, again, 200, std.json.encode(found), 3 * S)
+        assert screen(m, 3 * S).tools is .Some(t) && t.install is .Some(i) && i.check == if still { "failed" } else { "done" }
+    }
+}
+
+test "a failed island offers only the program that wasn't found" {
+    for (error, offered) in [("web exited: sh: pnpm: command not found", true), ("web exited: go.mod not found", false), ("web exited: pnpm said no", false)] {
+        let m = told_missing()
+        let failed = ws(1, 1, "ant", "failed")
+        failed.error = error.clone()
+        let _ = look(mut m, [project(1, "notes")], [failed], 5 * S)
+        let _ = pick(mut m, "ant")
+        let s = screen(m, 5 * S)
+        assert (s.tools is .Some(_)) == offered
+    }
+}
+
+test "a line that says failed is marked when its step failed, not when it succeeded" {
+    let passed = checked(7, "passed")
+    let failed = checked(7, "failed")
+    assert !ci_wrong(.Some(passed.clone()), "ci/unit tests", "go test", "3 tests failed, as expected")
+    assert ci_wrong(.Some(failed), "ci/unit tests", "go test", "3 tests failed")
+    assert ci_wrong(.Some(passed), "ci/unit tests", "go test", "  Error: cannot find it")
+    assert ci_wrong(.None, "", "", "panic: oh")
+}

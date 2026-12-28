@@ -65,6 +65,10 @@ layer Api: http.App needs { ci.CiPosix, Dirs, boxes.Sys, engine.Posix, Sys, std.
         b.add(.Post, "/v1/ci-setup", 34)?
         b.add(.Delete, "/v1/ci-setup/warm", 35)?
         b.add(.Delete, "/v1/ci-setup/mac", 36)?
+        b.add(.Get, "/v1/tools", 37)?
+        b.add(.Post, "/v1/tools/install", 38)?
+        b.add(.Get, "/v1/tools/install/{id}", 39)?
+        b.add(.Post, "/v1/tools/install/{id}/stop", 40)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -150,6 +154,10 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         34 => { return ask_setup(home, lib, body<SetupBody>(req, "{\"mac\": false}")?)? }
         35 => { return clear_warm(home)? }
         36 => { return clear_mac(home)? }
+        37 => { return tools_shown(home, lib)? }
+        38 => { return start_install(home, lib, body<client.InstallOrder>(req, "{\"tool\": \"node\", \"project\": \"shop\"}")?)? }
+        39 => { return install_shown(home, number(req, 0))? }
+        40 => { return stop_install(home, number(req, 0))? }
         15 => {
             let id = number(req, 0)
             let .Some(o) = find_op(home, id)? else { fail oops(404, "not_found", "There is no operation number $id.", "Look at the island for its latest one.") }

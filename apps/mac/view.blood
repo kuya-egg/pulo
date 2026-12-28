@@ -93,6 +93,26 @@ const CI_SETUP: i64 = 69
 const CI_CLOSE_LOG: i64 = 70
 const CI_EXAMPLE: i64 = 71
 const PANEL_CHECKS: i64 = 72
+// This Mac's tabs, what an install offers, and macOS jobs'.
+const MAC_PORTS: i64 = 73
+const MAC_TOOLS: i64 = 74
+const MAC_DATABASES: i64 = 75
+const MAC_CONTAINERS: i64 = 76
+const INSTALL_STOP: i64 = 77
+const INSTALL_COPY: i64 = 78
+const INSTALL_CLOSE: i64 = 79
+const JOBS_SETUP: i64 = 80
+const JOBS_CANCEL: i64 = 81
+const JOBS_AGREE: i64 = 82
+const JOBS_XCODE_LICENCE: i64 = 83
+const JOBS_MAC_LICENCE: i64 = 84
+const JOBS_STOP: i64 = 85
+const JOBS_REMOVE: i64 = 86
+const SET_CI_MEMORY: i64 = 87
+const TYPE_CI_MEMORY: i64 = 88
+const USUAL_CI_MEMORY: i64 = 89
+/// Install of a missing thing, by its place in the page's list.
+const INSTALL: i64 = 35000
 /// A run in the list, by its number; a job of the open run, to run alone, and a step of one, by
 /// their places.
 const CI_RUN: i64 = 1_000_000
@@ -137,6 +157,9 @@ struct Ui {
     side: appkit.Sidebar
     header: appkit.Header
     tabs: appkit.Tabs
+    /// This Mac's, shown in place of an island's.
+    mac_tabs: appkit.Tabs
+    mac_tabbed: bool = false
     form: appkit.Form
     /// The ports, under their page's title.
     titled: appkit.Titled
@@ -178,6 +201,8 @@ struct Ui {
     content: Content = .Form
     /// What is remembered between launches isn't touched by a test.
     testing: bool
+    /// The last address a test's window would have opened.
+    opened: str = ""
     sheet: Option<Sheet> = .None
     sheet_title: str = ""
     /// So that a late answer to an older sheet isn't taken for this one's.
@@ -243,6 +268,12 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
         appkit.Button { id: TAB_STATS, title: "Stats" }
         appkit.Button { id: TAB_CI, title: "CI" }
     ])
+    let mac_tabs = app.tabs([
+        appkit.Button { id: MAC_PORTS, title: "Ports" }
+        appkit.Button { id: MAC_TOOLS, title: "Tools" }
+        appkit.Button { id: MAC_DATABASES, title: "Databases" }
+        appkit.Button { id: MAC_CONTAINERS, title: "Containers" }
+    ])
     let form = app.form()
     let table = app.table(PORTS, [
         appkit.Column { title: "Port", width: 56.0, min_width: 48.0, mono: true }
@@ -272,7 +303,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             appkit.Button { id: CI_CLOSE_LOG, symbol: "xmark", label: "Close the log" }
         ], appkit.Button { id: JUMP, title: "Jump to newest" })
     pane.set_button(FOLLOW, "Follow", "checkmark", true)
-    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, drawer: app.drawer(), palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0), bar: bar, drawn_at: 0 }
+    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, mac_tabs: mac_tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, drawer: app.drawer(), palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0), bar: bar, drawn_at: 0 }
     // The blank screen is what a new window shows, but for what can be pressed.
     set_enabled(ui, ui.shown.can)
     draw_header(ui, ui.shown)
@@ -374,7 +405,9 @@ fn banner(s: Screen) -> appkit.Line {
         line.symbol = "xmark.octagon.fill"
         line.tint = .Bad
         line.buttons = move logs
-        if can.start { line.buttons.push(button(START, "Start", true)) }
+        // Start is not the thing to press while something is missing.
+        let lacking = if s.tools is .Some(t) { !t.missing.is_empty() } else { false }
+        if can.start { line.buttons.push(button(START, "Start", !lacking)) }
     } else if s.status == "degraded" {
         line.symbol = "exclamationmark.triangle.fill"
         line.tint = .Warning
@@ -422,6 +455,7 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
         }
         .Settings => settings_page(s, mut out)
         .Ci => ci_page(s, mut out)
+        .Mac => if s.mac_tab == .Ports { project_page(s, mut out) } else { mac_page(s, mut out) }
         _ => project_page(s, mut out)
     }
     out
@@ -483,6 +517,7 @@ fn fix_words(n: Need) -> str {
         .Review => "Read Commands"
         .Look => "Show Logs"
         .Checks => "Show Run"
+        .Install => "Install"
     }
 }
 
@@ -503,16 +538,17 @@ fn home_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     }
     if !(s.link is .Up) && h.rows.is_empty() && h.needs.is_empty() { return }
     out.push(.Title { text: h.headline.clone(), detail: h.hint.clone() })
+    if s.tools is .Some(t) { install_card(t, mut out) }
     if !h.needs.is_empty() {
         let rows: Vec<appkit.FormItem> = []
         for i in 0..h.needs.len() {
             let n = h.needs[i].clone()
             let go = NEED_GO + i.to_i64()
             let fix = NEED_FIX + i.to_i64()
-            let buttons: Vec<appkit.Button> = [button(fix, fix_words(n), true)]
+            let buttons: Vec<appkit.Button> = if n.fix == .Install { install_buttons(s, n, fix) } else { [button(fix, fix_words(n), true)] }
             // Reading the commands is only a way there; anything else is kept apart from opening.
             let opens = if n.fix == .Review { fix } else { buttons.push(chevron_open(go)); go }
-            rows.push(.Row(appkit.Line { symbol: mark_of(n.status), tint: status_tint(n.status), spoken: status_word(n.status), title: n.name.clone(), detail: n.detail.clone(), strong: true, buttons: move buttons, opens: opens, hue: n.hue }))
+            rows.push(.Row(appkit.Line { symbol: mark_of(n.status), tint: status_tint(n.status), spoken: if n.fix == .Install { "Missing" } else { status_word(n.status) }, title: n.name.clone(), detail: n.detail.clone(), strong: true, buttons: move buttons, opens: opens, hue: n.hue }))
         }
         out.push(.Heading { text: "Needs you" })
         out.push(.Card(move rows))
@@ -550,10 +586,28 @@ fn picture_of(s: Screen, mut out: Vec<appkit.FormItem>) {
     if s.isles.len() == 1 { out.push(.Map(portrait(s.isles[0]))) }
 }
 
+/// Home's button for a missing thing: Install, the way to Homebrew, or none.
+fn install_buttons(s: Screen, n: Need, id: i64) -> Vec<appkit.Button> {
+    let .Some(t) = s.tools else { return [] }
+    for x in t.missing {
+        if "${x.tool} ${x.project}" != n.what { continue }
+        if !x.command.is_empty() { return [appkit.Button { id: id, title: "Install", label: "Install ${x.tool}", primary: !x.waits, enabled: !x.waits }] }
+        if t.no_manager { return [button(id, "Get Homebrew", false)] }
+    }
+    []
+}
+
 fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     let can = s.can
     // A run of steps is long, so the picture goes over it; a message and its fix come before both.
-    if s.steps.is_empty() { said(s, mut out); picture_of(s, mut out) } else { picture_of(s, mut out); said(s, mut out) }
+    // What is missing is why it failed, so it stands right under that.
+    if s.tools is .Some(t) {
+        said(s, mut out)
+        install_card(t, mut out)
+        missing_cards(t, mut out)
+        picture_of(s, mut out)
+    } else if s.steps.is_empty() { said(s, mut out); picture_of(s, mut out) }
+    else { picture_of(s, mut out); said(s, mut out) }
     // While it is being made, that they aren't running yet says nothing.
     let made = s.status != "creating"
     if made && !s.apps.is_empty() {
@@ -711,6 +765,16 @@ fn settings_page(s: Screen, mut out: Vec<appkit.FormItem>) {
         warning: if x.memory > x.most_memory * 3 / 4 { "Your Mac may slow down." } else { "" }
         reset: usual_button(USUAL_MEMORY), changed: x.memory != x.usual_memory
     })]))
+    if s.jobs is .Some(j) {
+        jobs_card(j, mut out)
+        let vm = memory_text(x.ci_mac * MIB)
+        out.push(.Card([.Setting(appkit.Setting {
+            label: "Memory for a macOS job", detail: "Counted in the memory above while a macOS job runs.", note: saved_note(x, "ci_mac_memory_mb")
+            slider: .Some(appkit.Slider { id: SET_CI_MEMORY, value: x.ci_mac, low: 4096, high: x.most_memory, step: 512, mark: x.usual_ci_mac, spoken: "Memory for a macOS job, $vm" })
+            typed: .Some(appkit.Typed { id: TYPE_CI_MEMORY, text: gigabytes_of(x.ci_mac), unit: "GB", spoken: "Memory for a macOS job in GB" })
+            reset: usual_button(USUAL_CI_MEMORY), changed: x.ci_mac != x.usual_ci_mac
+        })]))
+    }
     let cores = if x.cpus == 1 { "1 core" } else { "${x.cpus} cores" }
     out.push(.Card([.Setting(appkit.Setting {
         label: "Cores for each island", detail: "The most that one island's databases and services may use.", note: saved_note(x, "cpus")
@@ -770,7 +834,9 @@ fn actions(s: Screen) -> Vec<appkit.Button> {
     let can = s.can
     if s.selected < 0 { return [] }
     let card: Vec<appkit.Button> = if no_projects(s) || s.tab != .Overview { [] } else if message(s) is .Some(line) { line.buttons.clone() } else { [] }
-    let lead = !(card.any { b => b.primary }) && s.room is .None
+    // While something is missing its Install leads.
+    let lacking = if s.tools is .Some(t) { !t.missing.is_empty() && s.tab == .Overview && s.status == "failed" } else { false }
+    let lead = !(card.any { b => b.primary }) && s.room is .None && !lacking
     let page = s.rows[s.selected.to_u64()].page
     if s.ci is .Some(c) && c.open && c.run is .Some(v) { return run_actions(v) }
     if s.tab == .Ci && s.ci is .Some(c) {
@@ -839,6 +905,8 @@ fn page_of(s: Screen) -> (Page, Tab) { (if s.selected < 0 { Page.Nothing } else 
 
 fn tab_id(tab: Tab) -> i64 { match tab { .Overview => TAB_OVERVIEW, .Logs => TAB_LOGS, .Stats => TAB_STATS, .Ci => TAB_CI } }
 
+fn mac_tab_id(tab: MacTab) -> i64 { match tab { .Ports => MAC_PORTS, .Tools => MAC_TOOLS, .Databases => MAC_DATABASES, .Containers => MAC_CONTAINERS } }
+
 /// The run whose log is shown under its steps, 0 for none.
 fn logged_run(s: Screen) -> i64 {
     if s.ci is .Some(c) && c.open && c.run is .Some(v) && !v.log_job.is_empty() { v.row.id } else { 0 }
@@ -859,13 +927,19 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     draw_header(ui, s)
     let (at, tab) = page_of(s)
     // Another page or tab, not the same one with news, comes in.
-    let turned = page_of(s) != page_of(old)
+    let turned = page_of(s) != page_of(old) || s.mac_tab != old.mac_tab
     let tabbed = at is .Workspace
-    ui.window.set_tabs_visible(tabbed)
+    let mac = at == .Mac
+    ui.window.set_tabs_visible(tabbed || mac)
+    if (tabbed || mac) && ui.mac_tabbed != mac {
+        ui.mac_tabbed = mac
+        ui.window.set_tabs(if mac { ui.mac_tabs.view() } else { ui.tabs.view() })
+    }
     if tabbed { ui.tabs.set(tab_id(tab)) }
+    if mac { ui.mac_tabs.set(mac_tab_id(s.mac_tab)) }
     // The table and the log have no room for a message, so while there is one that stands in
     // their way the form is shown instead.
-    let content: Content = if at == .Mac && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && logged_run(s) != 0 { .Run } else { .Form }
+    let content: Content = if at == .Mac && s.mac_tab == .Ports && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && logged_run(s) != 0 { .Run } else { .Form }
     let swapped = content != ui.content
     if swapped {
         ui.content = content
@@ -1218,6 +1292,7 @@ fn destroys(a: Ask) -> bool {
     match a {
         .Destroy { .. } => true
         .ResetCode { .. } => true
+        .JobsRemoveSure => true
         _ => false
     }
 }
@@ -1321,6 +1396,13 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         // The last place stands for a job with no step to open.
         return .Some(.ShowStep { job: job.name.clone(), step: if k < job.steps.len() { job.steps[k].name.clone() } else { "" } })
     }
+    if id >= INSTALL && id < CI_JOB {
+        let .Some(t) = s.tools else { return .None }
+        let at = (id - INSTALL).to_u64()
+        if at >= t.missing.len() { return .None }
+        let x = t.missing[at].clone()
+        return .Some(if x.command.is_empty() { .GetBrew } else { .Install { tool: x.tool.clone(), project: x.project.clone() } })
+    }
     if id >= UNLINK {
         let at = (id - UNLINK).to_u64()
         if at >= s.links.len() { return .None }
@@ -1352,7 +1434,7 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         }
         if at >= h.needs.len() { return .None }
         let n = h.needs[at].clone()
-        return .Some(if id < NEED_GO { .Fix { page: n.page, fix: n.fix, what: n.what.clone() } } else { .Go { page: n.page } })
+        return .Some(if id < NEED_GO { .Fix { page: n.page, fix: n.fix, what: n.what.clone() } } else if n.fix == .Install { .MacTab { tab: .Tools } } else { .Go { page: n.page } })
     }
     if id >= OPEN_APP {
         let at = (id % 1000).to_u64()
@@ -1412,6 +1494,21 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         TAB_LOGS => .Some(.Tab { tab: .Logs })
         TAB_STATS => .Some(.Tab { tab: .Stats })
         TAB_CI => .Some(.Tab { tab: .Ci })
+        MAC_PORTS => .Some(.MacTab { tab: .Ports })
+        MAC_TOOLS => .Some(.MacTab { tab: .Tools })
+        MAC_DATABASES => .Some(.MacTab { tab: .Databases })
+        MAC_CONTAINERS => .Some(.MacTab { tab: .Containers })
+        INSTALL_STOP => .Some(.StopInstall)
+        INSTALL_COPY => .Some(.CopyInstall)
+        INSTALL_CLOSE => .Some(.CloseInstall)
+        JOBS_SETUP => .Some(.JobsSetup { on: true })
+        JOBS_CANCEL => .Some(.JobsSetup { on: false })
+        JOBS_AGREE => .Some(.JobsAgree)
+        JOBS_XCODE_LICENCE => .Some(.JobsLicence { xcode: true })
+        JOBS_MAC_LICENCE => .Some(.JobsLicence { xcode: false })
+        JOBS_STOP => if s.jobs is .Some(j) && j.run != 0 { .Some(.StopRun { id: j.run }) } else { .None }
+        JOBS_REMOVE => .Some(.JobsRemove)
+        USUAL_CI_MEMORY => .Some(.Usual { name: "ci_mac_memory_mb" })
         CI_PAGE => .Some(.Go { page: .Ci })
         RUN_CHECKS => {
             let island = shown_workspace(ui)
@@ -1477,10 +1574,10 @@ fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
         }
         .Picked { row } => run_found(mut ui, row)
         .Slid { id, value, done } => {
-            let name = if id == SET_CPUS { "cpus" } else { "memory_mb" }
+            let name = if id == SET_CPUS { "cpus" } else if id == SET_CI_MEMORY { "ci_mac_memory_mb" } else { "memory_mb" }
             .Some(if done { .Change { name: name, value: value } } else { .Draft { name: name, value: value } })
         }
-        .Entered { id, text } => .Some(.Typed { name: if id == TYPE_KEEP { "keep_free_mb" } else { "memory_mb" }, text: text.clone() })
+        .Entered { id, text } => .Some(.Typed { name: if id == TYPE_KEEP { "keep_free_mb" } else if id == TYPE_CI_MEMORY { "ci_mac_memory_mb" } else { "memory_mb" }, text: text.clone() })
         .Dismissed => { close_palette(mut ui); .None }
         .Pointer { phase, x, y } => pointer(mut ui, phase, x.to_f64(), y.to_f64())
         .MapKey { code } => { map_key(mut ui, code); .None }

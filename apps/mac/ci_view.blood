@@ -27,6 +27,7 @@ fn run_actions(v: RunView) -> Vec<appkit.Button> {
 fn ci_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     let .Some(c) = s.ci else { return }
     if (c.island != 0 || !(s.link is .Up)) && message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) }
+    if s.jobs is .Some(j) { jobs_card(j, mut out) }
     if c.open {
         if c.run is .Some(v) { run_items(v, true, mut out) }
         return

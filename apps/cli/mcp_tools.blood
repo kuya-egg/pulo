@@ -391,6 +391,10 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let _ = arguments<NoArgs>(request)?
             .Some(ports_shown(socket)?)
         }
+        "tools_missing" => {
+            let _ = arguments<NoArgs>(request)?
+            .Some(tools_missing(socket)?)
+        }
         "island_list" => {
             let _ = arguments<NoArgs>(request)?
             let (project, _) = find_place(mut s, socket)?

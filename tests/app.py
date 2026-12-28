@@ -4,6 +4,7 @@ workspaces of examples/demo-app. It is started as the Finder would, with next to
 
 app.py             the whole story
 app.py --shots DIR also takes pictures of the window in DIR (needs leave to record the screen)
+app.py [--shots DIR] --pretend   only the parts with made-up daemons
 
 Build first: tools/build-app.sh. Needs what tests/workspaces.py needs. Uses ports 45000-45999. A
 window shows while it runs, but doesn't take the focus. Stops itself."""
@@ -32,6 +33,9 @@ PANEL_LOGS, PANEL_CONNECT, PANEL_UNLINK, PANEL_CLOSE, PANEL_GO = 56, 58, 59, 60,
 OPEN_APP, COPY_SERVICE, STOP_PROGRAM, ROW_GO = 1000, 3000, 5000, 7000
 CI_PAGE, TAB_CI, RUN_CHECKS, CI_BACK, CI_STOP, CI_AGAIN, CI_SETUP, CI_CLOSE_LOG, CI_EXAMPLE, PANEL_CHECKS = range(63, 73)
 CI_RUN, CI_JOB, CI_STEP, STEPS = 1000000, 40000, 50000, 200
+MAC_PORTS, MAC_TOOLS, MAC_DATABASES, MAC_CONTAINERS, INSTALL_STOP, INSTALL_COPY, INSTALL_CLOSE = range(73, 80)
+JOBS_SETUP, JOBS_CANCEL, JOBS_AGREE, JOBS_XCODE_LICENCE, JOBS_MAC_LICENCE, JOBS_STOP, JOBS_REMOVE = range(80, 87)
+SET_CI_MEMORY, USUAL_CI_MEMORY, INSTALL = 87, 89, 35000
 
 
 class App:
@@ -272,6 +276,7 @@ def fake_story():
     home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
     os.makedirs(home + "/notes")
     with Fake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.tools["missing"] = []  # tools_story has those
         for name in ["agent-1", "agent-2", "agent-10", "checkout", "search", "docs"]:
             fake.add(name)
         stopped = fake.workspaces[4]
@@ -766,6 +771,7 @@ def ci_story():
     home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
     os.makedirs(home + "/notes")
     with CiFake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.tools["missing"] = []  # tools_story has those
         fake.add("agent-1")
         fake.add("agent-2")
         fake.ci_ready = False
@@ -907,6 +913,240 @@ def ci_story():
         app.p.wait(5)
     W.shutil.rmtree(home)
     W.say("checks start, wait, run, pass and fail with their log; Home and the map tell of it (pretend daemon)")
+
+
+def made_up_tools():
+    """A Mac that doesn't exist: what `GET /v1/tools` would say of it."""
+    def tool(name, version, path, source, others=()):
+        return {"name": name, "version": version, "path": path, "from": source, "others": [{"version": v, "path": p, "from": f} for v, p, f in others]}
+
+    def missing(name, wanted, why, project, command, by, have=""):
+        return {"tool": name, "wanted": wanted, "why": why, "project": project, "have": have, "how": {"command": command, "by": by}}
+
+    return {
+        "at_ms": 1, "looking": False,
+        "managers": [{"name": "Homebrew", "version": "5.0.1", "path": "/opt/homebrew/bin/brew"}],
+        "tools": [tool("node", "24.3.0", "/Users/sam/.local/share/mise/installs/node/24/bin/node", "mise", [("22.1.0", "/opt/homebrew/bin/node", "Homebrew")]),
+                  tool("bun", "1.2.18", "/opt/homebrew/bin/bun", "Homebrew"), tool("git", "2.50.1", "/usr/bin/git", "Apple"),
+                  tool("python3", "unknown", "/usr/local/bin/python3", "other"), tool("docker", "28.3.0", "/usr/local/bin/docker", "other")],
+        "databases": [{"name": "PostgreSQL 18", "from": "Homebrew", "running": True, "port": 5432, "island": ""},
+                      {"name": "Redis 8", "from": "Docker", "running": False, "port": 0, "island": ""},
+                      {"name": "PostgreSQL 17", "from": "Pulo", "running": True, "port": 50003, "island": "agent-1"}],
+        "containers": {"engine": "OrbStack", "running": 2, "images": 12, "image_bytes": 3400000000, "items": [
+            {"name": "shop-api", "image": "ghcr.io/example/api:3", "running": True, "ports": [8080]},
+            {"name": "shop-queue", "image": "rabbitmq:4", "running": True, "ports": [5672, 15672]},
+            {"name": "old-worker", "image": "example/worker:1", "running": False, "ports": []}]},
+        "missing": [missing("pnpm", "10", "packageManager in package.json", "notes", "brew install pnpm", "Homebrew"),
+                    missing("ruby", "3.3", ".ruby-version", "shop", "", "", "2.6.10")],
+    }
+
+
+class ToolsFake(CiFake):
+    """With a Mac's tools, installs that say what a test lets them, and a macOS setup."""
+
+    tools = None
+    install = None
+    install_ends = ""
+
+    def route(self, method, path, query, body):
+        if (method, path) == ("GET", "/v1/tools"):
+            return 200, self.tools
+        if (method, path) == ("POST", "/v1/tools/install"):
+            self.install = {"id": 1, "status": "running", "lines": ["==> Fetching " + body["tool"]]}
+            self.install_ends, self.installed = "", (body["tool"], body["project"])
+            return 202, self.install
+        m = path.startswith("/v1/tools/install/")
+        if m and path.endswith("/stop"):
+            self.install.update(status="stopped")
+            return 200, self.install
+        if m:
+            if self.install["status"] == "running":
+                if len(self.install["lines"]) == 1:
+                    self.install["lines"] += ["==> Downloading https://ghcr.io/v2/homebrew/core", "######################## 100.0%"]
+                if self.install_ends:
+                    self.install["status"] = self.install_ends
+                    self.install["lines"].append("==> Pouring the bottle" if self.install_ends == "done" else "Error: the download failed")
+                    if self.install_ends == "done":
+                        self.tools["missing"] = [x for x in self.tools["missing"] if (x["tool"], x["project"]) != self.installed]
+            return 200, self.install
+        if (method, path) == ("POST", "/v1/ci-setup") and body and body.get("mac"):
+            return 202, self.add_run(project=0, jobs=[], job="mac")
+        return super().route(method, path, query, body)
+
+    def ci_log(self, run):
+        if not run["project"] and run["job"] == "mac":
+            return [{"job": "", "step": "setup", "line": "Downloading macOS from Apple: 4.1 of 26.0 GB"}]
+        return super().ci_log(run)
+
+
+def tools_story():
+    """Missing things on Home and on a failed island, installing with its progress, This Mac's tabs
+    and macOS jobs, against a pretend daemon and a made-up Mac."""
+    home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
+    os.makedirs(home + "/notes")
+    with ToolsFake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.tools = made_up_tools()
+        fake.add("agent-1")
+        fake.run_ends = ""
+
+        def asked(method, path):
+            end = time.time() + 5
+            while not any(m == method and p == path for m, p, _ in fake.requests):
+                assert time.time() < end, "nothing was asked for %s %s:\n%s" % (method, path, app.tell("screen"))
+                time.sleep(0.05)
+
+        def opened(address):
+            assert app.tell("opened").strip() == address, app.tell("opened")
+
+        app = App(home)
+        app.see("2 things need you.", "Needs you: notes needs pnpm 10", "Install runs: brew install pnpm", "Needs you: shop needs ruby 3.3", seconds=30)
+        app.shot("home-missing")
+        app.cannot("press %d" % (NEED_FIX + 1))  # no command and a manager there: nothing to press
+        app.front()
+        app.do("click %d" % NEED_FIX)
+        app.see("Install: Installing pnpm for notes…  brew install pnpm  running/waiting", "shop needs ruby 3.3.", without=["Needs you: notes"])
+        app.shot("home-installing")
+        fake.install_ends = "done"
+        app.see("Install: pnpm is installed  brew install pnpm  done/done", seconds=20)
+        assert [b for m, p, b in fake.requests if (m, p) == ("POST", "/v1/tools/install")] == [{"tool": "pnpm", "project": "notes"}]
+        app.shot("home-installed")
+        app.do("click %d" % INSTALL_CLOSE)
+        app.see(without=["Install: "])
+        fake.tools = made_up_tools()
+        W.say("Home names what a project lacks with its command, and Install runs it with its progress")
+
+        app.do("row This Mac")
+        app.front()
+        app.do("click %d" % MAC_TOOLS)
+        app.see("Tab: Tools", "Missing: notes needs pnpm 10", "Tool: node 24.3.0  mise", "22.1.0 from Homebrew", "Installers: Homebrew 5.0.1")
+        app.shot("tools")
+        resting(app, "Tools")
+        app.do("menu %d" % PALETTE)
+        app.do("search install pnpm")
+        app.see("* Install pnpm  notes")
+        app.do("key escape")
+        app.front()
+        app.do("click %d" % INSTALL)
+        app.see("Installing pnpm for notes…")
+        app.shot("tools-installing")
+        app.do("click %d" % INSTALL_STOP)
+        app.see("Install: Installing pnpm was stopped")
+        app.do("click %d" % INSTALL_COPY)
+        assert app.tell("clipboard").startswith("$ brew install pnpm\n==> Fetching pnpm"), app.tell("clipboard")
+        app.do("click %d" % INSTALL_CLOSE)
+        app.see(without=["Install: "])
+        app.do("click %d" % INSTALL)
+        app.see("Installing pnpm for notes…")
+        fake.install_ends = "failed"
+        app.see("Couldn't install pnpm", "Error: the download failed", seconds=20)
+        app.shot("tools-failed")
+        app.do("click %d" % INSTALL_CLOSE)
+        app.see(without=["Install: "])
+
+        app.do("click %d" % MAC_DATABASES)
+        app.see("Tab: Databases", "Database: PostgreSQL 18  Homebrew · Running on port 5432", "for agent-1")
+        app.shot("databases")
+        resting(app, "Databases")
+        app.front()
+        app.do("click %d" % MAC_CONTAINERS)
+        app.see("Tab: Containers", "Engine: OrbStack  2 running · 12 images taking 3.4 GB", "Container: shop-api")
+        app.shot("containers")
+        resting(app, "Containers")
+        fake.tools["containers"] = {"engine": "", "running": 0, "items": [], "images": 0, "image_bytes": 0}
+        fake.tools["managers"] = []
+        app.front()
+        app.do("click %d" % MAC_DATABASES)
+        app.do("click %d" % MAC_CONTAINERS)
+        app.see("Engine:   ", without=["Container: "])
+        app.shot("containers-none")
+        app.do("click %d" % MAC_TOOLS)
+        app.see("Installers: \n")
+        app.shot("tools-no-manager")
+        app.do("click %d" % (INSTALL + 1))  # Get Homebrew
+        opened("https://brew.sh")
+        app.do("click %d" % MAC_PORTS)
+        app.see(without=["Tab: "])
+        fake.tools = made_up_tools()
+        W.say("This Mac lists tools, databases and containers; an install can be stopped, copied and seen to fail")
+
+        island = fake.workspaces[1]
+        island.update(status="failed", error="The app web exited: sh: pnpm: command not found")
+        app.do("row agent-1")
+        app.see("notes · Failed", "Missing: notes needs pnpm 10", without=["Missing: shop"])
+        app.shot("island-missing")
+        app.front()
+        app.do("click %d" % INSTALL)
+        app.see("Installing pnpm for notes…")
+        app.shot("island-installing")
+        fake.install_ends = "done"
+        app.see("pnpm is installed", seconds=20)
+        app.do("click %d" % INSTALL_CLOSE)
+        app.see(without=["Install: "])
+        island.update(status="ready", error="")
+        fake.tools = made_up_tools()
+        W.say("an island that failed for want of a program says which and offers it")
+
+        app.do("menu %d" % SETTINGS)
+        app.see("macOS jobs: macOS jobs aren't set up", "about 26 GB", "about an hour")
+        app.shot("jobs-off")
+        app.front()
+        app.do("click %d" % JOBS_SETUP)
+        app.see("[agree]")
+        app.shot("jobs-licence")
+        app.do("click %d" % JOBS_XCODE_LICENCE)
+        opened("https://www.apple.com/legal/sla/docs/xcode.pdf")
+        app.do("click %d" % JOBS_MAC_LICENCE)
+        opened("https://www.apple.com/legal/sla/")
+        app.do("click %d" % JOBS_CANCEL)
+        app.see(without=["[agree]"])
+        assert not any((m, p) == ("POST", "/v1/ci-setup") for m, p, _ in fake.requests)
+        app.do("click %d" % JOBS_SETUP)
+        app.do("click %d" % JOBS_AGREE)
+        app.see("Setting up macOS jobs…", "4.1 of 26.0 GB")
+        assert [b for m, p, b in fake.requests if (m, p) == ("POST", "/v1/ci-setup")] == [{"mac": True, "xcode_license": True}]
+        app.shot("jobs-busy")
+        app.do("click %d" % JOBS_STOP)
+        asked("POST", "/v1/ci/%d/stop" % len(fake.runs))
+        app.see("macOS jobs aren't set up")
+        fake.mac = "ready"
+        app.see("Ready for macOS jobs", "36.0 GB", seconds=15)
+        app.shot("jobs-ready")
+        app.front()
+        app.do("slide %d 700" % SET_CI_MEMORY)
+        app.see("Saved ci_mac_memory_mb")
+        assert fake.settings["ci_mac_memory_mb"] > 4096
+        app.do("click %d" % USUAL_CI_MEMORY)
+        end = time.time() + 5
+        while fake.settings["ci_mac_memory_mb"] != 4096:
+            assert time.time() < end, "the usual memory wasn't asked for"
+            time.sleep(0.05)
+        app.do("click %d" % JOBS_REMOVE)
+        app.see("Sheet: Remove the macOS base?")
+        app.shot("jobs-remove")
+        app.do("click 0")
+        asked("DELETE", "/v1/ci-setup/mac")
+        app.see("macOS jobs aren't set up", "already on this Mac")
+        W.say("Settings sets up macOS jobs in two steps, shows progress, stops, removes and sets their memory")
+
+        fake.mac = "download"
+        note = "There is no macOS base on this Mac: `pulo ci setup --mac` downloads about 26 GB."
+        fake.add_run(workspace=1, status="failed", jobs=[{"name": "ci/ios", "arch": "", "matrix": "", "status": "unsupported", "ms": 0, "steps": [], "note": note, "id": "ios", "workflow": "ci.yml"}])
+        number = len(fake.runs)
+        app.do("menu %d" % CI_PAGE)
+        app.see("%d notes · agent-1" % number)
+        app.front()
+        app.do("click %d" % (CI_RUN + number))
+        app.see("Open run %d" % number, "Needs macOS jobs to be set up.", "macOS jobs: macOS jobs aren't set up")
+        app.shot("ci-needs-mac")
+        app.do("click %d" % JOBS_SETUP)
+        app.see("[agree]")
+        app.shot("ci-licence")
+        app.do("click %d" % JOBS_CANCEL)
+        app.see(without=["[agree]"])
+        W.say("a macOS job that couldn't run offers the setup on the CI page")
+        app.p.stdin.write("quit\n")
+        app.p.wait(5)
+    W.shutil.rmtree(home)
 
 
 def story():
@@ -1153,7 +1393,8 @@ def story():
         f.write(good.replace("run: node server.js", "run: echo the port is taken; exit 3"))
     app.see("haven't been approved")
     app.do("press %d" % TRUST)
-    app.see("Can: create")
+    # Another project is approved too, so New Island shows before this one's answer is in.
+    app.see("Can: create", without=["haven't been approved"])
     app.do("toolbar %d" % NEW)
     app.do("type 1 broken")
     app.do("answer 0")
@@ -1169,12 +1410,17 @@ def story():
     app.p.wait(5)
     W.pulo("rm", "broken", "--force", "--yes")
     W.pulo("daemon", "stop")
+    pretend()
+
+
+def pretend():
     fake_story()
     ci_story()
+    tools_story()
 
 
 if __name__ == "__main__":
     if not os.path.exists(APP):
         W.shutil.rmtree(W.HOME)
         sys.exit("%s is missing; run tools/build-app.sh first" % APP)
-    W.main(story, 360)
+    W.main(pretend if "--pretend" in sys.argv else story, 360)

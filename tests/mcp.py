@@ -20,7 +20,7 @@ from fake_daemon import Fake, Refused
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
 TOOLS = {"island_info", "island_list", "island_create", "island_start", "island_reset", "ports",
-         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop"}
+         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop", "tools_missing"}
 
 homes = []
 processes = []
@@ -150,7 +150,7 @@ def case_catalog():
         tools = {t["name"]: t for t in mcp.ask("tools/list", {})["result"]["tools"]}
         assert set(tools) == TOOLS, set(tools)
         read_only = {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]}
-        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs"}, read_only
+        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs", "tools_missing"}, read_only
         assert tools["island_reset"]["annotations"]["destructiveHint"] is True
         assert tools["island_create"]["annotations"]["destructiveHint"] is False
         # Without a project, ports still works and everything else says why.
@@ -162,6 +162,21 @@ def case_catalog():
         # The folder is looked up again until there is a project.
         daemon.refuse_open = None
         assert "No islands" in mcp.call("island_list")[0]
+        mcp.close()
+
+
+def case_tools():
+    home = new_home()
+    with Daemon(home) as daemon:
+        daemon.tools["missing"][0]["why"] = "a file\x1b[31m"
+        mcp = Mcp(home, daemon.root)
+        text, shown = mcp.call("tools_missing")
+        assert "pnpm 10 is missing" in text and "brew install pnpm" in text and "doctor --fix" in text and "\x1b" not in text, text
+        assert shown["project"] == "notes" and [x["tool"] for x in shown["missing"]] == ["pnpm", "node"], shown
+        daemon.trusted = False
+        text, shown = mcp.refused("tools_missing")
+        assert "pulo trust" in text and shown["error"]["code"] == "not_trusted", text
+        assert not [r for r in daemon.requests if r[1].startswith("/v1/tools/install")], "agents can't install"
         mcp.close()
 
 

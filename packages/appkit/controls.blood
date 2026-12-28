@@ -26,6 +26,9 @@ fn along(value: i64, from: i64, span: i64) -> str {
 
 /// Set in whole steps, so that the arrow keys move from one to the next.
 fn fill_slider(slider: Obj, x: Slider) needs { Raw } {
+    // A row may have been another setting's before: it must send as this one, in its steps.
+    Cocoa.set_tag(slider, x.id)
+    hang_str(slider, c"step", "${x.step}")
     let step = std.num.max(x.step, 1)
     let low = (x.low + step - 1) / step
     let high = std.num.max(x.high / step, low)

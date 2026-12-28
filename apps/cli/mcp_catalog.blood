@@ -113,6 +113,10 @@ fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             name: "ci_stop", title: "Stop a CI run", input: CI_STATUS_INPUT, effect: .Destroys
             description: "Stop a CI run of your island that is waiting or under way, by its number."
         })?,
+        mcp_tool(Offer {
+            name: "tools_missing", title: "Missing programs", input: NO_INPUT, effect: .Reads
+            description: "List the programs this project needs that this Mac lacks or has in too old a version, each with why and the command that would get it. Use it when a command isn't found or a version is refused. Don't install anything yourself: tell the person, who can run `pulo doctor --fix`."
+        })?,
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
 }

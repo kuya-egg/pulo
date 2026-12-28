@@ -1,0 +1,217 @@
+/// `/v1/tools`: what this Mac has and what trusted projects lack, and installing one of those.
+/// Looking is a worker's, started when someone asks and at most every 30 seconds. Installing runs
+/// exactly the command that was shown, as the person, one at a time.
+namespace daemon
+
+/// How old a look may be before asking starts another. `PULO_TOOLS_AGE_MS` is for tests only.
+fn look_age_ms() -> i64 needs { std.sys.Env } { std.num.parse_i64(std.sys.Env.var("PULO_TOOLS_AGE_MS") ?? "") ?? 30_000 }
+/// The lines of an install's output that are given out.
+const INSTALL_LINES: u64 = 200
+
+fn looked_file(home: str) -> str { "$home/tools.json" }
+fn install_log(home: str, id: i64) -> str { "$home/logs/install-$id.log" }
+
+fn last_look(home: str) -> Looked needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(looked_file(home)) catch { std.sys.IoError { .. } => { return nothing_looked() }, std.Malformed { .. } => { return nothing_looked() } }
+    std.json.decode<Looked>(text) catch { std.json.Bad { .. } => { nothing_looked() } }
+}
+
+/// Folders whose programs are a project's own.
+fn project_folders(home: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let out: Vec<str> = ["$home/worktrees"]
+    for p in projects(home)? { out.push(p.root.clone()) }
+    out
+}
+
+/// Looks at everything and writes it down.
+fn look_now(home: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let (managers, tools, sure) = look_tools("$home/looking", project_folders(home)?)?
+    let found = containers()
+    let dbs = databases(home, found.items)?
+    let looked = Looked { at_ms: now_ms(), sure: sure, managers: move managers, tools: move tools, databases: move dbs, containers: move found }
+    let part = "${looked_file(home)}.part"
+    std.sys.write_text(part, std.json.encode(looked)) catch { std.sys.IoError { .. } => { fail internal("What was found could not be saved.") } }
+    std.sys.Fs.rename(part, looked_file(home)) catch { std.sys.IoError { .. } => { fail internal("What was found could not be saved.") } }
+}
+
+fn alive_as(pid: i64, started: i64) -> bool needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
+    if look(pid) is .Some(s) { s.started == started } else { false }
+}
+
+/// Starts a look when the last one is old and none is under way, and says whether one is.
+fn keep_looking(home: str, lib: str, at_ms: i64) -> bool
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let rows = query(home, "SELECT at_ms, pid, started FROM looks WHERE id = 1", [])?
+    if rows.len() > 0 && alive_as(int_at(rows, 0, 1), int_at(rows, 0, 2)) { return true }
+    let age = look_age_ms()
+    let now = now_ms()
+    if now - at_ms < age || (rows.len() > 0 && now - int_at(rows, 0, 0) < age) { return false }
+    let _ = change(home, "INSERT OR REPLACE INTO looks (id, at_ms, pid, started) VALUES (1, ?, 0, 0)", [num(now)])?
+    spawn_gated(home, lib, "look", 1, "UPDATE looks SET pid = ?, started = ? WHERE id = ?")?
+    true
+}
+
+/// What each trusted project lacks. An untrusted one's files aren't read.
+fn missing_now(home: str, looked: Looked) -> Vec<client.ToolMissing> needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Oops } {
+    let out: Vec<client.ToolMissing> = []
+    for p in projects(home)? {
+        // One whose pulo.yaml is gone or wrong says nothing.
+        if (try load_manifest(p.root)) is .Ok(m) {
+            if encoded(manifest.commands(m)) != p.approved { continue }
+            for one in lacking(p.name, p.root, m, looked) { out.push(one.clone()) }
+        }
+    }
+    out
+}
+
+fn tools_shown(home: str, lib: str) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let looked = last_look(home)
+    let looking = keep_looking(home, lib, looked.at_ms)?
+    let missing = missing_now(home, looked)?
+    http.Response.json(200, client.ToolList {
+        at_ms: looked.at_ms, looking: looking, managers: looked.managers.clone(), tools: looked.tools.clone()
+        databases: looked.databases.clone(), containers: looked.containers.clone(), missing: move missing
+    })
+}
+
+struct Installing { id: i64, tool: str, project: str, command: str, status: str, at_ms: i64, pid: i64, started: i64 }
+
+fn installs(home: str, clause: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Installing> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, tool, project, command, status, at_ms, pid, started FROM installs $clause", params)?
+    let out: Vec<Installing> = []
+    for i in 0..rows.len() {
+        out.push(Installing {
+            id: int_at(rows, i, 0), tool: text_at(rows, i, 1), project: text_at(rows, i, 2), command: text_at(rows, i, 3), status: text_at(rows, i, 4)
+            at_ms: int_at(rows, i, 5), pid: int_at(rows, i, 6), started: int_at(rows, i, 7)
+        })
+    }
+    out
+}
+
+fn end_install(home: str, id: i64, status: str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let _ = change(home, "UPDATE installs SET status = ? WHERE id = ? AND status = 'running'", [txt(status), num(id)])?
+}
+
+/// The install, with one whose worker has gone marked as failed.
+fn install_of(home: str, id: i64) -> Installing needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in move installs(home, "WHERE id = ?", [num(id)])? {
+        // A daemon that went while starting one leaves it without a worker.
+        let gone = if r.pid == 0 { now_ms() - r.at_ms > 10_000 } else { !alive_as(r.pid, r.started) }
+        if r.status != "running" || !gone { return move r }
+        end_install(home, id, "failed")?
+        for again in move installs(home, "WHERE id = ?", [num(id)])? { return move again }
+        return move r
+    }
+    fail oops(404, "not_found", "There is no install number $id.", "Look at the tools again.")
+}
+
+fn install_shown(home: str, id: i64) -> http.Response needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let r = install_of(home, id)?
+    http.Response.json(200, client.Install { id: r.id, status: r.status.clone(), lines: last_lines(install_log(home, id), INSTALL_LINES) })
+}
+
+/// `POST /v1/tools/install`: only what the project lacks now, with the command that is shown for it.
+fn start_install(home: str, lib: str, b: client.InstallOrder) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let missing = missing_now(home, last_look(home))?
+    let found = missing.find { m => m.tool == b.tool && m.project == b.project }
+    let .Some(m) = found else { fail oops(404, "not_found", "No trusted project of that name lacks that.", "'pulo doctor' says what is missing.") }
+    if m.how.command == "" { fail oops(409, "step_failed", "Pulo has no command that would install ${m.tool} here.", "Install it yourself, then look again.") }
+    for r in installs(home, "WHERE status = 'running'", [])? {
+        if install_of(home, r.id)?.status == "running" { fail oops(409, "workspace_busy", "${r.tool} is being installed.", "Wait for it to end, or stop it.") }
+    }
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let id = db.transaction_immediate { tx =>
+        let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM installs")?
+        let id = int_at(next, 0, 0)
+        let _ = tx.exec_params("INSERT INTO installs (id, tool, project, command, status, at_ms) VALUES (?, ?, ?, ?, 'running', ?)", [num(id), txt(m.tool), txt(m.project), txt(m.how.command), num(now_ms())])?
+        id
+    } catch { e => { fail records(e) } }
+    std.sys.write_text(install_log(home, id), "$$ ${m.how.command}\n") catch { std.sys.IoError { .. } => { fail internal("The install's log could not be written.") } }
+    spawn_gated(home, lib, "install", id, "UPDATE installs SET pid = ?, started = ? WHERE id = ?")?
+    http.Response.json(202, client.Install { id: id, status: "running", lines: last_lines(install_log(home, id), INSTALL_LINES) })
+}
+
+/// Ends the worker and all it started. What the manager had already done stays.
+fn stop_install(home: str, id: i64) -> http.Response needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let r = install_of(home, id)?
+    if r.status == "running" {
+        // Written first: a worker we killed isn't one that broke.
+        end_install(home, id, "stopped")?
+        kill_group(r.pid, r.started)
+    }
+    install_shown(home, id)?
+}
+
+/// What an install's command is given: the person's own, without prompts it couldn't answer.
+fn install_env(dirs: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "PATH=${std.text.join(dirs.clone(), ":")}:/usr/bin:/bin:/usr/sbin:/sbin", "NONINTERACTIVE=1", "SUDO_ASKPASS=/usr/bin/false", "HOMEBREW_NO_AUTO_UPDATE=1"
+        "HOMEBREW_NO_INSTALL_UPGRADE=1", "HOMEBREW_NO_INSTALL_CLEANUP=1", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1", "HOMEBREW_NO_ENV_HINTS=1"
+    ]
+    for name in ["HOME", "USER", "SHELL", "TMPDIR", "LANG"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    env
+}
+
+fn say_in(home: str, id: i64, line: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(install_log(home, id), .Append) catch { std.sys.IoError { .. } => { return } }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+fn install_now(home: str, id: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let .Some(r) = installs(home, "WHERE id = ?", [num(id)])?.find { r => r.status == "running" && r.pid == Sys.getpid().to_i64() } else { return }
+    let words = r.command.split(" ")
+    let dirs = search_dirs(shell_path_in(home)?, project_folders(home)?)
+    let worked = false
+    if first_of(dirs, words[0]) is .Some(program) {
+        let cmd = std.sys.command(program)
+        cmd.args = words.slice(1, words.len())
+        cmd.cwd = "/"
+        cmd.env = .Some(install_env(dirs))
+        let out = std.sys.Stream.File { path: install_log(home, id), append: true }
+        // In our own group, so that stopping us stops it.
+        worked = try {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: .MergeStdout, detached: false, own_group: false, reset_sigpipe: true })?
+            child.wait()? == (std.sys.Exit.Code { code: 0 })
+        } catch { std.sys.IoError { .. } => { false } }
+    } else {
+        say_in(home, id, "${words[0]} wasn't found.")
+    }
+    // Believed only once a new look no longer finds it missing.
+    look_now(home)?
+    let still = missing_now(home, last_look(home))?.any { m => m.tool == r.tool && m.project == r.project }
+    if !worked {
+        let said = tail(install_log(home, id))
+        if said.contains("sudo") || said.contains("password") { say_in(home, id, "It needs your password: run it in Terminal: ${r.command}") }
+    } else if still {
+        say_in(home, id, "The command finished, but ${r.project} still lacks ${r.tool}.")
+    }
+    end_install(home, id, if worked && !still { "done" } else { "failed" })?
+}
+
+/// The shell's PATH for a worker that isn't looking at everything.
+fn shell_path_in(home: str) -> Option<str> needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let scratch = "$home/installing"
+    remove_tree(scratch)?
+    make_dirs(scratch)?
+    let path = shell_path(scratch)
+    remove_tree(scratch)?
+    path
+}
+
+/// `pulo daemon look 1` and `pulo daemon install ID`.
+pub fn tools_work(home: str, verb: str, id: i64) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    try {
+        if verb == "look" { look_now(at)? } else { install_now(at, id)? }
+        0u8
+    } catch {
+        // Never what was found: only that it went wrong.
+        Oops { message, .. } => { std.sys.Stdio.eprintln("$verb: $message"); 1u8 }
+    }
+}

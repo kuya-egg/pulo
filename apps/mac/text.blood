@@ -50,6 +50,21 @@ fn print_run(v: RunView, open: bool) needs { std.sys.Stdio } fails { std.sys.IoE
     if !v.log_job.is_empty() { say("Log of ${v.log_job}\n")? }
 }
 
+fn print_tools(s: Screen, t: ToolsScreen) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !t.known { say("Looking at this Mac\n")? }
+    for x in t.missing { say("Missing: ${x.title}  ${x.why}  [${x.command}]${if x.waits { " waits" } else { "" }}\n")? }
+    if t.install is .Some(x) { say("Install: ${x.title}  ${x.command}  ${x.run}/${x.check}\n${x.lines}\n")? }
+    if s.mac_tab == .Tools {
+        for x in t.tools { say("Tool: ${x.name} ${x.version}  ${x.from}  ${x.path}  ${x.others}\n")? }
+        say("Installers: ${t.managers}\n")?
+    }
+    if s.mac_tab == .Databases { for d in t.databases { say("Database: ${d.name}  ${d.detail}\n")? } }
+    if s.mac_tab == .Containers {
+        say("Engine: ${t.containers.engine}  ${t.containers.summary}\n")?
+        for c in t.containers.items { say("Container: ${c.name}  ${c.image}  ${if c.running { "running" } else { "stopped" }}  ${c.ports}\n")? }
+    }
+}
+
 fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for i in 0..s.rows.len() {
         let r = s.rows[i].title.clone()
@@ -64,6 +79,12 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         for n in h.needs { say("  Needs you: ${n.name}  ${n.detail}\n")? }
         for w in h.rows { say("  ${w.name}  ${w.project}  ${w.status}  ${w.url}  ${w.cpu} CPU  ${w.memory}\n")? }
         say("Memory: ${h.memory}\nUsed: ${h.used}\nDisk: ${h.disk}\n")?
+    }
+    if s.mac_tab != .Ports { say("Tab: ${match s.mac_tab { .Tools => "Tools", .Databases => "Databases", _ => "Containers" }}\n")? }
+    if s.tools is .Some(t) { print_tools(s, t)? }
+    if s.jobs is .Some(j) {
+        say("macOS jobs: ${j.title}  ${j.detail}${if j.agreeing { "  [agree]" } else { "" }}\n")?
+        if !j.failed.is_empty() { say("The last setup didn't finish: ${j.failed}\n")? }
     }
     if s.prefs is .Some(x) {
         say("Memory for all islands: ${memory_text(x.memory * MIB)}\nCores for each island: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?

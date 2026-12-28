@@ -1,0 +1,181 @@
+/// `pulo tools` and `pulo doctor`: what this Mac has, what the project here lacks, and, with
+/// `--fix`, installing it after a yes. The daemon looks and installs; this asks and shows.
+namespace pulo
+
+const LOOK_POLL_MS: i64 = 200
+/// The longest we wait for one look.
+const LOOK_WAIT_NS: u64 = 60_000_000_000
+const INSTALL_POLL_NS: u64 = 300_000_000
+const BREW_ABOUT: str = "Homebrew is a package manager for macOS: https://brew.sh. Pulo doesn't install it by itself."
+
+/// What follows `pulo tools` or `pulo doctor`.
+fn parse_tools(a: [str]) -> IslandCommand {
+    let json = false
+    let fix = false
+    let doctor = a[0] == "doctor"
+    for i in 1..a.len() {
+        if a[i] == "--json" { json = true }
+        else if a[i] == "--fix" && doctor { fix = true }
+        else { return IslandCommand { action: wrong(if doctor { "pulo doctor [--fix] [--json]" } else { "pulo tools [--json]" }), json: false } }
+    }
+    if fix && json { return IslandCommand { action: wrong("--fix asks before each install, so it takes no --json"), json: true } }
+    IslandCommand { action: if doctor { Action.Doctor { fix: fix } } else { Action.Tools }, json: json }
+}
+
+/// The tools as of a look that is over, waiting for one that is under way.
+fn looked(socket: str) -> (client.ToolList, str) needs { std.os.Libc, std.sys.Clock } fails { client.Trouble } {
+    let until = std.perf.now_ns() + LOOK_WAIT_NS
+    while true {
+        let body = client.call(socket, "GET", "/v1/tools", "")?
+        let list = client.decode<client.ToolList>(body)?
+        if !list.looking {
+            if list.at_ms == 0 { fail client.trouble("Pulo couldn't look at this Mac. See daemon.log in Pulo's folder.") }
+            return (move list, move body)
+        }
+        if std.perf.now_ns() > until { fail client.trouble("Looking at this Mac is taking too long. Try again.") }
+        std.time.sleep(std.time.millis(LOOK_POLL_MS))
+    }
+    fail client.trouble("Looking at this Mac stopped.")
+}
+
+fn or_dash(s: str) -> str { if s == "" { "-" } else { s.clone() } }
+
+fn tools_text(list: client.ToolList) -> str {
+    let rows: Vec<Vec<str>> = [["TOOL", "VERSION", "FROM", "PATH"]]
+    for t in list.tools {
+        rows.push([t.name.clone(), or_dash(t.version), t.from.clone(), t.path.clone()])
+        for o in t.others { rows.push(["", or_dash(o.version), o.from.clone(), o.path.clone()]) }
+    }
+    let out = if list.tools.is_empty() { "No tools found.\n" } else { columns(rows) }
+    if !list.databases.is_empty() {
+        let dbs: Vec<Vec<str>> = [["DATABASE", "FROM", "PORT", "ISLAND"]]
+        for d in list.databases { dbs.push([d.name.clone(), d.from.clone(), if d.running { "${d.port}" } else { "stopped" }, or_dash(d.island)]) }
+        out.push("\n${columns(dbs)}")
+    }
+    let c = list.containers
+    if c.engine != "" {
+        out.push("\n${c.engine}: ${c.running} of ${c.items.len()} containers running, ${c.images} images (${size(c.image_bytes)})\n")
+        if !c.items.is_empty() {
+            let items: Vec<Vec<str>> = [["CONTAINER", "IMAGE", "STATUS", "PORTS"]]
+            for x in c.items {
+                let ports: Vec<str> = []
+                for p in x.ports { ports.push("$p") }
+                items.push([x.name.clone(), x.image.clone(), if x.running { "running" } else { "stopped" }, or_dash(std.text.join(ports, ", "))])
+            }
+            out.push(columns(items))
+        }
+    }
+    if list.managers.is_empty() { out.push("\nNo package manager found. $BREW_ABOUT\n") }
+    out
+}
+
+fn tools_command(home: str, json: bool) needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let (list, body) = looked(reach_daemon(home)?)?
+    if json { tell_json(body)?; return }
+    tell(tools_text(list))?
+}
+
+fn lacking_line(m: client.ToolMissing) -> str {
+    let wanted = if m.wanted == "" { m.tool.clone() } else { "${m.tool} ${m.wanted}" }
+    let have = if m.have == "" { "is missing" } else { "is needed, and ${m.have} is here" }
+    "$wanted $have (${m.why})"
+}
+
+fn missing_text(name: str, missing: Vec<client.ToolMissing>, brew: bool) -> str {
+    if missing.is_empty() { return "$name has what it needs.\n" }
+    let out = ""
+    let homebrew = false
+    for m in missing {
+        out.push("${lacking_line(m)}\n")
+        if m.how.command == "" { out.push("  Pulo has no command for this; install it yourself.\n"); homebrew = !brew }
+        else { out.push("  ${m.how.command}\n") }
+    }
+    if homebrew { out.push("\n$BREW_ABOUT\n") }
+    out
+}
+
+fn lacking_of(list: client.ToolList, name: str) -> Vec<client.ToolMissing> {
+    let out: Vec<client.ToolMissing> = []
+    for m in list.missing { if m.project == name { out.push(m.clone()) } }
+    out
+}
+
+@derive(std.Json) struct DoctorShown { project: str, missing: Vec<client.ToolMissing> }
+
+/// Exit 1 when something is missing.
+fn doctor(s: Session, home: str, fix: bool, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let project = s.opened.project.clone()
+    if !project.trusted { fail client.trouble("${project.name} isn't approved yet, so its files aren't read. Read its commands and approve them with 'pulo trust'.") }
+    let (list, _) = looked(s.socket)?
+    let missing = lacking_of(list, project.name)
+    if json {
+        tell_json(std.json.encode(DoctorShown { project: project.name.clone(), missing: missing.clone() }))?
+    } else {
+        tell(missing_text(project.name, missing, (list.managers.any { m => m.name == "Homebrew" })))?
+    }
+    if missing.is_empty() { return 0 }
+    if !fix { return 1 }
+    for m in missing {
+        if m.how.command == "" { continue }
+        if !std.sys.Stdio.is_tty(0) { fail client.Trouble { code: 4, why: "--fix asks before each install, and there is no terminal to ask on." } }
+        // One command may have brought several.
+        let (now, _) = looked(s.socket)?
+        if !(lacking_of(now, project.name).any { x => x.tool == m.tool }) { continue }
+        tell("\n${lacking_line(m)}\n")?
+        if !answer_yes("Run '${m.how.command}'?")? { continue }
+        install(s.socket, home, project.name, m.tool)?
+    }
+    let (after, _) = looked(s.socket)?
+    let left = lacking_of(after, project.name)
+    if left.is_empty() { tell("\n${project.name} has what it needs.\n")?; return 0 }
+    1
+}
+
+/// Starts one install and shows what it says until it ends. Ctrl-C stops it.
+fn install(socket: str, home: str, project: str, tool: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int])?
+    defer signals.close() ?? ()
+    let order = std.json.encode(client.InstallOrder { tool: tool.clone(), project: project.clone() })
+    let started = client.decode<client.Install>(client.call(socket, "POST", "/v1/tools/install", order)?)?
+    let log = "$home/logs/install-${started.id}.log"
+    let at: u64 = 0
+    while true {
+        let now = client.decode<client.Install>(client.call(socket, "GET", "/v1/tools/install/${started.id}", "")?)?
+        at = print_new(log, at)?
+        if now.status != "running" {
+            tell("$tool: ${now.status}\n")?
+            return
+        }
+        if std.sys.Signals.wait(signals, .Some(INSTALL_POLL_NS))? is .Some(_) {
+            let _ = client.call(socket, "POST", "/v1/tools/install/${started.id}/stop", "")?
+        }
+    }
+}
+
+/// The MCP tool: agents are told what is missing, and never install it.
+fn tools_missing(socket: str) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Clock, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
+    let body = client.call(socket, "POST", "/v1/projects/open", std.json.encode(client.OpenOrder { dir: std.sys.cwd()? }))?
+    let project = client.decode<client.Opened>(body)?.project.clone()
+    if !project.trusted {
+        let problem = client.Problem { code: "not_trusted", message: "The project isn't approved yet, so its files aren't read.", hint: "Approve them with 'pulo trust'." }
+        return failure(for_agent(move problem, project.root), "")
+    }
+    let (list, _) = looked(socket)?
+    let missing = lacking_of(list, project.name)
+    let text = if missing.is_empty() { "${client.clean(project.name, false)} has what it needs." } else { "Missing; ask the person to run `pulo doctor --fix`, and don't install it yourself:" }
+    for m in missing {
+        text.push("\n${client.clean(lacking_line(m), false)}")
+        if m.how.command != "" { text.push(": ${client.clean(m.how.command, false)}") }
+    }
+    answer<DoctorShown>(DoctorShown { project: project.name.clone(), missing: move missing }, move text)?
+}
+
+test "what is missing is told with its command" {
+    let m = client.ToolMissing { tool: "pnpm", wanted: "10", why: "packageManager in package.json", project: "shop", how: client.ToolHow { command: "brew install pnpm", by: "Homebrew" } }
+    assert missing_text("shop", [m.clone()], true) == "pnpm 10 is missing (packageManager in package.json)\n  brew install pnpm\n"
+    let x = client.ToolMissing { tool: "node", project: "shop", have: "18.1.0", how: client.ToolHow {} }
+    assert missing_text("shop", [x.clone()], false).contains("18.1.0 is here") && missing_text("shop", [x], false).contains("brew.sh")
+    assert missing_text("shop", [], true) == "shop has what it needs.\n"
+}

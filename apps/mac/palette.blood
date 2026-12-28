@@ -98,6 +98,16 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
         let x = s.programs[i].clone()
         if can.stop_program && x.status == "running" { out.push(Entry { id: STOP_PROGRAM + i.to_i64(), title: "Stop ${x.note}", symbol: "stop" }) }
     }
+    offer(mut out, can, MAC_TOOLS, "Tools on This Mac", "wrench.and.screwdriver", "")
+    offer(mut out, can, MAC_DATABASES, "Databases on This Mac", "cylinder", "")
+    offer(mut out, can, MAC_CONTAINERS, "Containers on This Mac", "shippingbox", "")
+    offer(mut out, can, MAC_PORTS, "Ports on This Mac", "network", "")
+    if s.tools is .Some(t) {
+        for i in 0..t.missing.len() {
+            let x = t.missing[i].clone()
+            if !x.command.is_empty() && !x.waits { out.push(Entry { id: INSTALL + i.to_i64(), title: "Install ${x.tool}", detail: x.project.clone(), symbol: "arrow.down.circle" }) }
+        }
+    }
     let project = ""
     for r in s.rows {
         if r.page is .Project { project = r.title.clone() }

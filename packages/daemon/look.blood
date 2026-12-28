@@ -1,0 +1,372 @@
+/// Looking at what a developer has on the Mac: the tools and who installed them. Nothing of a
+/// project is run: a fixed list of tools is asked its version in "/", side by side, with a time
+/// limit, and only digits and dots are believed.
+namespace daemon
+
+/// How long the person's shell may take to say its PATH, and all tools together their versions.
+const SHELL_MS: i64 = 5000
+/// `PULO_TOOLS_ASK_MS` is for tests only.
+fn ask_ms() -> i64 needs { std.sys.Env } { std.num.parse_i64(std.sys.Env.var("PULO_TOOLS_ASK_MS") ?? "") ?? 8000 }
+/// The most of one answer that is read; more is no version.
+const VERSION_ANSWER_MAX: str = "4096"
+/// Copies of one tool that are looked at.
+const COPIES_MAX: u64 = 5
+
+/// The tools that matter to projects, and what each is asked.
+fn tool_questions() -> Vec<(str, str)> {
+    [
+        ("node", "--version"), ("bun", "--version"), ("deno", "--version"), ("npm", "--version"), ("pnpm", "--version"), ("yarn", "--version")
+        ("python3", "--version"), ("uv", "--version"), ("ruby", "--version"), ("go", "version"), ("rustc", "--version"), ("cargo", "--version")
+        ("java", "-version"), ("php", "--version"), ("dotnet", "--version"), ("swift", "--version"), ("xcodebuild", "-version")
+        ("git", "--version"), ("gh", "--version"), ("docker", "--version"), ("kubectl", "version --client"), ("terraform", "version")
+        ("aws", "--version"), ("psql", "--version"), ("redis-cli", "--version")
+    ]
+}
+
+fn is_tool(name: str) -> bool { tool_questions().any { q => q.0 == name } }
+
+/// Where system folders are looked for. Tests put a pretend Mac under `PULO_TEST_ROOT`.
+fn test_root() -> str needs { std.sys.Env } { std.sys.Env.var("PULO_TEST_ROOT") ?? "" }
+fn user_home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+/// Runs a program in "/" in a group of its own, and ends the group, with all it started, when it
+/// is over or `ms` have passed. What it says goes where its arguments send it. True when it ended
+/// well in time.
+fn run_group(program: str, args: Vec<str>, env: Vec<str>, ms: i64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: false, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let until = std.perf.now_ns() + ms.to_u64() * 1_000_000
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None && std.perf.now_ns() < until {
+        exit = child.try_wait() ?? .None
+        if exit is .None { std.time.sleep(std.time.millis(10)) }
+    }
+    child.abort()
+    exit == .Some(std.sys.Exit.Code { code: 0 })
+}
+
+/// Settings that keep tools from fetching, updating or asking while they are only asked a version.
+fn quiet_env(path: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "PATH=$path:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "COREPACK_ENABLE_NETWORK=0", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "RUSTUP_AUTO_INSTALL=0", "GOTOOLCHAIN=local"
+        "MISE_NOT_FOUND_AUTO_INSTALL=0", "MISE_EXEC_AUTO_INSTALL=0", "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ANALYTICS=1", "npm_config_update_notifier=false"
+        "DENO_NO_UPDATE_CHECK=1", "CHECKPOINT_DISABLE=1", "GH_NO_UPDATE_NOTIFIER=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1"
+    ]
+    for name in ["HOME", "USER", "SHELL", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    env
+}
+
+/// The first `max` bytes of a regular file, or "": what a program or a repository wrote may be
+/// anything, however large.
+fn bounded_text(path: str, max: u64) -> str needs { Sys, std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return "" } }
+    if !(st.kind is .File) { return "" }
+    first_bytes(path, std.num.min(st.len, max))
+}
+
+/// Never waits, also when the file has become a pipe since it was looked at.
+fn first_bytes(path: str, max: u64) -> str needs { Sys } {
+    let fd = -1i32
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => { return "" } }
+        fd = Sys.open(c, 0x1000004) catch { std.os.Errno { .. } => { return "" } } // O_CLOEXEC | O_NONBLOCK
+    }
+    defer { let _ = Sys.close(fd) }
+    let buf: Vec<u8> = Vec.filled<u8>(max, 0)
+    let n = if buf.is_empty() { 0i64 } else { Sys.read(fd, mut buf) catch { std.os.Errno { .. } => { 0i64 } } }
+    std.sys.decode_utf8_lossy(buf.slice(0, n.to_u64()))
+}
+
+/// The PATH the person's own shell gives, or `.None` when it didn't say.
+fn shell_path(scratch: str) -> Option<str> needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+    if !shell.starts_with("/") { return .None }
+    let out = "$scratch/path"
+    // The shell's own start files may print anything; only what follows the mark is read.
+    let script = "\"$$0\" -ilc '/usr/bin/printf \"\\n__PULO_PATH__\\n\"; /usr/bin/printenv PATH' </dev/null 2>/dev/null | /usr/bin/head -c 65536 > \"$$1\""
+    let env: Vec<str> = ["TERM=dumb"]
+    for name in ["HOME", "USER", "SHELL", "TMPDIR", "LANG", "PATH"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    let _ = run_group("/bin/sh", ["-c", move script, move shell, out.clone()], env, SHELL_MS)
+    let said = bounded_text(out, 65536)
+    let parts = said.split("__PULO_PATH__\n")
+    if parts.len() < 2 { return .None }
+    let lines = parts[parts.len() - 1].lines()
+    if lines.is_empty() || lines[0].is_empty() { return .None }
+    .Some(lines[0].clone())
+}
+
+/// The names in a folder, sorted, or none.
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return out } }
+    for e in entries { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// The folders to look in, in the order they win: the shell's PATH, the daemon's, and where the
+/// managers put things. A folder of a project is never one: its programs are its own.
+fn search_dirs(shell: Option<str>, keep_out: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let root = test_root()
+    let user = user_home()
+    let all: Vec<str> = []
+    let own: str = if shell is .Some(s) { s.clone() } else { "" }
+    let daemons: str = std.sys.Env.var("PATH") ?? ""
+    let lists: Vec<str> = [move own, move daemons]
+    for list in lists { for d in list.split(":") {
+        // A pretend Mac has only what is in it, and in the pretend home folder.
+        if root != "" && !d.starts_with(root) && !d.starts_with(user) { continue }
+        all.push(d.clone())
+    } }
+    for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] { all.push("$root$d") }
+    for d in [".local/bin", ".cargo/bin", ".bun/bin", ".deno/bin", "go/bin", ".local/share/mise/shims", ".asdf/shims", ".volta/bin", "Library/pnpm"] { all.push("$user/$d") }
+    all.push("$root/usr/bin")
+    let out: Vec<str> = []
+    for d in all {
+        if !d.starts_with("/") || d.contains("/node_modules/") || client.clean(d, false) != d { continue }
+        // A repository that holds the home folder isn't a reason to leave out the person's own tools.
+        if (keep_out.any { k => !is_inside(user, k) && is_inside(d, k) }) || out.contains(d) { continue }
+        out.push(d.clone())
+    }
+    out
+}
+
+fn executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return false } }
+    st.kind is .File && (st.mode % 2 == 1 || (st.mode / 8) % 2 == 1 || (st.mode / 64) % 2 == 1)
+}
+
+/// The first program of this name in the folders.
+fn first_of(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    for d in dirs { if executable("$d/$name") { return .Some("$d/$name") } }
+    .None
+}
+
+/// Apple's stand-ins open a window asking to install things when what they stand for is missing.
+fn apple_stubs_work(path: str, env: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Process } {
+    if path == "/usr/bin/java" { return run_group("/usr/libexec/java_home", [], env, 3000) }
+    if path == "/usr/bin/git" || path == "/usr/bin/python3" || path == "/usr/bin/swift" || path == "/usr/bin/xcodebuild" {
+        return run_group("/usr/bin/xcode-select", ["-p"], env, 3000)
+    }
+    true
+}
+
+/// The version in what a tool said: the first number with a dot, or what follows `version "`.
+fn version_in(said: str) -> str {
+    let text = said.clone()
+    let quoted = false
+    for mark in ["Swift version ", "version \""] {
+        let parts = text.split(mark)
+        if parts.len() > 1 { quoted = mark == "version \""; text = parts[1].clone(); break }
+    }
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if !std.text.is_ascii_digit(b[i]) || (i > 0 && (std.text.is_ascii_digit(b[i - 1]) || b[i - 1] == 46)) { i += 1; continue }
+        let end = i
+        let dots: u64 = 0
+        while end < b.len() && (std.text.is_ascii_digit(b[end]) || (b[end] == 46 && end + 1 < b.len() && std.text.is_ascii_digit(b[end + 1]))) {
+            if b[end] == 46 { dots += 1 }
+            end += 1
+        }
+        if (dots > 0 || quoted) && end - i <= 24 { return std.text.from_utf8_slice(b[i..end]) ?? "" }
+        i = end
+    }
+    ""
+}
+
+/// Who installed it, from where it is.
+fn source_of(path: str, real: str, root: str) -> str {
+    let both: Vec<str> = [path.clone(), real.clone()]
+    if (both.any { p => p.contains("/mise/") }) { return "mise" }
+    if (both.any { p => p.contains("/.nvm/") }) { return "nvm" }
+    if (both.any { p => p.contains("/Cellar/") || p.starts_with("$root/opt/homebrew/") }) { return "Homebrew" }
+    if (["/usr/bin/", "/bin/", "/Library/Developer/", "/Applications/Xcode"].any { d => real.starts_with("$root$d") }) { return "Apple" }
+    "other"
+}
+
+/// The Homebrew formulae that are this tool itself, so their folder's name says its version.
+fn formula_of(tool: str) -> str {
+    match tool {
+        "python3" => "python"
+        "go" => "go"
+        "java" => "openjdk"
+        "kubectl" => "kubernetes-cli"
+        "aws" => "awscli"
+        "psql" => "postgresql"
+        "redis-cli" => "redis"
+        _ => tool.clone()
+    }
+}
+
+/// What the path of a manager's copy says its version is, or "" when it doesn't say.
+fn version_of_path(tool: str, real: str) -> str {
+    let parts = real.split("/")
+    for i in 0..parts.len() {
+        if i + 2 >= parts.len() { break }
+        let at = parts[i]
+        let name = parts[i + 1].split("@")[0].clone()
+        let version = parts[i + 2].clone()
+        let ours = if at == "Cellar" { name == formula_of(tool) || (tool == "psql" && name == "libpq") }
+            else if at == "installs" { name == tool || (tool == "go" && name == "golang") || (tool == "python3" && name == "python") || (tool == "node" && name == "nodejs") }
+            else { tool == "node" && at == "node" && i > 0 && parts[i - 1] == "versions" }
+        if !ours { continue }
+        // In nvm's folders the version is the next name after "node".
+        let text = if at == "node" { parts[i + 1].clone() } else { version }
+        let found = version_in("$text")
+        let bare = text.split("_")[0].clone()
+        if found != "" && (bare == found || bare == "v$found" || bare.ends_with("-$found")) { return found }
+    }
+    ""
+}
+
+/// Where managers keep the copies of a tool that aren't on PATH.
+fn kept_copies(tool: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let root = test_root()
+    let user = user_home()
+    let out: Vec<str> = []
+    let formula = formula_of(tool)
+    for brew in ["$root/opt/homebrew", "$root/usr/local"] {
+        for name in names_in("$brew/opt") {
+            let base = name.split("@")[0]
+            if base != formula && !(tool == "psql" && base == "libpq") { continue }
+            out.push("$brew/opt/$name/bin/$tool")
+            if tool == "python3" { out.push("$brew/opt/$name/libexec/bin/$tool") }
+        }
+    }
+    let plugin = if tool == "python3" { "python" } else { tool.clone() }
+    for at in ["$user/.local/share/mise/installs/$plugin", "$user/.asdf/installs/$plugin"] {
+        for v in names_in(at) { out.push("$at/$v/bin/$tool") }
+    }
+    if tool == "node" { for v in names_in("$user/.nvm/versions/node") { out.push("$user/.nvm/versions/node/$v/bin/node") } }
+    out
+}
+
+/// One program found: of which tool or manager, where, and its version once known.
+struct Found { name: str, path: str, real: str, version: str, args: str }
+
+/// Asks the versions of those whose path doesn't say, all side by side.
+fn ask_versions(mut found: Vec<Found>, scratch: str, env: Vec<str>) needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let script = "d=$$1; n=0; shift; while [ $$# -ge 2 ]; do { { \"$$1\" $$2 </dev/null 2>&1; echo \"pulo-exit:$$?\"; } | /usr/bin/head -c $VERSION_ANSWER_MAX > \"$$d/$$n\"; } & shift 2; n=$$((n+1)); done; wait"
+    let args: Vec<str> = ["-c", move script, "sh", scratch.clone()]
+    let asked: Vec<u64> = []
+    for i in 0..found.len() {
+        if found[i].version != "" { continue }
+        args.push(found[i].path.clone())
+        args.push(found[i].args.clone())
+        asked.push(i)
+    }
+    if asked.is_empty() { return }
+    let _ = run_group("/bin/sh", args, env, ask_ms())
+    for n in 0..asked.len() {
+        let said = bounded_text("$scratch/$n", 4096)
+        if !said.ends_with("pulo-exit:0\n") { continue }
+        found[asked[n]].version = version_in(said[0..said.len() - 12].clone())
+    }
+}
+
+/// What the look finds. `sure` is false when the shell didn't say its PATH, so something may be
+/// installed where we didn't look.
+@derive(std.Json) struct Looked {
+    at_ms: i64
+    sure: bool
+    managers: Vec<client.ToolManager>
+    tools: Vec<client.ToolInfo>
+    databases: Vec<client.ToolDb>
+    containers: client.ToolContainers
+}
+
+fn nothing_looked() -> Looked {
+    Looked { at_ms: 0, sure: false, managers: [], tools: [], databases: [], containers: client.ToolContainers {} }
+}
+
+/// Looks at everything, and returns it. `scratch` is a folder of our own, made and removed here.
+fn look_tools(scratch: str, keep_out: Vec<str>) -> (Vec<client.ToolManager>, Vec<client.ToolInfo>, bool)
+    needs { Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    remove_tree(scratch)?
+    make_dirs(scratch)?
+    let shell = shell_path(scratch)
+    let sure = shell is .Some(_)
+    let dirs = search_dirs(shell, keep_out)
+    let env = quiet_env(std.text.join(dirs.clone(), ":"))
+    let root = test_root()
+    let found: Vec<Found> = []
+    for (tool, args) in tool_questions() {
+        let seen: Vec<str> = []
+        let paths: Vec<(str, bool)> = []
+        for d in dirs { paths.push(("$d/$tool", false)) }
+        for p in kept_copies(tool) { paths.push((p.clone(), true)) }
+        for (path, kept) in paths {
+            if seen.len() >= COPIES_MAX || !executable(path) || !apple_stubs_work(path, env) { continue }
+            let .Some(real) = resolved(path) else { continue }
+            // A shim is a link to its manager: each is its own copy.
+            let key = if path.contains("/shims/") { path.clone() } else { real.clone() }
+            if seen.contains(key) { continue }
+            let version = if kept || real.contains("/Cellar/") || real.contains("/installs/") || real.contains("/.nvm/") { version_of_path(tool, real) } else { "" }
+            // A copy kept for another project says its version in its path, or isn't listed.
+            if kept && version == "" && (tool == "npm" || tool == "yarn" || tool == "pnpm") { continue }
+            seen.push(move key)
+            found.push(Found { name: tool.clone(), path: path.clone(), real: move real, version: move version, args: args.clone() })
+        }
+    }
+    let managers: Vec<str> = ["brew", "mise", "asdf"]
+    for name in managers {
+        // A pretend Mac's managers are only those in it.
+        if first_of(dirs, name) is .Some(path) {
+            found.push(Found { name: "manager:$name", path: path.clone(), real: path.clone(), version: "", args: "--version" })
+        }
+    }
+    ask_versions(mut found, scratch, env)
+    remove_tree(scratch)?
+    let shown_managers: Vec<client.ToolManager> = []
+    let tools: Vec<client.ToolInfo> = []
+    for f in found {
+        let version = if f.version == "" { "unknown" } else { f.version.clone() }
+        if f.name.starts_with("manager:") {
+            let name = if f.name == "manager:brew" { "Homebrew" } else { f.name[8..f.name.len()].clone() }
+            shown_managers.push(client.ToolManager { name: move name, version: move version, path: client.clean(f.path, false) })
+            continue
+        }
+        let path = client.clean(f.path, false)
+        let from = source_of(f.path, f.real, root)
+        if !tools.is_empty() && tools[tools.len() - 1].name == f.name {
+            tools[tools.len() - 1].others.push(client.ToolCopy { version: move version, path: move path, from: move from })
+        } else {
+            tools.push(client.ToolInfo { name: f.name.clone(), version: move version, path: move path, from: move from, others: [] })
+        }
+    }
+    (shown_managers, tools, sure)
+}
+
+test "a version is the first number with a dot" {
+    assert version_in("v24.3.0\n") == "24.3.0" && version_in("go version go1.23.4 darwin/arm64") == "1.23.4"
+    assert version_in("openjdk version \"21\" 2023-09-19") == "21" && version_in("java version \"1.8.0_392\"") == "1.8.0"
+    assert version_in("swift-driver version: 1.115 Apple Swift version 6.0.3 (x)") == "6.0.3"
+    assert version_in("psql (PostgreSQL) 17.2 (Homebrew)") == "17.2" && version_in("aws-cli/2.15.0 Python/3.11.6") == "2.15.0"
+    assert version_in("no number here 7 times") == "" && version_in("\x1b[31m1.2\x1b[0m") == "1.2" && version_in("") == ""
+    assert version_in("1.2222222222222222222222222222222222") == ""
+}
+
+test "a copy's folder says its version only for that tool" {
+    assert version_of_path("node", "/opt/homebrew/Cellar/node@20/20.18.1_1/bin/node") == "20.18.1"
+    assert version_of_path("npm", "/opt/homebrew/Cellar/node/24.3.0/lib/npm") == ""
+    assert version_of_path("rustc", "/opt/homebrew/Cellar/rustup/1.28.0/bin/rustup-init") == ""
+    assert version_of_path("node", "/u/.nvm/versions/node/v22.1.0/bin/node") == "22.1.0"
+    assert version_of_path("go", "/u/.local/share/mise/installs/go/1.23.4/bin/go") == "1.23.4"
+    assert version_of_path("java", "/u/.local/share/mise/installs/java/temurin/bin/java") == ""
+}
+
+test "a pipe in a file's place is never waited for" {
+    provide { std.sys.Host, Sys } {
+        let path = "/tmp/pulo-pipe-${Sys.getpid()}"
+        assert run_group("/usr/bin/mkfifo", [path.clone()], [], 5000)
+        defer std.sys.Fs.remove(path) ?? ()
+        assert first_bytes(path, 100) == ""
+        assert first_bytes("/etc/shells", 4).len() == 4
+    }
+}

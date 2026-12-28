@@ -35,7 +35,7 @@ const HISTORY_MS: i64 = 300_000
 /// An app, service or program. `id` is a program's number, 0 for the others.
 @derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "" }
 /// The one thing to do about something that needs the person.
-@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks }
+@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks, Install }
 /// What needs the person, on Home. `what` is the app or service to restart.
 @derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "", pub hue: u64 = 0 }
 /// A workspace's line on Home.
@@ -75,6 +75,9 @@ const HISTORY_MS: i64 = 300_000
     pub usual_idle: i64
     pub most_memory: i64
     pub most_cpus: i64
+    /// Memory of a macOS CI job's VM.
+    pub ci_mac: i64
+    pub usual_ci_mac: i64
     /// What running workspaces have been given now, and what they really use; -1 when unknown.
     pub aside: i64
     pub used: i64
@@ -156,6 +159,12 @@ const HISTORY_MS: i64 = 300_000
     pub ci: Option<CiScreen>
     /// The island's colour on its own page, 0 elsewhere.
     pub hue: u64
+    /// This Mac's tab.
+    pub mac_tab: MacTab
+    /// What is installed and missing, where the page shows it.
+    pub tools: Option<ToolsScreen>
+    /// macOS jobs, on Settings and where a job lacks them.
+    pub jobs: Option<JobsView>
     /// Those the map shows: all on the Map page, one on its own page.
     pub isles: Vec<Isle>
     pub targets: Vec<Target>
@@ -245,6 +254,19 @@ pub enum Ask {
     CopyExample
     /// An island's run, from wherever one is.
     ShowRun { island: i64, run: i64 }
+    MacTab { tab: MacTab }
+    Install { tool: str, project: str }
+    StopInstall
+    CloseInstall
+    CopyInstall
+    /// Homebrew's page.
+    GetBrew
+    /// The step asking for Xcode's licence shown or put away.
+    JobsSetup { on: bool }
+    JobsAgree
+    JobsLicence { xcode: bool }
+    JobsRemove
+    JobsRemoveSure
 }
 /// What must happen now.
 pub enum Do {
@@ -261,7 +283,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup, Tools, Install, InstallState, InstallStop, MacRemove }
 
 struct Flight {
     id: u64
@@ -347,6 +369,8 @@ pub struct Model {
     /// Removals we started, as (workspace, operation), to tell their notes.
     removing: Vec<(i64, i64)> = []
     ci: Ci = Ci {}
+    mac_tab: MacTab = .Ports
+    tools: Tools = Tools {}
 }
 
 pub fn new() -> Model { Model {} }
@@ -613,7 +637,9 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
         m.asked_overview = .Some(now_ns)
     }
     if !(m.link is .Up) { return out }
-    if m.selected is .Mac && due(m.asked_ports, PORTS_POLL_NS, now_ns) && send(mut m, mut out, get(.Ports, "/v1/ports")) { m.asked_ports = .Some(now_ns) }
+    if m.selected is .Mac && m.mac_tab == .Ports && due(m.asked_ports, PORTS_POLL_NS, now_ns) && send(mut m, mut out, get(.Ports, "/v1/ports")) { m.asked_ports = .Some(now_ns) }
+    tools_tick(mut m, mut out, now_ns)
+    jobs_tick(mut m, mut out, now_ns)
     // Until the disk has been told once, ask as often as for the rest.
     let disk_every = if m.disk is .Some(_) { DISK_POLL_NS } else { PORTS_POLL_NS }
     if (m.selected is .Mac || m.selected is .Home) && due(m.asked_disk, disk_every, now_ns) && send(mut m, mut out, get(.Disk, "/v1/disk")) { m.asked_disk = .Some(now_ns) }
@@ -657,6 +683,8 @@ fn show(mut m: Model, page: Page) {
     close_run(mut m)
     m.ci.asked = .None
     m.ci.asked_machine = .None
+    m.tools.asked = .None
+    m.tools.agreeing = false
 }
 
 /// The least and most of a setting.
@@ -668,6 +696,7 @@ fn range(m: Model, name: str) -> (i64, i64) {
         "memory_mb" => (1024, memory)
         "cpus" => (1, cpus)
         "keep_free_mb" => (0, 1_048_576)
+        "ci_mac_memory_mb" => (4096, memory)
         _ => (0, 10_080)
     }
 }
@@ -675,7 +704,7 @@ fn range(m: Model, name: str) -> (i64, i64) {
 /// Sends one setting, unless it is what the daemon has.
 fn save(mut m: Model, mut out: Vec<Do>, name: str, value: i64) {
     let .Some(x) = m.settings else { return }
-    let was = match name { "memory_mb" => x.memory_mb, "cpus" => x.cpus, "keep_free_mb" => x.keep_free_mb, "idle_minutes" => x.idle_minutes, _ => -1 }
+    let was = match name { "memory_mb" => x.memory_mb, "cpus" => x.cpus, "keep_free_mb" => x.keep_free_mb, "idle_minutes" => x.idle_minutes, "ci_mac_memory_mb" => x.ci_mac_memory_mb, _ => -1 }
     let (least, most) = range(m, name)
     if was == value || value < least || value > most { m.draft = .None; return }
     m.draft = .Some((name.clone(), value))
@@ -755,6 +784,14 @@ fn open(mut out: Vec<Do>, w: client.Workspace, app: str) {
 /// The fix offered on Home, for a workspace that need not be the selected one.
 fn fix(mut m: Model, mut out: Vec<Do>, page: Page, what: Fix, name: str) {
     let id = if page is .Workspace { id } { id } else { 0 }
+    if what == .Install {
+        // The tool, then the project.
+        let cut = name.find(" ") catch { std.NotFound { .. } => { return } }
+        let (tool, project) = (name[0..cut].clone(), name[cut + 1..name.len()].clone())
+        let can = if m.tools.list is .Some(l) { (l.missing.any { x => x.tool == tool && x.project == project && !x.how.command.is_empty() }) } else { false }
+        if can { install(mut m, mut out, tool, project) } else { out.push(.OpenUrl { url: HOMEBREW.clone() }) }
+        return
+    }
     if what == .Checks {
         ci_asked(mut m, mut out, .ShowRun { island: id, run: std.num.parse_i64(name) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } })
         return
@@ -834,7 +871,7 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
         .Usual { name } => {
             if m.settings is .Some(x) {
                 let u = x.usual.clone()
-                let value = match name { "memory_mb" => u.memory_mb, "cpus" => u.cpus, "keep_free_mb" => u.keep_free_mb, _ => u.idle_minutes }
+                let value = match name { "memory_mb" => u.memory_mb, "cpus" => u.cpus, "keep_free_mb" => u.keep_free_mb, "ci_mac_memory_mb" => u.ci_mac_memory_mb, _ => u.idle_minutes }
                 save(mut m, mut out, name, value)
             }
         }
@@ -863,6 +900,22 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
         .Details { shown } => m.details = shown
         .OpenApp { id } => { if ws_at(m, id) is .Some(i) { open(mut out, m.workspaces[i].clone(), "") } }
         .Fix { page, fix: what, what: name } => fix(mut m, mut out, page, what, name)
+        .MacTab { tab } => {
+            go(mut m, .Mac)
+            m.mac_tab = tab
+            m.tools.asked = .None
+            m.asked_ports = .None
+        }
+        .Install { .. } => tools_asked(mut m, mut out, a),
+        .StopInstall => tools_asked(mut m, mut out, a),
+        .CloseInstall => tools_asked(mut m, mut out, a),
+        .CopyInstall => tools_asked(mut m, mut out, a),
+        .GetBrew => tools_asked(mut m, mut out, a),
+        .JobsSetup { .. } => tools_asked(mut m, mut out, a),
+        .JobsAgree => tools_asked(mut m, mut out, a),
+        .JobsLicence { .. } => tools_asked(mut m, mut out, a),
+        .JobsRemove => tools_asked(mut m, mut out, a),
+        .JobsRemoveSure => tools_asked(mut m, mut out, a),
         .PickLog { name } => pick_source(mut m, name)
         .CopyLog => {
             let text = log_text(m)
@@ -1079,6 +1132,9 @@ fn doing(f: Flight) -> str {
         .CiStop => "stop $name"
         .CiSetup => "prepare this Mac"
         .Changes => "remove $name"
+        .Install => "install $name"
+        .InstallStop => "stop installing $name"
+        .MacRemove => "remove $name"
         .Env => "copy the connection string"
         _ => "do that"
     }
@@ -1152,10 +1208,17 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
                 m.ci.runs = got.runs.clone()
                 m.ci.known = true
                 fail_step(mut m)
+                remark_ci(mut m)
             }
         }
         .CiRun => {
-            if ok && (try std.json.decode<client.CiRun>(body)) is .Ok(got) { keep_run(mut m, got.clone()); fail_step(mut m) }
+            if ok && (try std.json.decode<client.CiRun>(body)) is .Ok(got) {
+                keep_run(mut m, got.clone())
+                fail_step(mut m)
+                remark_ci(mut m)
+                // What the Mac has ready changes as a setup ends.
+                if got.project == 0 && !active(got.status) { m.ci.asked_machine = .None }
+            }
         }
         .CiMachine => {
             if ok && (try std.json.decode<client.CiMachine>(body)) is .Ok(got) { m.ci.machine = .Some(got.clone()) }
@@ -1255,6 +1318,34 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
         .Notes => {
             if ok && (try std.json.decode<client.Operation>(body)) is .Ok(op) && !op.notes.is_empty() {
                 alert(mut out, "Removed ${client.clean(f.name, false)}", std.text.join(op.notes.clone(), "\n"))
+            }
+        }
+        .Tools => { if ok { tools_answer(mut m, body) } }
+        .Install => {
+            if ok && (try std.json.decode<client.Install>(body)) is .Ok(got) { install_answer(mut m, got.clone()) }
+            else {
+                m.tools.install = .None
+                if status == 0 { unreachable(mut out, f, body) } else { refused(mut out, f, status, body) }
+            }
+        }
+        .InstallState => {
+            if ok && (try std.json.decode<client.Install>(body)) is .Ok(got) { install_answer(mut m, got.clone()) }
+            else if status == 404 && m.tools.install is .Some(x) {
+                // A daemon that was restarted knows of it no more.
+                install_answer(mut m, client.Install { id: x.id, status: "failed", lines: x.lines.clone() })
+            }
+        }
+        .InstallStop => {
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else if (try std.json.decode<client.Install>(body)) is .Ok(got) { install_answer(mut m, got.clone()) }
+        }
+        .MacRemove => {
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else if (try std.json.decode<client.CiMachine>(body)) is .Ok(got) {
+                m.ci.machine = .Some(got.clone())
+                m.ci.setup = .None
             }
         }
         _ => {
@@ -1688,7 +1779,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, mac_tab: .Ports, tools: .None, jobs: .None, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
     }
 }
 
@@ -1776,6 +1867,11 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
         s.message_hint = "Open the project's page, read them and press Trust."
     }
     if m.tab == .Ci { ci_screen(m, mut s, w.id) }
+    if w.status == "failed" && m.tab == .Overview {
+        let t = tools_screen(m, .Some(w), false)
+        if !t.missing.is_empty() { s.message_hint = "Install what's missing below, then press Start." }
+        if !t.missing.is_empty() || t.install is .Some(_) { s.tools = .Some(t) }
+    }
 }
 
 fn project_screen(m: Model, mut s: Screen, i: u64) {
@@ -1807,6 +1903,11 @@ fn mac_screen(m: Model, mut s: Screen) {
         s.facts.push(("Pulo uses", used))
         s.facts.push(("Free on disk", free))
     }
+    s.mac_tab = m.mac_tab
+    if m.mac_tab != .Ports {
+        s.tools = .Some(tools_screen(m, .None, true))
+        return
+    }
     s.filter = m.filter.clone()
     s.only_ours = m.only_ours
     let wanted = std.text.ascii_lower_str(m.filter.trim())
@@ -1819,6 +1920,15 @@ fn mac_screen(m: Model, mut s: Screen) {
         ])
     }
     if m.ports_known && m.ports.is_empty() { tell(mut s, "Nothing is listening.", "") }
+}
+
+/// What projects lack, each with what installing it would run.
+fn missing_needs(m: Model, mut needs: Vec<Need>) {
+    for x in missing_list(m) {
+        let command = client.visible(x.how.command)
+        let how = if command.is_empty() { "${missing_why(x)} Pulo has no command that installs it." } else { "${missing_why(x)}\nInstall runs: $command" }
+        needs.push(Need { page: .Mac, name: missing_title(x), detail: how, status: "degraded", fix: .Install, what: "${x.tool} ${x.project}" })
+    }
 }
 
 /// What all workspaces cost the Mac now, -1 when one can't be told.
@@ -2046,8 +2156,9 @@ fn home_screen(m: Model, mut s: Screen) {
         }
     }
     ci_needs(m, mut home.needs)
+    missing_needs(m, mut home.needs)
     let total = home.rows.len()
-    home.headline = if home.needs.len() == 1 { "${home.needs[0].name} needs you." }
+    home.headline = if home.needs.len() == 1 { if home.needs[0].fix == .Install { "${home.needs[0].name}." } else { "${home.needs[0].name} needs you." } }
         else if !home.needs.is_empty() { "${home.needs.len()} things need you." }
         else if working.len() == 1 { "${working[0]} is being worked on." }
         else if !working.is_empty() { "${working.len()} islands are being worked on." }
@@ -2097,6 +2208,7 @@ fn settings_screen(m: Model, mut s: Screen) {
     s.prefs = .Some(Prefs {
         memory: memory, cpus: cpus, keep: keep, idle: idle
         usual_memory: x.usual.memory_mb, usual_cpus: x.usual.cpus, usual_keep: x.usual.keep_free_mb, usual_idle: x.usual.idle_minutes
+        ci_mac: if m.draft is .Some(d) && d.0 == "ci_mac_memory_mb" { d.1 } else { x.ci_mac_memory_mb }, usual_ci_mac: x.usual.ci_mac_memory_mb
         most_memory: x.most.memory_mb, most_cpus: x.most.cpus
         aside: if reserved < 0 { -1 } else { reserved / MIB }, used: if in_use < 0 { -1 } else { in_use / MIB }
         saved: m.saved.clone(), over: move over
@@ -2130,16 +2242,20 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Workspace { id } => { if ws_at(m, id) is .Some(i) { workspace_screen(m, mut s, i) } }
         .Project { id } => { if project_at(m, id) is .Some(i) { project_screen(m, mut s, i) } }
         .Mac => mac_screen(m, mut s)
-        .Home => home_screen(m, mut s)
+        .Home => { home_screen(m, mut s); s.tools = .Some(tools_screen(m, .None, false)) }
         .Map => map_screen(m, mut s)
         .Ci => { s.title = "CI"; ci_screen(m, mut s, 0) }
-        .Settings => settings_screen(m, mut s)
+        .Settings => { settings_screen(m, mut s); s.jobs = .Some(jobs_view(m)) }
         .Nothing => {}
     }
     s.targets = targets(m)
     s.links = link_refs(m)
     // Over a table there is no place for the card.
     if !(m.selected is .Mac) { s.room = room(m) }
+    // Where a macOS job didn't run for want of its base, what sets it up stands beside it.
+    if (s.ci is .Some(_) && !(m.ci.machine is .Some(x) && x.mac_ready) && followed(m) is .Some(r) && lacks_mac(r)) || (s.ci is .Some(_) && m.tools.agreeing) {
+        s.jobs = .Some(jobs_view(m))
+    }
     // The daemon's state comes before anything about the page.
     match m.link {
         .Up => {}

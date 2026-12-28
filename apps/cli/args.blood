@@ -24,6 +24,8 @@ In your project:
   pulo settings [--json]        what Pulo may use of this Mac
   pulo settings set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never|ci-mac-memory 8g
   pulo ports
+  pulo tools                 what this Mac has: tools, databases and containers
+  pulo doctor [--fix]        what this project lacks and how to get it; --fix asks before each install
   pulo ci [NAME] [--job JOB] [--workflow FILE]
                              run the GitHub workflows here, on an island's code or the project's folder
   pulo ci ls|logs RUN [--job JOB]|stop RUN|setup

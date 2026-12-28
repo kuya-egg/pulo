@@ -154,6 +154,34 @@ fn read_run(mut m: Model, id: i64) {
     m.ci.asked_log = .None
 }
 
+/// What starts a line that says by itself something is wrong.
+const WRONG_STARTS: [str; 6] = ["error:", "error[", "fatal:", "fatal error", "panic:", "::error"]
+
+/// Whether a line of a run is marked: it starts as an error does, or its step failed and it reads
+/// like one. An `echo` that says "failed" and succeeds is left alone.
+fn ci_wrong(run: Option<client.CiRun>, job: str, step: str, text: str) -> bool {
+    let low = std.text.ascii_lower_str(text.trim().clone())
+    for start in WRONG_STARTS { if low.starts_with(start) { return true } }
+    let .Some(r) = run else { return false }
+    let failed = (r.jobs.any { j => j.name == job && (j.steps.any { s => s.status == "failed" && client.clean(s.name, false) == step }) })
+    failed && looks_wrong(text)
+}
+
+/// Lines read before their step was known to have failed are marked as it is now.
+fn remark_ci(mut m: Model) {
+    if m.log_ws >= 0 || m.ci.job.is_empty() { return }
+    let run = run_at(m, -m.log_ws)
+    let changed = false
+    for i in 0..m.log_rows.len() {
+        let error = ci_wrong(run.clone(), m.ci.job, m.log_rows[i].source, m.log_rows[i].text)
+        if error != m.log_rows[i].error {
+            m.log_rows[i].error = error
+            changed = true
+        }
+    }
+    if changed { m.log_gen += 1 }
+}
+
 fn ci_log_answer(mut m: Model, f: Flight, body: str) {
     if m.ci.reading != f.ws || m.log_ws != -f.ws || f.from != "${m.log_gen}" { return }
     let .Ok(got) = try std.json.decode<client.CiLog>(body) else { return }
@@ -174,6 +202,7 @@ fn ci_log_answer(mut m: Model, f: Flight, body: str) {
         let at = m.log_rows.len() - 1
         m.log_rows[at].line = m.ci.lines
         let source = m.log_rows[at].source.clone()
+        m.log_rows[at].error = ci_wrong(run_at(m, f.ws), m.ci.job, source, m.log_rows[at].text)
         if !m.ci.steps.contains(source) { m.ci.steps.push(source) }
     }
     trim_log(mut m)
@@ -364,10 +393,14 @@ fn job_view(j: client.CiJob) -> JobView {
     if !matrix.is_empty() { about = if about.is_empty() { "with $matrix" } else { "$about · with $matrix" } }
     let steps: Vec<CiStepLine> = []
     for s in j.steps {
-        steps.push(CiStepLine { name: client.clean(s.name, false), status: s.status.clone(), took: if s.status == "waiting" || s.ms < 50 { "" } else { human_ms(s.ms) } })
+        // A step that ran says how long, however short, so that every finished one has a time.
+        let took = if s.status == "passed" || s.status == "failed" { if s.ms < 50 { "<0.1 s" } else { human_ms(s.ms) } } else if s.ms < 50 { "" } else { human_ms(s.ms) }
+        steps.push(CiStepLine { name: client.clean(s.name, false), status: s.status.clone(), took: if s.status == "waiting" || s.status == "skipped" { "" } else { move took } })
     }
     JobView {
-        name: client.clean(j.name, false), about: move about, status: j.status.clone(), note: client.clean(j.note, false)
+        name: client.clean(j.name, false), about: move about, status: j.status.clone()
+        // What the daemon says of it names a command of Terminal; here the page has a button.
+        note: if j.note.starts_with(NO_BASE) { "Needs macOS jobs to be set up." } else { client.clean(j.note, false) }
         took: if j.ms < 50 { "" } else { human_ms(j.ms) }, id: if j.status == "unsupported" { "" } else { j.id.clone() }, workflow: j.workflow.clone(), steps: move steps
     }
 }

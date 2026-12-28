@@ -115,3 +115,27 @@ namespace client
 /// takes. `mac_setup` is what making it would do (`ready`, `resume`, `reuse` or `download`), needing
 /// `mac_need_mb` of free disk, of which `mac_free_mb` is free.
 @derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "", pub mac_ready: bool = false, pub mac_bytes: i64 = 0, pub mac_setup: str = "", pub mac_need_mb: i64 = 0, pub mac_free_mb: i64 = 0 }
+
+// What this Mac has, and what projects lack (`GET /v1/tools`). "" or 0 is what isn't known.
+@derive(std.Json) pub struct ToolManager { pub name: str, pub version: str = "", pub path: str = "" }
+@derive(std.Json) pub struct ToolCopy { pub version: str = "", pub path: str = "", pub from: str = "" }
+@derive(std.Json) pub struct ToolInfo { pub name: str, pub version: str = "", pub path: str = "", pub from: str = "", pub others: Vec<ToolCopy> = [] }
+@derive(std.Json) pub struct ToolDb { pub name: str, pub from: str = "", pub running: bool = false, pub port: i64 = 0, pub island: str = "" }
+@derive(std.Json) pub struct ToolContainer { pub name: str, pub image: str = "", pub running: bool = false, pub ports: Vec<i64> = [] }
+/// `engine` is "" when none runs.
+@derive(std.Json) pub struct ToolContainers { pub engine: str = "", pub running: i64 = 0, pub items: Vec<ToolContainer> = [], pub images: i64 = 0, pub image_bytes: i64 = 0 }
+/// The command that would install it; both "" when Pulo has none that fits.
+@derive(std.Json) pub struct ToolHow { pub command: str = "", pub by: str = "" }
+@derive(std.Json) pub struct ToolMissing { pub tool: str, pub wanted: str = "", pub why: str = "", pub project: str, pub have: str = "", pub how: ToolHow }
+@derive(std.Json) pub struct ToolList {
+    pub at_ms: i64
+    pub looking: bool
+    pub managers: Vec<ToolManager>
+    pub tools: Vec<ToolInfo>
+    pub databases: Vec<ToolDb>
+    pub containers: ToolContainers
+    pub missing: Vec<ToolMissing>
+}
+@derive(std.Json) pub struct InstallOrder { pub tool: str, pub project: str }
+/// `status` is running, done, failed or stopped; `lines` the last it said.
+@derive(std.Json) pub struct Install { pub id: i64, pub status: str, pub lines: Vec<str> = [] }

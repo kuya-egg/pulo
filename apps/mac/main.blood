@@ -56,7 +56,8 @@ fn act(mut ui: Ui, socket: str, move todo: Vec<Do>, mut sent: Vec<u64>, mut requ
                 requests.push_linear(client.Request.begin(socket, method, target, body))
             }
             .StartDaemon => { if !still_starting(mut starter) { starter = start_daemon() } }
-            .OpenUrl { url } => { let _ = ui.app.open_url(url) }
+            // A test opens nothing on the Mac: it reads what would have been.
+            .OpenUrl { url } => { if ui.testing { ui.opened = url.clone() } else { let _ = ui.app.open_url(url) } }
             .Copy { text } => ui.app.set_clipboard(text)
             .RevealFolder { path } => { let _ = ui.app.reveal(path) }
             .Alert { title, text } => ui.pending.push(Pending { title: title, text: text })
