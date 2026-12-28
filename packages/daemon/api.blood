@@ -3,7 +3,9 @@ namespace daemon
 
 @derive(std.Json) @std.Json(deny_unknown_fields) struct OpenBody { dir: str }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct TrustBody { commands: Vec<str> }
-@derive(std.Json) @std.Json(deny_unknown_fields) struct CreateBody { name: str, from: str = "", reuse_branch: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CreateBody { name: str, from: str = "", reuse_branch: bool = false, by_agent: bool = false }
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct StartBody { by_agent: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct RestartBody { name: str }
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct ResetBody { code: bool = false }
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct DestroyBody { force: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct RunBody { command: str }
@@ -42,6 +44,8 @@ layer Api: http.App needs { Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std
         b.add(.Get, "/v1/workspaces/{id}/logs/{name}", 14)?
         b.add(.Get, "/v1/operations/{id}", 15)?
         b.add(.Get, "/v1/workspaces/{id}/changes", 16)?
+        b.add(.Post, "/v1/workspaces/{id}/restart", 17)?
+        b.add(.Post, "/v1/workspaces/{id}/ports", 18)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -96,8 +100,15 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         }
         // Looked at now, however long git takes: for the question before removing.
         16 => { return http.Response.json(200, Changes { changes: at_risk(home, project(home, w.project)?, w)? }) }
-        8 => { return start_workspace(home, lib, w)? }
-        9 => { return operation(home, lib, w, "stop", false)? }
+        8 => { return start_workspace(home, lib, w, body<StartBody>(req, "{\"by_agent\": false}")?.by_agent)? }
+        9 => {
+            require_idle(home, w)?
+            // Stopping takes back an earlier "keep it running".
+            let _ = change(home, "UPDATE workspaces SET kept = 0 WHERE id = ?", [num(w.id)])?
+            return operation(home, lib, w, "stop", false)?
+        }
+        17 => { return restart_one(home, lib, w, body<RestartBody>(req, "{\"name\": \"web\"}")?.name)? }
+        18 => { return give_port(home, w)? }
         10 => {
             let b = body<ResetBody>(req, "{\"code\": false}")?
             let p = project(home, w.project)?
@@ -171,13 +182,19 @@ fn operation(home: str, lib: str, w: Ws, kind: str, arg: bool) -> http.Response
     accepted(home, id)?
 }
 
-fn start_workspace(home: str, lib: str, w: Ws) -> http.Response
+fn start_workspace(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let p = project(home, w.project)?
     require_idle(home, w)?
     require_trust(p, load_manifest(p.root)?)?
-    // A person asked for it, so it isn't stopped when agents leave.
-    let _ = change(home, "UPDATE workspaces SET kept = 1 WHERE id = ?", [num(w.id)])?
+    if by_agent {
+        // An agent that goes before it has connected leaves nothing running either.
+        let _ = change(home, "UPDATE workspaces SET idle_since = CASE WHEN agents = 0 THEN ? ELSE 0 END WHERE id = ?", [num(now_ms()), num(w.id)])?
+    } else {
+        // A person asked for it, so it isn't stopped when agents leave.
+        let _ = change(home, "UPDATE workspaces SET kept = 1 WHERE id = ?", [num(w.id)])?
+        let _ = change(home, "DELETE FROM made_by_agents WHERE workspace = ?", [num(w.id)])?
+    }
     if w.created { return operation(home, lib, w, "start", false)? }
     // Continue the create: what is done stays done.
     let steps = fresh_steps("create")
@@ -187,6 +204,24 @@ fn start_workspace(home: str, lib: str, w: Ws) -> http.Response
     }
     let reuse = query(home, "SELECT arg FROM operations WHERE workspace = ? AND kind = 'create' ORDER BY id DESC LIMIT 1", [num(w.id)])?
     let id = add_op(home, w.id, "create", int_at(reuse, 0, 0) != 0, steps)?
+    spawn_worker(home, lib, id)?
+    accepted(home, id)?
+}
+
+/// Restarts an app by itself. Services share one VM, so restarting one restarts them all, and the apps.
+fn restart_one(home: str, lib: str, w: Ws, name: str) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let p = project(home, w.project)?
+    require_idle(home, w)?
+    if w.state != "ready" { fail oops(409, "step_failed", "${w.name} isn't running.", "Start it first: 'pulo start ${w.name}'.") }
+    require_trust(p, load_manifest(p.root)?)?
+    let steps: Vec<Step> = [waiting(name)]
+    if !(apps(home, w.id)?.any { a => a.name == name }) {
+        let known = if (try boxes.spec(home, box_id(w.id))) is .Ok(spec) { spec.services.any { s => s.name == name } } else { false }
+        if !known { fail oops(404, "not_found", "${w.name} has no app or service called \"$name\".", "'pulo show ${w.name}' lists them. A program started with run is stopped and run again instead.") }
+        steps.push(waiting("apps"))
+    }
+    let id = add_op(home, w.id, "restart", false, steps)?
     spawn_worker(home, lib, id)?
     accepted(home, id)?
 }
@@ -214,6 +249,8 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
     let db = open(home)?
     defer bsqlite.Database.close(move db)
     let steps = std.json.encode(fresh_steps("create"))
+    // One a person makes runs until an agent has come and gone; one an agent makes already has its agent.
+    let idle_since = if b.by_agent { now_ms() } else { 0 }
     // Both or neither: a workspace always has the operation that is creating it.
     let op = db.transaction_immediate { tx =>
         let a = tx.query("SELECT coalesce(max(id), 0) FROM workspaces")?
@@ -221,7 +258,8 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
         let o = tx.query("SELECT coalesce(max(workspace), 0), coalesce(max(id), 0) FROM operations")?
         let id = std.num.max(int_at(a, 0, 0), int_at(o, 0, 0)) + 1
         let op = int_at(o, 0, 1) + 1
-        let _ = tx.exec_params("INSERT INTO workspaces (id, project, name, branch, path, base) VALUES (?, ?, ?, ?, ?, ?)", [num(id), num(p.id), txt(b.name), txt(branch), txt(path), txt(commit)])?
+        let _ = tx.exec_params("INSERT INTO workspaces (id, project, name, branch, path, base, kept, idle_since) VALUES (?, ?, ?, ?, ?, ?, 0, ?)", [num(id), num(p.id), txt(b.name), txt(branch), txt(path), txt(commit), num(idle_since)])?
+        if b.by_agent { let _ = tx.exec_params("INSERT INTO made_by_agents (workspace) VALUES (?)", [num(id)])? }
         let _ = tx.exec_params("INSERT INTO operations (id, workspace, kind, arg, status, steps) VALUES (?, ?, 'create', ?, 'running', ?)", [num(op), num(id), num(if b.reuse_branch { 1 } else { 0 }), txt(steps)])?
         op
     } catch { e => { fail records(e) } }
@@ -229,7 +267,8 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
     accepted(home, op)?
 }
 
-/// A port no box was given, no program was promised and nothing answers on.
+/// A port no box was given, no program or agent was promised and nothing answers on. Boxes look from
+/// the bottom of the range and don't know about promises, so this looks from the top.
 fn free_port(home: str) -> i64 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let first = std.num.parse_i64(std.sys.Env.var("PULO_FIRST_PORT") ?? "41000") ?? 41000
     let taken: Vec<i64> = []
@@ -240,10 +279,21 @@ fn free_port(home: str) -> i64 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
         }
     }
     for p in live_procs(home)? { taken.push(p.port) }
-    for port in first..first + PORTS {
+    let promised = query(home, "SELECT port FROM ports", [])?
+    for i in 0..promised.len() { taken.push(int_at(promised, i, 0)) }
+    for i in 0..PORTS {
+        let port = first + PORTS - 1 - i
         if !taken.contains(port) && !listening(port) { return port }
     }
-    fail step_failed("No port is free from $first on.", "Stop some programs ('pulo ports'), then try again.")
+    fail step_failed("No port is free from $first to ${first + PORTS - 1}.", "Stop some programs ('pulo ports'), then try again.")
+}
+
+/// Keeps a port for something an agent runs itself. It is free again once the workspace is stopped.
+fn give_port(home: str, w: Ws) -> http.Response needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if latest_op(home, w.id)? is .Some(o) && o.status == "running" && (o.kind == "stop" || o.kind == "destroy") { fail busy_with(home, w.id)? }
+    let port = free_port(home)?
+    let _ = change(home, "INSERT INTO ports (port, workspace) VALUES (?, ?)", [num(port), num(w.id)])?
+    http.Response.json(201, PortGiven { port: port })
 }
 
 fn run_program(home: str, w: Ws, b: RunBody) -> http.Response

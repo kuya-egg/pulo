@@ -4,7 +4,7 @@ An island for every coding agent.
 
 Pulo will give each AI agent on your Mac its own copy of a project, with its own code, databases, ports and URLs, and show you all of them in one window. You won't need Docker.
 
-> **Status:** in development. Workspaces work from the terminal; connecting agents and the Mac app come next. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
+> **Status:** in development. Workspaces and agents work; the Mac app comes next. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
 
 ## What it does
 
@@ -29,9 +29,27 @@ agent-1 is ready in 1.9 s
 - **Its own databases:** real container images in a small Linux VM, filled with your seed data. No Docker needed.
 - **Its own ports:** Pulo picks free ones, and `pulo ports` shows who uses every port on your Mac.
 - **A way back:** when an agent wrecks its database, `pulo reset agent-1` restores it in about 1.5 seconds. The other agents don't notice.
-- **No leftovers:** `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
+- **No leftovers:** 10 minutes after an agent leaves or crashes, Pulo stops everything in its workspace. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
+
+## Connect your agents
+
+```sh
+pulo init
+```
+
+This writes a starter `pulo.yaml` and adds Pulo to your agents' settings: Claude Code, and Cursor and Codex when the project has a `.cursor` or `.codex` folder. It shows every change before making it. Commit the files, because a new workspace only holds what is committed.
+
+Agents start `pulo` by name, so it must be on your `PATH`. `pulo init` prints the command to link it when it isn't.
+
+Then ask for something like *"make a workspace called fix-login and fix the login bug there"*. Through Pulo, an agent can:
+
+- make its own workspace, start it, and reset its data
+- see every port on your Mac and who uses it, and reserve a free one
+- start and stop programs, restart apps and databases, and read their logs
+
+It can't remove a workspace, reset code, approve commands, or touch another agent's workspace or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
 ## Try it
 
@@ -52,15 +70,15 @@ Run `pulo` to see every command.
 ## Good to know
 
 - Your apps run on your Mac as you, not in the VM. Only databases and other services do.
+- Pulo stops a workspace by itself only after an agent has been in it and left. To keep one running anyway, use `pulo start agent-1`; `pulo stop agent-1` ends that.
 - Stopping or removing a workspace also stops any program that holds a port from inside its folder, even one you started there yourself.
 - `pulo reset agent-1 --code` puts the files back too. It first saves them as a commit under `refs/pulo/backup/agent-1/`.
 - After your Mac restarts, bring a workspace back with `pulo start agent-1`.
 
 ## Still to come for v0.1
 
-- An MCP server, so agents can see ports, start programs and create workspaces themselves
-- Stopping a workspace by itself once its agent is gone
 - The Mac app
+- Importing a Compose file, and exporting one for deployment
 
 ![An early window showing three agents. agent-1's table was deleted, and a Reset button offers to bring the data back.](docs/images/window.png)
 
@@ -87,7 +105,9 @@ tools/empty-disk.sh      # makes an empty Linux disk, once
 tools/build.sh           # builds dist/pulo
 
 tests/workspaces.py      # the demo: three agents, one wrecked database, one reset
+tests/agents.py          # agents that crash, come back and leave (--claude uses Claude Code)
 tests/commands.py        # what the commands say, with a pretend daemon
+tests/mcp.py             # the agents' tools, with a pretend daemon
 packages/daemon/test.py  # keeps your work safe, even when Pulo is killed (add "vm" for real VMs)
 tests/pulo.py            # `pulo box`, from run to rm
 tests/guest.py           # hostile and unlucky services

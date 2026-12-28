@@ -40,7 +40,7 @@ name: NAME
 "#
 
 enum Action {
-    Init
+    Init { yes: bool }
     Trust { yes: bool }
     New { name: str, from: str, reuse: bool }
     Ls
@@ -56,6 +56,7 @@ enum Action {
     Ports
     Daemon { what: str }
     Serve
+    Mcp
     Work { op: i64 }
     Wrong { why: str }
 }
@@ -68,7 +69,7 @@ fn wrong(why: str) -> Action { .Wrong { why: why.clone() } }
 fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
     if a.is_empty() { return .None }
     let verb = a[0].clone()
-    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "daemon"]
+    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
     let flags: Vec<str> = []
@@ -95,6 +96,7 @@ fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
 
 fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, from: str) -> Action {
     let allowed: Vec<str> = match verb {
+        "init" => ["--yes"]
         "trust" => ["--yes"]
         "new" => ["--reuse-branch"]
         "logs" => ["-f"]
@@ -107,8 +109,9 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
     let none = words.is_empty()
     let one = words.len() == 1
     match verb {
-        "init" => if none { .Init } else { wrong("pulo init takes no name") }
+        "init" => if none { .Init { yes: flags.contains("--yes") } } else { wrong("pulo init takes no name") }
         "trust" => if none { .Trust { yes: flags.contains("--yes") } } else { wrong("pulo trust takes no name") }
+        "mcp" => if none { .Mcp } else { wrong("pulo mcp takes no arguments") }
         "ls" => if none { .Ls } else { wrong("pulo ls takes no name") }
         "ports" => if none { .Ports } else { wrong("pulo ports takes no name") }
         "new" => if one { .New { name: move first, from: from.clone(), reuse: flags.contains("--reuse-branch") } } else { wrong("pulo new NAME [--from REF] [--reuse-branch]") }
@@ -340,9 +343,8 @@ fn find_workspace(s: Session, name: str, verb: str) -> Workspace needs { std.os.
     fail trouble("There is no workspace called $wanted. 'pulo ls' lists them.")
 }
 
-/// Asks a yes-or-no question. Without a terminal there is no one to answer, so we refuse.
-fn confirm(question: str) needs { std.sys.Stdio } fails { Trouble, std.sys.IoError } {
-    if !std.sys.Stdio.is_tty(0) { fail Trouble { code: 4, why: "This needs a yes, and there is no terminal to ask on. Add --yes to go ahead." } }
+/// Asks a yes-or-no question and says whether the answer is yes.
+fn answer_yes(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     tell("$question [y/N] ")?
     let line = std.bytes.Bytes.new()
     let part = std.bytes.Bytes.new()
@@ -352,7 +354,13 @@ fn confirm(question: str) needs { std.sys.Stdio } fails { Trouble, std.sys.IoErr
         line.push_bytes(part.view_of())
     }
     let said = std.text.ascii_lower_str((std.text.from_utf8_slice(line.view_of()) ?? "").trim())
-    if said != "y" && said != "yes" { fail Trouble { code: 4, why: "Nothing was changed." } }
+    said == "y" || said == "yes"
+}
+
+/// Asks a yes-or-no question. Without a terminal there is no one to answer, so we refuse.
+fn confirm(question: str) needs { std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { fail Trouble { code: 4, why: "This needs a yes, and there is no terminal to ask on. Add --yes to go ahead." } }
+    if !answer_yes(question)? { fail Trouble { code: 4, why: "Nothing was changed." } }
 }
 
 /// How far the steps of an operation have been shown.
@@ -562,15 +570,86 @@ fn project_name(folder: str) -> str {
     if out.is_empty() { "app" } else { out.into_str_lossy() }
 }
 
-fn init(json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+/// `pulo init`: writes pulo.yaml, then connects agents once the person has seen what would change.
+fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, boxes.Sys } fails { Trouble, std.sys.IoError } {
     let root = repo_root()?
     let path = "$root/pulo.yaml"
+    let changed: Vec<str> = []
+    let skipped: Vec<Skipped> = []
     // Anything already there, even a broken link, is left alone.
-    if (try std.sys.Fs.lstat(path)) is .Ok(_) { fail trouble("$path already exists. It was left as it is.") }
-    let parts = root.split("/")
-    std.sys.write_text(path, STARTER.replace("name: NAME\n", "name: ${project_name(parts[parts.len() - 1])}\n"))?
-    if json { tell_json(std.json.encode(PathShown { path: move path }))? }
-    else { tell("Wrote $path\nEdit it, then run 'pulo trust' and 'pulo new NAME'.\n")? }
+    let there = match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if there {
+        skipped.push(Skipped { file: "pulo.yaml", why: "already there, so it was left as it is" })
+        if !json { tell("$path is already there, so it was left as it is.\n")? }
+    } else {
+        let parts = root.split("/")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(STARTER.replace("name: NAME\n", "name: ${project_name(parts[parts.len() - 1])}\n")))?
+        changed.push("pulo.yaml")
+        if !json { tell("Wrote $path\n")? }
+    }
+    let pending: Vec<Planned> = []
+    let connected = false
+    for p in connect_plan(root)? {
+        match p.outcome.clone() {
+            .Current => { if p.file == ".mcp.json" { connected = true } }
+            .Skip { why, by_hand } => {
+                skipped.push(Skipped { file: p.file.clone(), why: why.clone() })
+                if !json {
+                    tell("${p.file} $why\n")?
+                    if by_hand != "" { tell("Add this to ${p.file} by hand:\n  $by_hand\n")? }
+                }
+            }
+            .Change { .. } => pending.push(p.clone())
+        }
+    }
+    // Nothing is written until the person has seen the plan and said yes.
+    let go = yes
+    if json {
+        if !yes {
+            for p in pending.clone() { skipped.push(Skipped { file: p.file.clone(), why: "not connected: add --yes to connect agents" }) }
+        }
+    } else if !pending.is_empty() {
+        show_plan(pending.clone())?
+        if !yes {
+            if std.sys.Stdio.is_tty(0) {
+                go = answer_yes("Connect agents?")?
+                if !go { tell("Agents weren't connected. pulo.yaml was kept.\n")? }
+            } else {
+                tell("Agents weren't connected. Add --yes to connect them, or add the lines above by hand.\n")?
+            }
+        }
+    }
+    let wired: Vec<str> = []
+    if go {
+        // Someone may have edited a file while the question was open: only what was shown is written.
+        let now = connect_plan(root)?
+        for p in pending {
+            if !(now.any { n => n.file == p.file && same_change(n, p) }) {
+                let why = "changed in the meantime, so it was left as it is. Run 'pulo init' again."
+                skipped.push(Skipped { file: p.file.clone(), why: why.clone() })
+                if !json { tell("${p.file} $why\n")? }
+                continue
+            }
+            write_planned(p.clone())?
+            changed.push(p.file.clone())
+            wired.push(p.file.clone())
+            if p.file == ".mcp.json" { connected = true }
+        }
+    }
+    if json {
+        tell_json(std.json.encode(InitShown { path: path.clone(), changed: changed, skipped: skipped }))?
+        return
+    }
+    if !wired.is_empty() { tell("Connected agents: ${std.text.join(wired, ", ")}.\n")? }
+    else if connected { tell("Agents are already connected to Pulo.\n")? }
+    if connected {
+        let problem = path_problem()
+        if problem != "" { tell("\n$problem")? }
+    }
+    tell("\nNext:\n  1. Edit pulo.yaml: name the services and apps your project needs.\n  2. Commit these files. A new workspace only holds what is committed.\n  3. Run 'pulo trust' to approve the commands in pulo.yaml.\n  4. Run 'pulo new NAME', or let your agent make one.\n")?
 }
 
 fn daemon_command(home: str, what: str, json: bool)
@@ -618,7 +697,8 @@ fn perform(action: Action, json: bool) -> u8
     let began = std.perf.now_ns()
     match action {
         .Wrong { why } => { fail Trouble { code: 2, why: "$why. Run 'pulo' for help." } }
-        .Init => init(json)?
+        .Init { yes } => init(yes, json)?
+        .Mcp => { return serve_mcp()? }
         .Serve => { return daemon.serve(pulo_home()?, lib_folder()?) }
         .Work { op } => { return daemon.work(pulo_home()?, lib_folder()?, op) }
         .Daemon { what } => daemon_command(pulo_home()?, what, json)?

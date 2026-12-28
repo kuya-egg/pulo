@@ -83,6 +83,21 @@ def no_controls(text):
     assert not bad, repr(text)
 
 
+FRESH_MCP = '{\n  "mcpServers": {\n    "pulo": {\n      "command": "pulo",\n      "args": ["mcp"]\n    }\n  }\n}\n'
+FRESH_TOML = '[mcp_servers.pulo]\ncommand = "pulo"\nargs = ["mcp"]\n'
+PULO_MEMBER = '"pulo": {"command": "pulo", "args": ["mcp"]}'
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
 def init():
     c = Case()
     said = c.run("init").stdout
@@ -90,19 +105,189 @@ def init():
     with open(c.root + "/pulo.yaml") as f:
         text = f.read()
     assert "\nversion: 1\nname: notes\n" in text and "${secret.db}" in text and "$PORT" in text, text
-    with open(c.root + "/pulo.yaml", "w") as f:
-        f.write("mine\n")
-    assert "already exists" in c.run("init", code=1).stderr
-    with open(c.root + "/pulo.yaml") as f:
-        assert f.read() == "mine\n"
+    # Without a terminal and without --yes, agents are not connected; pulo.yaml is still written.
+    assert "Agents weren't connected" in said and "--yes" in said, said
+    assert not os.path.exists(c.root + "/.mcp.json") and not os.path.exists(c.root + "/AGENTS.md")
+    assert "takes no name" in c.run("init", "name", code=2).stderr
+    write(c.root + "/pulo.yaml", "mine\n")
+    assert "already there, so it was left as it is" in c.run("init").stdout
+    assert read(c.root + "/pulo.yaml") == "mine\n"
     # From a worktree, the file goes to the main checkout.
     os.unlink(c.root + "/pulo.yaml")
     git = ["git", "-C", c.root, "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run([*git, "commit", "-qm", "x", "--allow-empty"], check=True)
     subprocess.run([*git, "worktree", "add", "-q", c.home + "/wt"], check=True)
-    assert json.loads(c.run("init", "--json", cwd=c.home + "/wt").stdout) == {"path": c.root + "/pulo.yaml"}
+    out = json.loads(c.run("init", "--json", cwd=c.home + "/wt").stdout)
+    assert out["path"] == c.root + "/pulo.yaml" and out["changed"] == ["pulo.yaml"], out
+    assert [(s["file"], "--yes" in s["why"]) for s in out["skipped"]] == [(".mcp.json", True), ("AGENTS.md", True)], out
     assert os.path.exists(c.root + "/pulo.yaml") and not os.path.exists(c.home + "/wt/pulo.yaml")
     assert "isn't in a Git repository" in c.run("init", code=1, cwd=c.home).stderr
+
+
+def connect():
+    c = Case()
+    os.mkdir(c.root + "/.cursor")
+    os.mkdir(c.root + "/.codex")
+    said = c.run("init", "--yes").stdout
+    assert "Connected agents: .mcp.json, .cursor/mcp.json, .codex/config.toml, AGENTS.md." in said, said
+    # Each change is shown before it is written: the file name, then the lines added.
+    assert "Connect agents:\n  .mcp.json\n    + {\n" in said and "    + <!-- pulo -->" in said, said
+    assert read(c.root + "/.mcp.json") == FRESH_MCP and read(c.root + "/.cursor/mcp.json") == FRESH_MCP
+    assert read(c.root + "/.codex/config.toml") == FRESH_TOML
+    agents = read(c.root + "/AGENTS.md")
+    assert agents.startswith("<!-- pulo -->\nThis project uses Pulo") and agents.endswith("<!-- /pulo -->\n"), agents
+    assert "workspace_create" in agents and "port_request" in agents and "Never stop a program" in agents
+    before = [read(c.root + "/" + f) for f in (".mcp.json", ".cursor/mcp.json", ".codex/config.toml", "AGENTS.md")]
+    # Twice changes nothing: nothing is asked and nothing is written.
+    again = c.run("init", "--yes").stdout
+    assert "Connect agents" not in again and "Connected agents" not in again, again
+    assert "Agents are already connected to Pulo." in again, again
+    after = [read(c.root + "/" + f) for f in (".mcp.json", ".cursor/mcp.json", ".codex/config.toml", "AGENTS.md")]
+    assert before == after
+
+
+def connect_keeps():
+    c = Case()
+    os.mkdir(c.root + "/.codex")
+    write(c.root + "/.mcp.json", '{"zeta": 1,\n\t"theme":"dark",\n  "mcpServers": {"other": {"command":"x"}}}')
+    write(c.root + "/.codex/config.toml", 'model = "gpt-5"\n[mcp_servers.graft]\ncommand = "graft"\nargs = ["mcp"]')
+    write(c.root + "/AGENTS.md", "intro\n<!-- pulo -->\nold\n<!-- /pulo -->\n\nafter\n")
+    c.run("init", "--yes")
+    assert read(c.root + "/.mcp.json") == '{"zeta": 1,\n\t"theme":"dark",\n  "mcpServers": {"other": {"command":"x"}, %s}}' % PULO_MEMBER
+    assert read(c.root + "/.codex/config.toml") == 'model = "gpt-5"\n[mcp_servers.graft]\ncommand = "graft"\nargs = ["mcp"]\n\n' + FRESH_TOML
+    agents = read(c.root + "/AGENTS.md")
+    assert agents.startswith("intro\n<!-- pulo -->\nThis project uses Pulo") and agents.endswith("<!-- /pulo -->\n\nafter\n"), agents
+    assert "old\n" not in agents
+
+
+def connect_formats():
+    c = Case()
+    # No mcpServers yet: it goes after the last member, on that member's line indentation.
+    write(c.root + "/.mcp.json", '{\n  "zeta": 1\n}')
+    c.run("init", "--yes")
+    assert read(c.root + "/.mcp.json") == '{\n  "zeta": 1,\n  "mcpServers": {%s}\n}' % PULO_MEMBER
+    # Tab-indented, with the servers on their own lines.
+    write(c.root + "/.mcp.json", '{\n\t"zeta": 2,\n\t"mcpServers": {\n\t\t"other": {"command": "x"}\n\t}\n}\n')
+    c.run("init", "--yes")
+    assert read(c.root + "/.mcp.json") == '{\n\t"zeta": 2,\n\t"mcpServers": {\n\t\t"other": {"command": "x"},\n\t\t%s\n\t}\n}\n' % PULO_MEMBER
+    # An empty mcpServers object takes the entry on one line.
+    write(c.root + "/.mcp.json", '{"mcpServers": {}}')
+    c.run("init", "--yes")
+    assert read(c.root + "/.mcp.json") == '{"mcpServers": {%s}}' % PULO_MEMBER
+    # An empty file gets the whole entry, not a blank change.
+    write(c.root + "/.mcp.json", "")
+    c.run("init", "--yes")
+    assert read(c.root + "/.mcp.json") == FRESH_MCP
+
+
+def refuse():
+    c = Case()
+    write(c.root + "/.mcp.json", '{"a": 1,}\n')
+    said = c.run("init", "--yes").stdout
+    assert ".mcp.json isn't a JSON file" in said, said
+    assert "Add this to .mcp.json by hand:\n  " + '"mcpServers": {%s}' % PULO_MEMBER in said, said
+    assert read(c.root + "/.mcp.json") == '{"a": 1,}\n'
+    # The other agent files still connect.
+    assert "Connected agents: AGENTS.md." in said
+    cases = {
+        '["not", "an", "object"]': "isn't a JSON file",
+        '{"mcpServers": ["x"]}': "has mcpServers, but it isn't an object",
+        '{"mcpServers": {"pulo": {"command": "other"}}}': "already has a pulo entry",
+        '{"mcpServers": {"pulo": {"command": "pulo", "args": ["mcp"], "env": {}}}}': "already has a pulo entry",
+    }
+    for text, why in cases.items():
+        write(c.root + "/.mcp.json", text)
+        out = c.run("init", "--yes").stdout
+        assert why in out, (text, out)
+        assert read(c.root + "/.mcp.json") == text, text
+    os.mkdir(c.root + "/.codex")
+    write(c.root + "/.codex/config.toml", '[mcp_servers.pulo]\ncommand = "other"\nargs = ["mcp"]\n')
+    assert "already has [mcp_servers.pulo]" in c.run("init", "--yes").stdout
+    write(c.root + "/.codex/config.toml", 'mcp_servers = {}\n')
+    assert "sets mcp_servers in a way" in c.run("init", "--yes").stdout
+    write(c.root + "/AGENTS.md", "intro\n<!-- pulo -->\nno end marker\n")
+    assert "exactly one start and one end marker" in c.run("init", "--yes").stdout
+    assert read(c.root + "/AGENTS.md") == "intro\n<!-- pulo -->\nno end marker\n"
+
+
+def links():
+    c = Case()
+    outside = c.home + "/outside.json"
+    write(outside, "{}\n")
+    os.symlink(outside, c.root + "/.mcp.json")
+    said = c.run("init", "--yes").stdout
+    assert ".mcp.json is a link to a file outside this project" in said, said
+    assert read(outside) == "{}\n" and os.path.islink(c.root + "/.mcp.json")
+    # A link to nothing is left alone too.
+    os.unlink(c.root + "/AGENTS.md")
+    os.symlink(c.root + "/missing.md", c.root + "/AGENTS.md")
+    said = c.run("init", "--yes").stdout
+    assert "AGENTS.md is a link to nothing" in said and os.path.islink(c.root + "/AGENTS.md")
+    assert not os.path.exists(c.root + "/missing.md")
+    # A link inside the project is followed, and the link itself stays.
+    os.unlink(c.root + "/.mcp.json")
+    os.mkdir(c.root + "/config")
+    write(c.root + "/config/mcp.json", "{}\n")
+    os.symlink("config/mcp.json", c.root + "/.mcp.json")
+    c.run("init", "--yes")
+    assert os.path.islink(c.root + "/.mcp.json") and read(c.root + "/config/mcp.json") == '{"mcpServers": {%s}}\n' % PULO_MEMBER
+    # A folder that is a link out of the project is not written to.
+    os.mkdir(c.home + "/ext")
+    os.symlink(c.home + "/ext", c.root + "/.cursor")
+    said = c.run("init", "--yes").stdout
+    assert ".cursor/mcp.json is in a folder that links outside this project" in said, said
+    assert os.listdir(c.home + "/ext") == []
+
+
+def ask():
+    c = Case()
+    out = c.terminal("init", say="n")
+    assert "Agents weren't connected" in out and "pulo.yaml was kept" in out, out
+    assert not os.path.exists(c.root + "/.mcp.json") and os.path.exists(c.root + "/pulo.yaml")
+    out = c.terminal("init", say="yes")
+    assert "Connected agents: .mcp.json, AGENTS.md." in out, out
+    assert read(c.root + "/.mcp.json") == FRESH_MCP
+
+
+def on_path():
+    bare = Case()
+    bare.env["PATH"] = "/usr/bin:/bin"
+    out = bare.run("init", "--yes").stdout
+    assert "isn't on your PATH" in out, out
+    assert 'ln -s "%s" "/opt/homebrew/bin/pulo"' % os.path.realpath(PULO) in out, out
+
+    other = Case()
+    os.mkdir(other.home + "/bin")
+    write(other.home + "/bin/pulo", "not ours\n")
+    other.env["PATH"] = other.home + "/bin:/usr/bin:/bin"
+    out = other.run("init", "--yes").stdout
+    assert "Another file, %s/bin/pulo, comes first" % other.home in out, out
+
+    linked = Case()
+    os.mkdir(linked.home + "/bin")
+    os.symlink(PULO, linked.home + "/bin/pulo")
+    linked.env["PATH"] = linked.home + "/bin:/usr/bin:/bin"
+    out = linked.run("init", "--yes").stdout
+    assert "PATH" not in out and "Another file" not in out, out
+
+
+def symlinked_program():
+    c = Case()
+    link = c.home + "/bin-pulo"
+    os.symlink(PULO, link)
+    # The program finds its kernel and disk through the link: the error is the registry refusing, not a missing file.
+    done = subprocess.run([link, "box", "run", "x", "localhost:1/nope:1"], env=c.env, cwd=c.root,
+                          capture_output=True, text=True, timeout=20)
+    assert "is missing" not in done.stderr and "refusing" in done.stderr, done.stderr
+    out = subprocess.run([link, "init", "--yes", "--json"], env=c.env, cwd=c.root, capture_output=True, text=True, timeout=20)
+    assert out.returncode == 0 and json.loads(out.stdout)["changed"] == ["pulo.yaml", ".mcp.json", "AGENTS.md"], out.stdout
+
+
+def json_connect():
+    c = Case()
+    out = json.loads(c.run("init", "--json", "--yes").stdout)
+    assert out["changed"] == ["pulo.yaml", ".mcp.json", "AGENTS.md"] and out["skipped"] == [], out
+    assert read(c.root + "/.mcp.json") == FRESH_MCP
 
 
 def trust():
@@ -332,7 +517,48 @@ def usage():
     assert "pulo new NAME" in c.run().stdout
 
 
-CASES = [init, trust, new, failing, reading, changing, logs, run, hostile, vanishing, daemon, usage]
+def init_private():
+    c = Case()
+    path = c.root + "/.mcp.json"
+    with open(path, "w") as f:
+        f.write('{"mcpServers": {"x": {"env": {"KEY": "secret"}}}}')
+    os.chmod(path, 0o600)
+    c.run("init", "--yes")
+    assert os.stat(path).st_mode & 0o777 == 0o600, "a file with keys became readable by others"
+    with open(path) as f:
+        assert json.load(f)["mcpServers"]["x"]["env"]["KEY"] == "secret"
+    assert os.stat(c.root + "/pulo.yaml").st_mode & 0o777 == 0o644
+    assert not [f for f in os.listdir(c.root) if "pulo-new" in f]
+
+
+def init_meanwhile():
+    """Someone edits a file while the question is open: their edit stays."""
+    c = Case()
+    path = c.root + "/AGENTS.md"
+    main, side = pty.openpty()
+    proc = subprocess.Popen([PULO, "init"], env=c.env, cwd=c.root, stdin=side, stdout=side, stderr=side)
+    os.close(side)
+    out = b""
+    while b"[y/N]" not in out:
+        out += os.read(main, 4096)
+    with open(path, "w") as f:
+        f.write("mine\n")
+    os.write(main, b"y\n")
+    try:
+        while part := os.read(main, 4096):
+            out += part
+    except OSError:
+        pass
+    os.close(main)
+    assert proc.wait(timeout=5) == 0 and b"in the meantime" in out, out
+    with open(path) as f:
+        assert f.read() == "mine\n"
+    with open(c.root + "/.mcp.json") as f:
+        assert "pulo" in f.read()
+
+
+CASES = [init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
+         trust, new, failing, reading, changing, logs, run, hostile, vanishing, daemon, usage]
 
 
 def cleanup():

@@ -269,7 +269,7 @@ def case_lifecycle():
     p.refused("not_trusted", "POST", f"{p.p}/trust", {"commands": ["setup: rm -rf /"]})
     p.ok("POST", f"{p.p}/trust", {"commands": project["commands"]})
     w = p.new("a")
-    assert w["status"] == "ready" and w["branch"] == "pulo/a" and w["path"] == f"{p.home}/worktrees/demo/a" and w["kept"], w
+    assert w["status"] == "ready" and w["branch"] == "pulo/a" and w["path"] == f"{p.home}/worktrees/demo/a" and not w["kept"], w
     assert w["changes"] == 0 and w["services"][0]["status"] == "ready" and w["apps"][0]["status"] == "ready", w
     assert [s["status"] for s in w["operation"]["steps"]] == ["done"] * 8, w["operation"]
     assert p.db(w) == ["one"], "seeded"
@@ -443,12 +443,10 @@ def case_programs():
 
 
 def case_agents():
-    p = Pulo("agents", 49400, grace=300)
+    p = Pulo("agents", 49400, grace=700)
     p.open()
-    w = p.new("a")
-    p.sql("UPDATE workspaces SET kept = 0")
 
-    def arrive():
+    def arrive(w):
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(5)
         s.connect(f"{p.home}/agents.sock")
@@ -456,13 +454,116 @@ def case_agents():
         assert s.recv(64) == b"ok\n"
         return s
 
-    first, second = arrive(), arrive()
+    def status(w):
+        return p.show(w["id"])["status"]
+
+    # Made by a person: nothing is stopped until an agent has come and gone.
+    w, kept = p.new("a"), p.new("kept")
+    # Made by an agent that went before it ever connected.
+    lost = p.ok("POST", f"{p.p}/workspaces", {"name": "lost", "by_agent": True})
+    p.done(lost)
+    until("a lost agent's workspace stops", lambda: p.show(lost["workspace"])["status"] == "stopped")
+    p.act(lost["workspace"], "start", {"by_agent": True})
+    s = p.show(lost["workspace"])
+    assert not s["kept"] and s["by_agent"] and not p.show(w["id"])["by_agent"]
+    until("and again after an agent started it", lambda: p.show(lost["workspace"])["status"] == "stopped")
+    assert status(w) == status(kept) == "ready"
+    # Started by a person: it stays, whoever comes and goes.
+    p.act(kept["id"], "start")
+    assert p.show(kept["id"])["kept"]
+    arrive(kept).close()
+    # What an agent made is a person's once they have started it.
+    p.act(lost["workspace"], "start")
+    s = p.show(lost["workspace"])
+    assert s["kept"] and not s["by_agent"]
+    p.act(lost["workspace"], "destroy")
+
+    first, second = arrive(w), arrive(w)
+    p.ok("POST", f"/v1/workspaces/{w['id']}/run", {"command": f"/usr/bin/python3 {TOOLS}/nap.py 60"})
     first.close()
-    time.sleep(0.6)
-    assert p.show(w["id"])["status"] == "ready" and p.show(w["id"])["agents"] == 1
+    time.sleep(1.2)
+    assert status(w) == "ready" and p.show(w["id"])["agents"] == 1
+    # A daemon that dies must be noticed, though what it started lives on: nothing may have inherited the connection.
+    p.kill_daemon()
+    second.settimeout(2)
+    assert second.recv(64) == b""
+    p.start()
+    second = arrive(w)
+    time.sleep(1.2)
+    assert status(w) == "ready" and p.show(w["id"])["agents"] == 1
+    # The first try to stop it fails; it is tried again.
+    p.ok("POST", f"/v1/workspaces/{w['id']}/ports")
+    p.sql("CREATE TRIGGER broken BEFORE DELETE ON ports BEGIN SELECT RAISE(ABORT, 'broken'); END")
     second.close()
-    until("it stops after the last agent left", lambda: p.show(w["id"])["status"] == "stopped")
+    until("stopping fails", lambda: p.show(w["id"])["operation"]["status"] == "failed")
+    p.sql("DROP TRIGGER broken")
+    until("it stops after the last agent left", lambda: status(w) == "stopped")
+    assert status(kept) == "ready"
+    p.act(kept["id"], "stop")
+    assert not p.show(kept["id"])["kept"], "stopping takes back 'keep it running'"
     until("nothing runs", lambda: not p.programs(), 5)
+
+
+def case_restart_one():
+    p = Pulo("one", 49450)
+    p.open()
+    w = p.new("a")
+    base = f"/v1/workspaces/{w['id']}"
+
+    def pids(of=""):
+        return p.sql(f"SELECT app, pid FROM programs WHERE status = 'running' AND app LIKE '%{of}' ORDER BY id")
+
+    nap = p.ok("POST", f"{base}/run", {"command": f"/usr/bin/python3 {TOOLS}/nap.py 60"})
+    before = pids("web")
+    p.put(w, "mine")
+    op = p.act(w["id"], "restart", {"name": "web"})
+    assert op["kind"] == "restart" and [s["name"] for s in op["steps"]] == ["web"], op
+    s = p.show(w["id"])
+    assert s["status"] == "ready" and pids("web") != before and s["apps"] == w["apps"], s
+    op = p.act(w["id"], "restart", {"name": "db"})
+    assert [x["name"] for x in op["steps"]] == ["db", "apps"], op
+    s = p.show(w["id"])
+    assert s["status"] == "ready" and s["services"] == w["services"] and "mine" in p.db(w), "data stays"
+    assert [x["status"] for x in s["programs"]] == ["running"], s["programs"]
+    p.refused("not_found", "POST", f"{base}/restart", {"name": "nope"})
+    # Renamed in pulo.yaml since: refused before anything is stopped.
+    write(f"{p.repo}/pulo.yaml", MANIFEST.replace("  web:\n", "  site:\n").replace("apps.web.url", "apps.site.url"))
+    p.open()
+    running = pids("web")
+    o = p.finished(p.ok("POST", f"{base}/restart", {"name": "web"}))
+    assert o["status"] == "failed" and "no longer" in o["error"]["message"] and pids("web") == running, o
+    write(f"{p.repo}/pulo.yaml", MANIFEST)
+    p.open()
+    # Records from before agents could make workspaces are brought up to date.
+    p.kill_daemon()
+    p.sql("DROP TABLE made_by_agents; DROP TABLE ports")
+    p.start()
+    assert p.show(w["id"])["status"] == "ready" and not p.show(w["id"])["by_agent"]
+    # An app that won't come back leaves the rest running, and can be tried again.
+    port = w["apps"][0]["port"]
+    os.kill(int(pids("web").split("|")[1]), signal.SIGKILL)
+    until("the port is free", lambda: not listens(port))
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", port))
+        other.listen()
+        o = p.finished(p.ok("POST", f"{base}/restart", {"name": "web"}))
+        assert o["status"] == "failed" and str(port) in o["error"]["message"], o
+        assert p.show(w["id"])["services"][0]["status"] == "ready"
+    p.act(w["id"], "restart", {"name": "web"})
+    assert p.show(w["id"])["status"] == "ready"
+
+    # Promised ports are never given twice, and are free again after a stop.
+    got = [p.ok("POST", f"{base}/ports")["port"] for _ in range(3)]
+    run = p.ok("POST", f"{base}/run", {"command": f"/usr/bin/python3 {TOOLS}/nap.py 60"})
+    assert len({*got, run["port"], nap["port"], port}) == 6, (got, run, nap)
+    p.act(w["id"], "stop")
+    p.refused("step_failed", "POST", f"{base}/restart", {"name": "web"})
+    assert p.sql("SELECT count(*) FROM ports") == "0"
+    p.ok("POST", f"{base}/ports")
+    p.act(w["id"], "destroy")
+    assert p.sql("SELECT count(*) FROM ports") == "0"
+    p.nothing_left()
 
 
 def case_restart():

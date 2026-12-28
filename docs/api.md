@@ -20,11 +20,13 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `POST /v1/projects/open` | `{"dir"}` | `{"project", "workspace"}`; `workspace` is the name when `dir` is inside one, else `""` |
 | `POST /v1/projects/{p}/trust` | `{"commands": [...]}` | `{"project"}`, only while these are exactly the current commands |
 | `GET /v1/projects/{p}/workspaces` | | `{"workspaces": [Workspace]}` |
-| `POST /v1/projects/{p}/workspaces` | `{"name", "from": "", "reuse_branch": false}` | 202 Operation |
+| `POST /v1/projects/{p}/workspaces` | `{"name", "from": "", "reuse_branch": false, "by_agent": false}` | 202 Operation |
 | `GET /v1/workspaces/{id}` | | Workspace |
 | `GET /v1/workspaces/{id}/changes` | | `{"changes": [...]}`: what removing would lose, looked at now |
 | `GET /v1/workspaces/{id}/env` | | `{"env": ["KEY=value"]}` |
-| `POST /v1/workspaces/{id}/start` | | 202 Operation; on a workspace whose creation failed, it continues it |
+| `POST /v1/workspaces/{id}/start` | `{"by_agent": false}` | 202 Operation; on a workspace whose creation failed, it continues it |
+| `POST /v1/workspaces/{id}/restart` | `{"name"}` | 202 Operation; `name` is an app or a service |
+| `POST /v1/workspaces/{id}/ports` | | 201 `{"port"}`: a free port, kept until the workspace is stopped |
 | `POST /v1/workspaces/{id}/stop` | | 202 Operation |
 | `POST /v1/workspaces/{id}/reset` | `{"code": false}` | 202 Operation |
 | `POST /v1/workspaces/{id}/destroy` | `{"force": false}` | 202 Operation |
@@ -38,6 +40,8 @@ Opening a folder registers its project; a new project needs a readable `pulo.yam
 
 `reset` with `code` first saves the changes under `refs/pulo/backup/<name>/`. Copied files you edited are kept under `~/.pulo/backups/`, and a note gives the folder. Pulo never deletes those.
 
+`restart` restarts one app by itself. Services share a VM, so restarting one restarts them all, and then the apps. When a restart fails, the rest of the workspace keeps running.
+
 Slow work answers at once with an operation. Ask for it again until its `status` isn't `running`. A workspace runs one operation at a time.
 
 ## Shapes
@@ -48,13 +52,13 @@ Slow work answers at once with an operation. Ask for it again until its `status`
 
 ```json
 {"id": 1, "project": 1, "name": "agent-1", "status": "ready", "branch": "pulo/agent-1", "path": "/...",
- "kept": true, "agents": 0, "changes": 3,
+ "kept": false, "by_agent": false, "agents": 0, "changes": 3,
  "services": [{"name": "db", "status": "ready", "address": "127.0.0.1:41000"}],
  "apps": [{"name": "web", "status": "ready", "url": "http://localhost:41001", "port": 41001}],
  "programs": [Program], "operation": Operation, "error": ""}
 ```
 
-`status` is `creating`, `starting`, `stopping`, `resetting` or `destroying` while an operation runs, and otherwise `ready`, `degraded` (an app or service isn't up, or an app's health path answers with an error; that app is `unhealthy`), `stopped` or `failed`. `operation` is the latest one, or `null`. `changes` counts changed, untracked and edited copied files; in a big repository it can be a moment old.
+`status` is `creating`, `starting`, `stopping`, `resetting`, `restarting` or `destroying` while an operation runs, and otherwise `ready`, `degraded` (an app or service isn't up, or an app's health path answers with an error; that app is `unhealthy`), `stopped` or `failed`. `operation` is the latest one, or `null`. `kept` means a person ran `pulo start`, so it isn't stopped when agents leave; `stop` clears it. `by_agent` means an agent made it and no person has started it since. `changes` counts changed, untracked and edited copied files; in a big repository it can be a moment old.
 
 **Operation**:
 
@@ -64,7 +68,7 @@ Slow work answers at once with an operation. Ask for it again until its `status`
  "error": null, "notes": []}
 ```
 
-`kind` is `create`, `start`, `stop`, `reset` or `destroy`. `status` is `running`, `done` or `failed`; a step is also `waiting` first. `error` has `code`, `message` and `hint`.
+`kind` is `create`, `start`, `stop`, `reset`, `restart` or `destroy`. `status` is `running`, `done` or `failed`; a step is also `waiting` first. `error` has `code`, `message` and `hint`.
 
 **Program**: `{"id", "command", "pid", "port", "status"}`, for commands started with `run`. Each gets a free port in `PORT`. `status` is `running`, `stopping` or `exited`.
 
@@ -72,4 +76,4 @@ Slow work answers at once with an operation. Ask for it again until its `status`
 
 ## Agents
 
-An agent connects to `agents.sock`, sends its workspace's number and a newline, and gets `ok`. It keeps the connection open while it works. When the last agent of a workspace has been gone for 10 minutes, the workspace is stopped, unless a person created or started it.
+An agent connects to `agents.sock`, sends its workspace's number and a newline, and gets `ok`. It keeps the connection open while it works. When the last agent of a workspace has been gone for 10 minutes, the workspace is stopped, unless it is `kept`. One made or started with `by_agent` is also stopped when its agent never connects. A workspace no agent has been in is left alone. If the daemon goes away the connection ends, so an agent connects again; it then counts as if it had never left.

@@ -1,0 +1,82 @@
+/// The tools of `pulo mcp`: what the agent is told, and what it may send.
+namespace pulo
+
+const NO_INPUT: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+const WORKSPACE_INPUT: str = r#"{"type":"object","properties":{"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"additionalProperties":false}"#
+const CREATE_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"Lower-case letters, digits and dashes, starting with a letter; for example fix-login."},"from":{"type":"string","description":"Branch or commit to start from. Leave out to start from the main checkout's current commit."}},"required":["name"],"additionalProperties":false}"#
+const LOGS_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"An app, a service, `setup`, `seed`, or `run-N` for a program started with run."},"lines":{"type":"integer","minimum":1,"maximum":500,"default":100,"description":"How many of the newest lines to return."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
+const RESTART_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"An app or a service, as listed by workspace_info."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
+const RUN_INPUT: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"Shell command to run in the workspace folder, for example `npm run dev`. No trailing `&`, no nohup."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["command"],"additionalProperties":false}"#
+const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"The program's number, from run or workspace_info."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["id"],"additionalProperties":false}"#
+
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct NoArgs {}
+@derive(std.Json) @std.Json(deny_unknown_fields) struct WorkspaceArgs { workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CreateArgs { name: str, from: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct LogsArgs { name: str, lines: u64 = 100, workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct RestartArgs { name: str, workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct RunArgs { command: str, workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct StopArgs { id: u64, workspace: str = "" }
+
+/// What a tool may do, as clients are told.
+@derive(Copy) enum Effect { Reads, Changes, Destroys }
+
+struct Offer { name: str, title: str, description: str, input: str, effect: Effect = .Changes }
+
+fn mcp_tool(o: Offer) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(o.name.clone(), o.description.clone(), mcp.Schema.parse(o.input)?).with_annotations(mcp.Tool.Annotations {
+        title: .Some(o.title.clone()),
+        read_only_hint: .Some(o.effect is .Reads),
+        destructive_hint: .Some(o.effect is .Destroys),
+        open_world_hint: .Some(false),
+    })
+}
+
+fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp_tool(Offer {
+            name: "workspace_info", title: "Workspace details", input: WORKSPACE_INPUT, effect: .Reads
+            description: "Show your workspace: status, folder, branch, URLs, service addresses, the environment variables (connection strings) and the programs running. Use it before connecting to a database or app, to see what already runs before starting anything, and to check on an operation that was still going on."
+        })?,
+        mcp_tool(Offer {
+            name: "workspace_list", title: "All workspaces", input: NO_INPUT, effect: .Reads
+            description: "List the project's workspaces with their status, URLs and how many agents are in each. Use it to pick a free name before workspace_create. The others are not yours to change."
+        })?,
+        mcp_tool(Offer {
+            name: "workspace_create", title: "Create a workspace", input: CREATE_INPUT
+            description: "Make your own workspace (a copy of the code with its own databases and ports), from the main checkout. Use it before changing code or running the app, then work only inside the folder it returns. After a restart of your session, call it with your old name to get that workspace back."
+        })?,
+        mcp_tool(Offer {
+            name: "workspace_start", title: "Start a workspace", input: WORKSPACE_INPUT
+            description: "Start your workspace when it is stopped or failed. A failed one continues from the step that failed."
+        })?,
+        mcp_tool(Offer {
+            name: "workspace_reset", title: "Reset the data", input: WORKSPACE_INPUT, effect: .Destroys
+            description: "Put your workspace's databases back to their starting data. Use it when the data is wrecked or a test needs a clean start. Everything written to the databases since is lost; the code is not touched."
+        })?,
+        mcp_tool(Offer {
+            name: "ports", title: "Listening ports", input: NO_INPUT, effect: .Reads
+            description: "List every listening port on this Mac with the program that owns it. Check this instead of guessing a port, or when an address is already in use. Ports of other workspaces or programs are not yours to stop."
+        })?,
+        mcp_tool(Offer {
+            name: "port_request", title: "Reserve a port", input: WORKSPACE_INPUT
+            description: "Reserve a free port for your workspace, kept until it stops. Use it when something must listen on a port you choose yourself and `run`'s $$PORT isn't enough."
+        })?,
+        mcp_tool(Offer {
+            name: "logs", title: "Logs", input: LOGS_INPUT, effect: .Reads
+            description: "Read the newest output lines of an app, a service, the setup, the seed or a program started with run. Use it after run or restart, and when something is failing."
+        })?,
+        mcp_tool(Offer {
+            name: "restart", title: "Restart an app or service", input: RESTART_INPUT
+            description: "Restart an app or a service of your workspace and report its health. Use it when it hangs or must reload its settings. Restarting a service restarts all services, then the apps."
+        })?,
+        mcp_tool(Offer {
+            name: "run", title: "Start a program", input: RUN_INPUT
+            description: "Start a long-running program (dev server, watcher, worker) in your workspace that Pulo tracks and stops later. Use this instead of your own shell for anything that does not exit on its own. It gets a free port in $$PORT: make the command listen there. Never add `&`, nohup or setsid. Not for commands that finish by themselves, such as builds or tests."
+        })?,
+        mcp_tool(Offer {
+            name: "stop", title: "Stop a program", input: STOP_INPUT, effect: .Destroys
+            description: "Stop a program started with run, by its number. Use it when you are done with it or before starting it again, so its port is freed."
+        })?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}

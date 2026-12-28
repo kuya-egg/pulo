@@ -302,31 +302,32 @@ Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` 
 
 `pulo init` offers to add the MCP server to the project's agent settings, along with a short note in `AGENTS.md`. It shows the change before writing it.
 
-`pulo mcp` works out the workspace from the folder it runs in. In a workspace, its tools act on that workspace only. In the main checkout, only `ports`, `workspace_list` and `workspace_create` are available.
+`pulo mcp` works out the workspace from the folder it runs in. In a workspace, its tools act on that workspace only. In the main checkout, they act on the workspaces the session has created. There can be several, because subagents share their parent's connection. An agent whose session restarted gets its workspace back by creating it again under the same name, as long as an agent made it, no person has started it, and no other agent is in it.
 
 | Tool | What it does |
 | --- | --- |
 | `workspace_info` | Returns the status, paths, URLs, ports and connection strings |
 | `workspace_list` | Lists the project's workspaces and what each one runs |
 | `workspace_create` | Creates a workspace |
+| `workspace_start` | Starts a stopped or failed workspace |
 | `workspace_reset` | Restores data, never code |
 | `ports` | Lists every port in use on the Mac, with its owner |
 | `port_request` | Reserves a free port for this workspace |
 | `logs` | Returns up to 500 recent lines from an app or service |
-| `restart` | Restarts an app or service and returns its health |
-| `run` | Starts a long-running command that Pulo tracks |
+| `restart` | Restarts an app, or the services together, and returns their health |
+| `run` and `stop` | Start and stop a long-running command that Pulo tracks |
 
 No tool destroys a workspace. That stays with you.
 
 ### Cleanup
 
 1. Pulo starts apps and `run` commands in their own process groups, so it can stop each one with its children.
-2. A workspace counts as in use while an agent is connected through MCP, or while you've started it from the CLI or app.
+2. A workspace counts as in use while an agent is connected through MCP, or after you've run `pulo start` or chosen "Keep running" in the app. One you've just created with `pulo new` keeps running until an agent has come and gone.
 3. When the last agent disconnects, Pulo waits 10 minutes and then stops the workspace: apps, containers and ports. Data and code stay.
 4. A program that opened a port from inside the workspace folder, but wasn't started by Pulo, is stopped too. Pulo checks its working folder, process ID and start time first.
 5. Pulo never stops a program outside its workspaces unless you ask it to in the app.
 
-`pulo start` and "Keep running" in the app turn off the automatic stop.
+`pulo stop` turns the automatic stop back on.
 
 ## Mac app
 
@@ -463,7 +464,7 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 
 **Done when** the demo works in the terminal: destroy one agent's data, restore it, and the other two serve every request without a failure.
 
-### M3: Agents
+### M3: Agents (done)
 
 **Done when** an agent sets up its own workspace through MCP, sees the ports other agents use, and leaves nothing running after it disconnects.
 

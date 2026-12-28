@@ -295,7 +295,7 @@ def give_up(*_):
     os._exit(1)
 
 
-def main():
+def main(demo=demo, seconds=50):
     for tool in ("git", "node", "npm", "psql"):
         if not shutil.which(tool):
             shutil.rmtree(HOME)
@@ -305,7 +305,7 @@ def main():
         sys.exit("%s is missing; run tools/build.sh first" % PULO)
     for sig in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, give_up)
-    signal.alarm(50)
+    signal.alarm(seconds)
     os.makedirs(CACHE, exist_ok=True)
     os.symlink(CACHE, os.path.join(HOME, "images"))
     try:
@@ -318,9 +318,10 @@ def main():
         raise
     finally:
         cleanup()
-    print("\nThe demo works. Times:")
+    print("\nIt works. Times:")
     for what, seconds in times:
         print("  %-40s %5.1f s" % (what, seconds))
 
 
-main()
+if __name__ == "__main__":
+    main()

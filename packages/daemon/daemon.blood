@@ -4,6 +4,9 @@ namespace daemon
 /// How often an operation whose worker disappeared is run again before it is given up.
 const TRIES: i64 = 5
 
+/// "Close this in programs we start", for ioctl.
+const FIOCLEX: u64 = 0x20006601
+
 /// An agent's open connection. It ends when the agent does, however that happens.
 struct Agent { fd: i32, workspace: i64, heard: std.bytes.Bytes }
 
@@ -68,7 +71,7 @@ fn check_idle(home: str, lib: str, grace: i64) needs { Sys, boxes.Sys, engine.Po
     for w in workspaces(home)? {
         if w.kept || w.agents > 0 || w.idle_since == 0 || now_ms() - w.idle_since < grace { continue }
         if latest_op(home, w.id)? is .Some(o) && o.status == "running" { continue }
-        let id = add_op(home, w.id, "stop", false, fresh_steps("stop"))?
+        let id = add_op(home, w.id, "stop", true, fresh_steps("stop"))?
         let _ = change(home, "UPDATE workspaces SET idle_since = 0 WHERE id = ?", [num(w.id)])?
         spawn_worker(home, lib, id)?
     }
@@ -85,6 +88,9 @@ fn say(fd: i32, line: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
 fn check_agents(home: str, listener: i32, mut agents: Vec<Agent>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     while ready(listener) {
         let fd = Sys.accept(listener, .None, .None) catch { std.os.Errno { .. } => { break } }
+        // A program that inherited this would hold it open when we die, and the agent would never
+        // know to connect again.
+        let _ = Sys.ioctl(fd, FIOCLEX)
         agents.push(Agent { fd: fd, workspace: 0, heard: std.bytes.Bytes.new() })
     }
     let part: Vec<u8> = Vec.filled<u8>(64, 0)

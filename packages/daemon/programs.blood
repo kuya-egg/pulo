@@ -15,6 +15,8 @@ pub extern service Sys {
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
     fn close(fd: i32) -> i32 = "close"
     fn getpid() -> i32 = "getpid"
+    /// Only for requests without a third argument, which C passes in another way.
+    fn ioctl(fd: i32, request: u64) -> i32 = "ioctl"
     fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
     fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     /// macOS `libproc`. Sizes are in bytes, and so is what `proc_pidinfo` returns: 0 when there's no such process.

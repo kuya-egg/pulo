@@ -2,13 +2,16 @@
 /// memory, so the daemon or a worker can be killed at any moment.
 namespace daemon
 
-const SCHEMA: [str; 5] = [
+const SCHEMA: [str; 7] = [
     "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, root TEXT NOT NULL UNIQUE, approved TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id), name TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', error TEXT NOT NULL DEFAULT '', kept INTEGER NOT NULL DEFAULT 1, agents INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, seed_key TEXT NOT NULL DEFAULT '', inputs TEXT NOT NULL DEFAULT '', box_key TEXT NOT NULL DEFAULT '', changes INTEGER NOT NULL DEFAULT 0, copies TEXT NOT NULL DEFAULT '', UNIQUE (project, name))",
     "CREATE TABLE IF NOT EXISTS apps (workspace INTEGER NOT NULL REFERENCES workspaces(id), ord INTEGER NOT NULL, name TEXT NOT NULL, port INTEGER NOT NULL, health TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS programs (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces(id), app TEXT NOT NULL, command TEXT NOT NULL, pid INTEGER NOT NULL, started INTEGER NOT NULL, port INTEGER NOT NULL, status TEXT NOT NULL, kill_at INTEGER NOT NULL DEFAULT 0, found INTEGER NOT NULL DEFAULT 0)",
     // No link to workspaces: an operation is still read after it has destroyed its workspace.
     "CREATE TABLE IF NOT EXISTS operations (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL, kind TEXT NOT NULL, arg INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, steps TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '[]', pid INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, abandon INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS ports (port INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces(id))",
+    // Workspaces an agent made, so an agent may take them up again. Not once a person has started one.
+    "CREATE TABLE IF NOT EXISTS made_by_agents (workspace INTEGER PRIMARY KEY REFERENCES workspaces(id))",
 ]
 
 fn num(n: i64) -> bsqlite.OwnedVal { .Int(n) }
@@ -120,6 +123,10 @@ fn find_workspace(home: str, id: i64) -> Option<Ws> needs { std.sys.Clock, std.s
     .None
 }
 
+fn made_by_agent(home: str, id: i64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    query(home, "SELECT workspace FROM made_by_agents WHERE workspace = ?", [num(id)])?.len() > 0
+}
+
 fn workspace(home: str, id: i64) -> Ws needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
     let .Some(w) = find_workspace(home, id)? else { fail oops(404, "not_found", "There is no workspace number $id.", "It may have been removed; 'pulo ls' lists them.") }
     move w
@@ -135,7 +142,7 @@ struct Op {
     id: i64
     workspace: i64
     kind: str
-    /// `--code` for reset, `force` for destroy.
+    /// `--code` for reset, `force` for destroy, "its agents left" for stop. What a restart is for is its first step.
     arg: bool
     status: str
     steps: Vec<Step>
@@ -257,9 +264,11 @@ fn step_names(kind: str) -> Vec<str> {
 
 fn fresh_steps(kind: str) -> Vec<Step> {
     let out: Vec<Step> = []
-    for name in step_names(kind) { out.push(Step { name: name.clone(), status: "waiting", detail: "", ms: 0 }) }
+    for name in step_names(kind) { out.push(waiting(name)) }
     out
 }
+
+fn waiting(name: str) -> Step { Step { name: name.clone(), status: "waiting", detail: "", ms: 0 } }
 
 /// Starts an operation on a workspace, unless one is already running there. Returns its number.
 fn add_op(home: str, ws: i64, kind: str, arg: bool, steps: Vec<Step>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
@@ -281,7 +290,7 @@ fn add_op(home: str, ws: i64, kind: str, arg: bool, steps: Vec<Step>) -> i64 nee
 }
 
 fn doing(kind: str) -> str {
-    if kind == "create" { "being created" } else if kind == "start" { "starting" } else if kind == "stop" { "stopping" } else if kind == "reset" { "resetting" } else { "being removed" }
+    if kind == "create" { "being created" } else if kind == "start" { "starting" } else if kind == "stop" { "stopping" } else if kind == "reset" { "resetting" } else if kind == "restart" { "restarting" } else { "being removed" }
 }
 
 fn busy_with(home: str, ws: i64) -> Oops needs { std.sys.Clock, std.sys.Fs } fails { Oops } {

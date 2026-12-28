@@ -18,6 +18,7 @@ namespace daemon
     branch: str
     path: str
     kept: bool
+    by_agent: bool
     agents: i64
     changes: i64
     services: Vec<ServiceShown>
@@ -30,6 +31,7 @@ namespace daemon
 @derive(std.Json) struct Changes { changes: Vec<str> }
 @derive(std.Json) struct EnvShown { env: Vec<str> }
 @derive(std.Json) struct PortList { ports: Vec<Port> }
+@derive(Copy, std.Json) struct PortGiven { port: i64 }
 @derive(std.Json) struct Lines { lines: Vec<str>, path: str }
 
 fn project_shown(p: Project) -> ProjectShown needs { std.sys.Fs } {
@@ -82,7 +84,7 @@ fn view(home: str, w: Ws, deadline_ms: i64) -> WorkspaceShown
         shown_apps.push(AppShown { name: a.name.clone(), status: move state, url: "http://localhost:${a.port}", port: a.port })
     }
     let status = if running == "create" { "creating" } else if running == "start" { "starting" } else if running == "stop" { "stopping" }
-        else if running == "reset" { "resetting" } else if running == "destroy" { "destroying" }
+        else if running == "reset" { "resetting" } else if running == "destroy" { "destroying" } else if running == "restart" { "restarting" }
         else if w.state == "stopped" { "stopped" } else if w.state == "ready" { if well { "ready" } else { "degraded" } }
         else { "failed" }
     // Git can be slow in a big repo; then the last count stands.
@@ -101,7 +103,7 @@ fn view(home: str, w: Ws, deadline_ms: i64) -> WorkspaceShown
     for p in programs { if p.app.is_empty() { commands.push(program_shown(p)) } }
     WorkspaceShown {
         id: w.id, project: w.project, name: w.name.clone(), status: status.clone(), branch: w.branch.clone(), path: w.path.clone()
-        kept: w.kept, agents: w.agents, changes: changes, services: move services, apps: move shown_apps, programs: move commands
+        kept: w.kept, by_agent: made_by_agent(home, w.id)?, agents: w.agents, changes: changes, services: move services, apps: move shown_apps, programs: move commands
         operation: move operation, error: w.error.clone()
     }
 }

@@ -1,6 +1,7 @@
-"""A pretend Pulo daemon: the HTTP API on $PULO_HOME/pulo.sock and nothing behind it.
+"""A pretend Pulo daemon: the HTTP API on $PULO_HOME/pulo.sock, presence on agents.sock beside it,
+and nothing behind them.
 
-Used by tests/commands.py. Run it as a program, `fake_daemon.py SOCKET`, to have a process to stop."""
+Used by tests/commands.py and tests/mcp.py. Run it as a program, `fake_daemon.py SOCKET`, to have a process to stop."""
 import json
 import os
 import re
@@ -19,9 +20,11 @@ STEPS = {
     "start": ["services", "apps"],
     "stop": ["apps", "services"],
     "reset": ["apps", "cut", "disk", "services", "apps"],
+    "restart": ["apps"],
     "destroy": ["programs", "box", "worktree", "records"],
 }
-DOING = {"create": "creating", "start": "creating", "stop": "ready", "reset": "resetting", "destroy": "destroying"}
+DOING = {"create": "creating", "start": "creating", "stop": "ready", "reset": "resetting",
+         "restart": "restarting", "destroy": "destroying"}
 
 
 class Refused(Exception):
@@ -49,6 +52,10 @@ class Fake:
         self.logs = {}              # name -> (lines, path)
         self.lock = threading.RLock()
         self.server = None
+        self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
+        self.listener = None
+        self.presence = []          # (workspace id, connection), the open ones
+        self.hellos = []            # every line received on agents.sock
 
     # What a test sets up.
 
@@ -56,7 +63,7 @@ class Fake:
         n = len(self.workspaces) + 1
         w = {
             "id": n, "project": 1, "name": name, "status": "ready", "branch": "pulo/" + name,
-            "path": "%s/worktrees/%s/%s" % (os.path.dirname(self.sock), self.name, name), "kept": True, "agents": 0,
+            "path": "%s/worktrees/%s/%s" % (os.path.dirname(self.sock), self.name, name), "kept": True, "by_agent": False, "agents": 0,
             "changes": 0,
             "services": [{"name": "db", "status": "ready", "address": "127.0.0.1:%d" % (50000 + 3 * n)},
                          {"name": "cache", "status": "ready", "address": "127.0.0.1:%d" % (50001 + 3 * n)}],
@@ -118,6 +125,12 @@ class Fake:
 
         self.server = Server(self.sock, Handler)
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        if os.path.exists(self.agents_path):
+            os.unlink(self.agents_path)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.agents_path)
+        self.listener.listen(16)
+        threading.Thread(target=self.accept, args=(self.listener,), daemon=True).start()
         return self
 
     def __exit__(self, *_):
@@ -125,11 +138,55 @@ class Fake:
 
     def leave(self):
         """Stops answering, as a daemon that was killed does."""
+        listener, self.listener = self.listener, None
+        if listener:
+            listener.close()
+            os.unlink(self.agents_path)
+        with self.lock:
+            for _, conn in self.presence:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         server, self.server = self.server, None
         if server:
             server.shutdown()
             server.server_close()
             os.unlink(self.sock)
+
+    # Presence.
+
+    def accept(self, listener):
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.hold, args=(conn,), daemon=True).start()
+
+    def hold(self, conn):
+        line = conn.makefile("rb").readline().decode()
+        with self.lock:
+            self.hellos.append(line)
+            known = line.endswith("\n") and line[:-1].isdigit() and int(line) in self.workspaces
+            entry = (int(line), conn) if known else None
+            if entry:
+                self.presence.append(entry)
+        try:
+            conn.sendall(b"ok\n" if entry else b"error there is no such workspace\n")
+            while entry and conn.recv(100):
+                pass
+        except OSError:
+            pass
+        with self.lock:
+            if entry:
+                self.presence.remove(entry)
+        conn.close()
+
+    def agents(self, n):
+        """How many agents are connected to workspace `n`."""
+        with self.lock:
+            return sum(1 for w, _ in self.presence if w == n)
 
     # The API.
 
@@ -152,7 +209,10 @@ class Fake:
             if m[2] == "workspaces" and method == "GET":
                 return 200, {"workspaces": [self.show(w) for w in self.workspaces.values()]}
             if m[2] == "workspaces" and method == "POST":
-                return 202, self.create(self.want(body, name=str, **{"from": str, "reuse_branch": bool}))
+                order = dict(body) if isinstance(body, dict) else body
+                by_agent = self.by_agent(order)
+                order = self.want(order, name=str, **{"from": str, "reuse_branch": bool})
+                return 202, self.create(order, by_agent)
         m = re.fullmatch(r"/v1/operations/(\d+)", path)
         if m and method == "GET":
             if self.vanish_after is not None:
@@ -174,12 +234,21 @@ class Fake:
             raise Refused("invalid_request", "The request isn't what was expected: %r" % body)
         return body
 
+    def by_agent(self, order):
+        """Takes the optional `by_agent` out of a request."""
+        if not isinstance(order, dict):
+            return False
+        said = order.pop("by_agent", False)
+        if type(said) is not bool:
+            raise Refused("invalid_request", "by_agent must be true or false.")
+        return said
+
     def open(self, folder):
         inside = [w["name"] for w in self.workspaces.values() if (folder + "/").startswith(w["path"] + "/")]
         return {"project": {"id": 1, "name": self.name, "root": self.root, "trusted": self.trusted, "commands": self.commands},
                 "workspace": inside[0] if inside else ""}
 
-    def create(self, order):
+    def create(self, order, by_agent):
         name = order["name"]
         if not self.trusted:
             raise Refused("not_trusted", "The commands in pulo.yaml aren't approved yet.", "Run 'pulo trust'.")
@@ -187,7 +256,7 @@ class Fake:
             raise Refused("invalid_name", "\"%s\" can't be a workspace name." % name, "Use lower-case letters, digits and dashes.")
         if any(w["name"] == name for w in self.workspaces.values()):
             raise Refused("name_taken", "%s already exists." % name, "Pick another name.")
-        return self.begin("create", self.add(name, status="creating"))
+        return self.begin("create", self.add(name, status="creating", kept=False, by_agent=by_agent))
 
     def workspace(self, method, w, rest, query, body):
         if method == "GET":
@@ -205,9 +274,30 @@ class Fake:
                 count = int(query.get("lines", ["100"])[0])
                 return 200, {"lines": lines[-count:], "path": path}
         if method == "POST":
-            if rest in ("/start", "/stop"):
+            if rest == "/start":
+                left = dict(body) if isinstance(body, dict) else body
+                self.by_agent(left)
+                self.want(left)
+                return 202, self.begin("start", w)
+            if rest == "/restart":
+                name = self.want(body, name=str)["name"]
+                if name not in [x["name"] for x in w["apps"] + w["services"]]:
+                    raise Refused("not_found", "%s has nothing called %s." % (w["name"], name), "See 'pulo show'.")
+                return 202, self.begin("restart", w)
+            if rest == "/ports":
+                if body is not None:
+                    raise Refused("invalid_request", "This takes no body.")
+                return 201, {"port": 41007}
+            m = re.fullmatch(r"/programs/(\d+)/stop", rest)
+            if m:
+                found = [p for p in w["programs"] if p["id"] == int(m[1])]
+                if not found:
+                    raise Refused("not_found", "%s has no program %s." % (w["name"], m[1]))
+                found[0]["status"] = "exited"
+                return 200, found[0]
+            if rest == "/stop":
                 self.want(body)
-                return 202, self.begin(rest[1:], w)
+                return 202, self.begin("stop", w)
             if rest == "/reset":
                 self.want(body, code=bool)
                 return 202, self.begin("reset", w)
@@ -266,6 +356,7 @@ class Fake:
 
     def show(self, w):
         shown = dict(w)
+        shown["agents"] += self.agents(w["id"])
         shown["operation"] = self.progress(w["operation"]) if w["operation"] else None
         return shown
 

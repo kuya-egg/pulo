@@ -9,3 +9,4 @@
 /pulo
 /dist/
 .env
+__pycache__/

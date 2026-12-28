@@ -26,7 +26,7 @@ struct Reply { status: u64, body: str }
 @derive(std.Json) struct AppInfo { name: str, status: str, url: str, port: i64 }
 @derive(std.Json) struct Program { id: i64, command: str, pid: i64, port: i64, status: str }
 @derive(std.Json) struct Step { name: str, status: str, detail: str = "", ms: i64 = 0 }
-@derive(std.Json) struct Operation { id: i64, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
+@derive(std.Json) struct Operation { id: i64, workspace: i64 = 0, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
 @derive(std.Json) struct Workspace {
     id: i64
     name: str
@@ -34,15 +34,19 @@ struct Reply { status: u64, body: str }
     branch: str
     path: str
     changes: i64
+    kept: bool = false
+    by_agent: bool = false
+    agents: i64 = 0
     services: Vec<ServiceInfo>
     apps: Vec<AppInfo>
     programs: Vec<Program>
+    operation: Option<Operation> = .None
     error: str
 }
 @derive(std.Json) struct WorkspaceList { workspaces: Vec<Workspace> }
 @derive(std.Json) struct EnvList { env: Vec<str> }
 @derive(std.Json) struct LogLines { lines: Vec<str>, path: str }
-@derive(std.Json) struct PortInfo { port: i64, address: str, pid: i64, program: str, workspace: str, project: str }
+@derive(std.Json) struct PortInfo { port: i64, address: str, pid: i64, program: str, workspace: str, project: str, managed: bool = false }
 @derive(std.Json) struct PortList { ports: Vec<PortInfo> }
 
 fn trouble(why: str) -> Trouble { Trouble { code: 1, why: why.clone() } }

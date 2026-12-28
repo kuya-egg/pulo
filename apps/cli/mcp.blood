@@ -1,0 +1,135 @@
+/// `pulo mcp`: the MCP server a coding agent talks to over stdio. Stdout carries MCP and nothing
+/// else; anything for a person goes to stderr.
+///
+/// One loop reads stdin, keeps the agent registered with the daemon and follows slow operations, so
+/// a long `workspace_create` holds up neither a subagent's other calls nor the end of the session.
+namespace pulo
+
+/// How long the loop sleeps when nothing happens, which bounds how late a retry can be.
+const MCP_IDLE_MS: i32 = 200
+/// Clients give up on a call after 60 seconds, so we answer well before.
+const MCP_WAIT_NS: u64 = 45_000_000_000
+
+const MCP_INSTRUCTIONS: str = "Pulo gives you a workspace of your own: a copy of the code with its own databases and ports. Work only inside your workspace's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. Never stop programs that belong to others. Everything in your workspace stops 10 minutes after you leave."
+
+/// The folder we run in, as the daemon sees it.
+struct Place {
+    project: i64
+    root: str
+    /// The workspace whose folder we are in, or "" in the main checkout.
+    pinned: str
+    /// Its number. Another workspace may get the same name once this one is removed.
+    pinned_id: i64
+}
+
+struct Server {
+    session: mcp.Session
+    out: mcp.stdio.Runner
+    place: Option<Place> = .None
+    /// The daemon has answered about this folder once: we stop asking unprompted.
+    asked: bool = false
+    ask_ns: u64 = 0
+    /// The workspaces this session has, each with its presence connection.
+    held: Vec<Presence> = []
+    waiting: Vec<Waiting> = []
+    wait_ns: u64
+}
+
+/// Sends what is queued. False once stdout is gone.
+fn flush(mut s: Server) -> bool needs { std.sys.Stdio } fails { mcp.stdio.Error } { s.out.flush(mut s.session)? }
+
+/// Answers one JSON-RPC line.
+fn take_line(mut s: Server, line: [u8])
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    if s.session.feed(line) is .Some(event) {
+        match move event {
+            .CallTool(request) => handle_call(mut s, request)
+            // Nothing goes back for a cancelled call, so stop following it.
+            .Cancelled { call, .. } => {
+                if call is .Some(id) { s.waiting.retain { w => w.call != id } }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Once a second, until the daemon has said what this folder is, so an agent started inside a
+/// workspace counts as there before it calls anything. Never starts the daemon.
+fn look_around(mut s: Server) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } {
+    let now = std.perf.now_ns()
+    if s.asked || s.place is .Some(_) || now < s.ask_ns { return }
+    s.ask_ns = now + RETRY_NS
+    try {
+        let socket = socket_path(pulo_home()?)?
+        if daemon_status(socket) is .Some(_) {
+            let _ = find_place(mut s, socket)?
+            s.asked = true
+        }
+    } catch {
+        // Most likely not a project. A tool call will say what is wrong; asking again unprompted
+        // won't help.
+        Trouble { .. } => { s.asked = true }
+        std.sys.IoError { .. } => { s.asked = true }
+    }
+}
+
+fn mcp_loop(mut s: Server)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { mcp.stdio.Error, mcp.Error, std.sys.IoError } {
+    let framer = mcp.LineFramer.new(s.session.max_message_bytes())?
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        look_around(mut s)
+        for i in 0..s.held.len() { keep_presence(mut s.held[i]) }
+        follow_waiting(mut s)
+        if !flush(mut s)? { return }
+
+        if std.os.term_poll(0, std.os.POLLIN, MCP_IDLE_MS) <= 0 { continue }
+        chunk.clear()
+        // The client has gone. So do we, which is what tells the daemon that the agent left.
+        if std.sys.Stdio.read_in_max(mut chunk, 65536)? == 0 { break }
+        let at: u64 = 0
+        while at < chunk.len() {
+            match framer.feed(chunk.view_of()[at..chunk.len()], mut line) {
+                .Line(consumed) => {
+                    at += consumed
+                    take_line(mut s, line.view_of())
+                }
+                .TooLong(consumed) => {
+                    at += consumed
+                    s.session.reject_oversized()
+                }
+                .NeedMore => { break }
+            }
+            if !flush(mut s)? { return }
+        }
+    }
+    if framer.finish_into(mut line) is .Line {
+        take_line(mut s, line.view_of())
+        let _ = flush(mut s)?
+    }
+}
+
+/// How long a slow tool follows its operation. Tests shorten it with PULO_MCP_WAIT_MS.
+fn wait_limit() -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("PULO_MCP_WAIT_MS") else { return MCP_WAIT_NS }
+    let ms = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => { return MCP_WAIT_NS } }
+    if ms > MCP_WAIT_NS / 1_000_000 { MCP_WAIT_NS } else { ms * 1_000_000 }
+}
+
+fn serve_mcp() -> u8
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    try {
+        let config = mcp.Session.Config.new("pulo", "0.1.0")
+        config.instructions = .Some(MCP_INSTRUCTIONS.clone())
+        let server = Server { session: mcp.Session.new(move config, mcp_catalog()?)?, out: mcp.stdio.Runner.new(), wait_ns: wait_limit() }
+        mcp_loop(mut server)?
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${clean(message, false)}"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${clean(message, false)}"); 1 }
+        _ => ?
+    }
+}

@@ -1,0 +1,451 @@
+/// What `pulo init` connects agents with: the MCP entry in each agent's settings, and the note in
+/// AGENTS.md. Every file is planned first, and written only after the person has seen the plan.
+/// Edits go to the text itself, so whatever was there keeps its bytes.
+namespace pulo
+
+/// The `pulo` entry as it goes in the file, and its value with no white space, to recognise ours.
+const SERVER_JSON: str = r#""pulo": {"command": "pulo", "args": ["mcp"]}"#
+const VALUE_COMPACT: str = r#"{"command":"pulo","args":["mcp"]}"#
+const SERVERS_JSON: str = r#""mcpServers": {"pulo": {"command": "pulo", "args": ["mcp"]}}"#
+
+const FRESH_JSON: str = r#"{
+  "mcpServers": {
+    "pulo": {
+      "command": "pulo",
+      "args": ["mcp"]
+    }
+  }
+}
+"#
+
+const TOML_BLOCK: str = r#"[mcp_servers.pulo]
+command = "pulo"
+args = ["mcp"]
+"#
+
+const SECTION_BEGIN: str = "<!-- pulo -->"
+const SECTION_END: str = "<!-- /pulo -->"
+const SECTION: str = r#"<!-- pulo -->
+This project uses Pulo: each agent gets a workspace of its own, with its own folder, databases and ports.
+Use the pulo MCP tools for all of it. Without those tools, work as usual and skip this section.
+
+- In the main checkout, make a workspace with workspace_create first, then work in its folder. workspace_info says where it is.
+- Start servers and other long-running programs with run, so Pulo knows their ports. Read their output with logs.
+- Never guess a port. port_request reserves one for the workspace, and ports lists what is listening.
+- Never stop a program you did not start. Other agents may be using it. Stop only what run started, with stop.
+<!-- /pulo -->"#
+
+const NOT_JSON: str = "isn't a JSON file with an object at the top, so it was left as it is."
+const MCP_SERVERS_WHY: str = "has mcpServers, but it isn't an object, so it was left as it is."
+const ENTRY_OTHER_WHY: str = "already has a pulo entry that isn't the one pulo init writes, so it was left as it is. Check it by hand."
+
+/// What connecting one file would do.
+enum Outcome {
+    /// Already connected: nothing changes.
+    Current
+    /// Left alone. `by_hand` is text to add yourself, when there is some.
+    Skip { why: str, by_hand: str }
+    /// The whole new content, and the lines it adds and takes away, for the person to see.
+    Change { content: str, added: str, removed: str = "" }
+}
+
+/// A file to write, where it is, and what would happen to it.
+struct Planned { file: str, path: str, outcome: Outcome }
+
+enum Kind { Json, Toml, Markdown }
+
+@derive(std.Json) struct Skipped { file: str, why: str }
+@derive(std.Json) struct InitShown { path: str, changed: Vec<str>, skipped: Vec<Skipped> }
+
+/// One member of a JSON object: its key, and where its value starts and ends, as offsets into the
+/// object's text.
+struct Member { key: str, start: u64, end: u64 }
+/// A JSON object: where its braces are, whether it is the whole text, and its members.
+struct Obj { open: u64, close: u64, whole: bool, members: Vec<Member> }
+
+fn is_ws(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+/// Where the value after `at` starts: past white space and the `:` that comes before it.
+fn value_at(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && (is_ws(b[i]) || b[i] == 58) { i += 1 }
+    i
+}
+
+fn all_ws(b: [u8]) -> bool {
+    for i in 0..b.len() { if !is_ws(b[i]) { return false } }
+    true
+}
+
+/// An owned copy of `b`, as text. Bytes that are not text come out as replacement characters.
+fn owned(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out.into_str_lossy()
+}
+
+fn has_newline(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if b[i] == 10 { return true } }
+    false
+}
+
+/// The white space at the start of the line that holds byte `at` of `s`.
+fn line_indent(s: str, at: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let start = at
+    while start > 0 && b[start - 1] != 10 { start -= 1 }
+    let end = start
+    while end < b.len() && (b[end] == 32 || b[end] == 9) { end += 1 }
+    s[start..end].clone()
+}
+
+/// The text with `added` put in at byte `at`.
+fn splice(s: str, at: u64, added: str) -> str {
+    "${s[0..at]}${added}${s[at..s.len()]}"
+}
+
+/// `s` without its white space, so that two spellings of one entry compare equal.
+fn compact(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) { if !is_ws(c) { out.push_byte(c) } }
+    out.into_str_lossy()
+}
+
+/// Reads the object that starts `b`, member by member. `.None` when it is not a valid object.
+/// Offsets are into `b`: after a member is read, the object's own position is where its value ends,
+/// and the value's text gives where it starts.
+fn read_object(b: [u8]) -> Option<Obj> {
+    let open = value_at(b, 0)
+    if open >= b.len() || b[open] != 123 { return .None }
+    let it = std.json.Cursor.new(b)
+    let members: Vec<Member> = []
+    while true {
+        let step = it.next_field() catch { std.json.Bad { .. } => { return .None } }
+        let .Some(f) = step else { break }
+        let end = it.offset()
+        let text = f.value.raw() catch { std.json.Bad { .. } => { return .None } }
+        members.push(Member { key: owned(f.key_raw), start: end - text.len(), end: end })
+    }
+    .Some(Obj { open: open, close: it.offset() - 1, whole: it.at_end(), members: members })
+}
+
+fn member_named(members: Vec<Member>, key: str) -> Option<Member> {
+    for i in 0..members.len() { if members[i].key == key { return .Some(members[i].clone()) } }
+    .None
+}
+
+/// Whether `s` is one JSON object and nothing else.
+fn well_formed(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    match read_object(b.view_of()) {
+        .Some(o) => o.whole
+        .None => false
+    }
+}
+
+fn json_skip() -> Outcome { .Skip { why: NOT_JSON.clone(), by_hand: SERVERS_JSON.clone() } }
+
+/// Works out the change to a JSON settings file. `b` is the file as it is now.
+fn plan_json(b: [u8]) -> Outcome {
+    if all_ws(b) { return .Change { content: FRESH_JSON.clone(), added: FRESH_JSON.clone() } }
+    let old = match try std.text.from_utf8_slice(b) {
+        .Ok(s) => s
+        .Err(_) => return json_skip()
+    }
+    let top = match read_object(b) {
+        .Some(o) => o
+        .None => return json_skip()
+    }
+    if !top.whole { return json_skip() }
+    let at: u64 = 0
+    let text = ""
+    match member_named(top.members.clone(), "mcpServers") {
+        .None => {
+            if top.members.is_empty() {
+                at = top.open + 1
+                text = if has_newline(b, top.open, top.close) { "\n  ${SERVERS_JSON}" } else { SERVERS_JSON.clone() }
+            } else {
+                let last = top.members[top.members.len() - 1].clone()
+                at = last.end
+                let sep = if has_newline(b, top.open, top.close) { "\n${line_indent(old, at)}" } else { " " }
+                text = ",${sep}${SERVERS_JSON}"
+            }
+        }
+        .Some(servers) => {
+            if b[servers.start] != 123 { return .Skip { why: MCP_SERVERS_WHY.clone(), by_hand: "" } }
+            // The object is read on its own, so its offsets start from its own brace.
+            let sub = b[servers.start..servers.end]
+            let inner = match read_object(sub) {
+                .Some(o) => o
+                .None => return .Skip { why: MCP_SERVERS_WHY.clone(), by_hand: "" }
+            }
+            match member_named(inner.members.clone(), "pulo") {
+                .Some(p) => {
+                    if compact(owned(sub[p.start..p.end])) == VALUE_COMPACT { return .Current }
+                    return .Skip { why: ENTRY_OTHER_WHY.clone(), by_hand: "" }
+                }
+                .None => {}
+            }
+            if inner.members.is_empty() {
+                at = servers.start + inner.open + 1
+                text = SERVER_JSON.clone()
+            } else {
+                let last = inner.members[inner.members.len() - 1].clone()
+                at = servers.start + last.end
+                let sep = if has_newline(sub, inner.open, inner.close) { "\n${line_indent(old, at)}" } else { " " }
+                text = ",${sep}${SERVER_JSON}"
+            }
+        }
+    }
+    let content = splice(old, at, text)
+    if !well_formed(content) { return .Skip { why: "couldn't be changed safely, so it was left as it is.", by_hand: "" } }
+    .Change { content: content, added: text }
+}
+
+/// Works out the change to .codex/config.toml. Only a new table is added, at the end.
+fn plan_toml(old: str) -> Outcome {
+    if old.trim() == "" { return .Change { content: TOML_BLOCK.clone(), added: TOML_BLOCK.clone() } }
+    let lines = old.split("\n")
+    for i in 0..lines.len() {
+        // However it is spelled: adding a table that is already there would break the whole file.
+        let t = compact(lines[i]).replace("\"", "").replace("'", "")
+        if t.starts_with("[mcp_servers.pulo]") {
+            let body: Vec<str> = []
+            for j in i + 1..lines.len() {
+                let u = lines[j].trim()
+                if u.starts_with("[") { break }
+                if u != "" && !u.starts_with("#") { body.push(u.clone()) }
+            }
+            if body.len() == 2 && body.contains("command = \"pulo\"") && body.contains("args = [\"mcp\"]") { return .Current }
+            return .Skip { why: "already has [mcp_servers.pulo] with other settings, so it was left as it is. Check it by hand.", by_hand: "" }
+        }
+        if t.starts_with("[mcp_servers]") || t.starts_with("[mcp_servers.pulo.") || t.starts_with("mcp_servers=") || t.starts_with("mcp_servers.") {
+            return .Skip { why: "sets mcp_servers in a way pulo init doesn't add to, so it was left as it is. Add pulo by hand.", by_hand: "" }
+        }
+    }
+    let sep = if old.ends_with("\n\n") { "" } else if old.ends_with("\n") { "\n" } else { "\n\n" }
+    .Change { content: "${old}${sep}${TOML_BLOCK}", added: TOML_BLOCK.clone() }
+}
+
+/// Where `marker` stands on a line of its own. In a sentence it is only mentioned.
+fn marker_lines(text: str, marker: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for line in text.split("\n") {
+        if line.trim_end() == marker { out.push(at) }
+        at += line.len() + 1
+    }
+    out
+}
+
+/// Works out the change to AGENTS.md. The pulo section goes at the end, or replaces an old one.
+/// Everything else keeps its bytes.
+fn plan_markdown(old: str) -> Outcome {
+    if old.trim() == "" { return .Change { content: "${SECTION}\n", added: SECTION.clone() } }
+    let begins = marker_lines(old, SECTION_BEGIN)
+    let ends = marker_lines(old, SECTION_END)
+    if begins.len() != ends.len() || begins.len() > 1 {
+        return .Skip { why: "doesn't have exactly one start and one end marker for its pulo section, so it was left as it is.", by_hand: "" }
+    }
+    if begins.is_empty() {
+        let sep = if old.ends_with("\n\n") { "" } else if old.ends_with("\n") { "\n" } else { "\n\n" }
+        return .Change { content: "${old}${sep}${SECTION}\n", added: SECTION.clone() }
+    }
+    let begin = begins[0]
+    let end = ends[0] + SECTION_END.len()
+    if end < begin { return .Skip { why: "has its pulo markers the wrong way round, so it was left as it is.", by_hand: "" } }
+    if old[begin..end].clone() == SECTION { return .Current }
+    .Change { content: "${old[0..begin]}${SECTION}${old[end..old.len()]}", added: SECTION.clone(), removed: old[begin..end].clone() }
+}
+
+/// The real path of `path` with every link followed, or nothing when nothing is there.
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/readlink")
+    cmd.args.push("-f")
+    cmd.args.push(path.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => { return .None }
+    }
+    let real = out.stdout.trim()
+    if real == "" || !(std.sys.Fs.exists(real) ?? false) { return .None }
+    .Some(real)
+}
+
+/// Whether `p` is `root` itself or a path inside it.
+fn inside(root: str, p: str) -> bool { p == root || p.starts_with("${root}/") }
+
+fn skipped_file(file: str, why: str) -> Planned {
+    Planned { file: file.clone(), path: "", outcome: .Skip { why: why.clone(), by_hand: "" } }
+}
+
+/// Plans one file of the project. `dir` is a folder of the project, or empty for the project
+/// itself. A file reached through a link is written where the link points, if that is inside
+/// the project too.
+fn plan_file(root: str, real_root: str, dir: str, base: str, kind: Kind) -> Planned
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let shown = if dir == "" { base.clone() } else { "$dir/$base" }
+    let folder = if dir == "" { root.clone() } else { "$root/$dir" }
+    let real_dir = match real_path(folder) {
+        .Some(p) => p
+        .None => return skipped_file(shown, "its folder can't be followed, so it was left as it is.")
+    }
+    if !inside(real_root, real_dir) { return skipped_file(shown, "is in a folder that links outside this project, so it was left as it is.") }
+    let target = "$real_dir/$base"
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                let real = match real_path(target) {
+                    .Some(p) => p
+                    .None => return skipped_file(shown, "is a link to nothing, so it was left as it is.")
+                }
+                if !inside(real_root, real) { return skipped_file(shown, "is a link to a file outside this project, so it was left as it is.") }
+                target = real
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return skipped_file(shown, "can't be looked at, so it was left as it is.") }
+        }
+    }
+    let bytes: Vec<u8> = Vec.new<u8>()
+    if std.sys.Fs.exists(target) ?? false {
+        bytes = match try std.sys.Fs.read(target) {
+            .Ok(b) => b
+            .Err(_) => return skipped_file(shown, "can't be read, so it was left as it is.")
+        }
+    }
+    let outcome = match kind {
+        .Json => plan_json(bytes.view_of())
+        .Toml => match try std.text.from_utf8_slice(bytes.view_of()) {
+            .Ok(s) => plan_toml(s)
+            .Err(_) => return skipped_file(shown, "isn't text, so it was left as it is.")
+        }
+        .Markdown => match try std.text.from_utf8_slice(bytes.view_of()) {
+            .Ok(s) => plan_markdown(s)
+            .Err(_) => return skipped_file(shown, "isn't text, so it was left as it is.")
+        }
+    }
+    Planned { file: shown, path: target, outcome: outcome }
+}
+
+/// Every file that connects agents, as it is now. Nothing is written.
+fn connect_plan(root: str) -> Vec<Planned> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let real_root = match real_path(root) {
+        .Some(p) => p
+        .None => root.clone()
+    }
+    let plans: Vec<Planned> = []
+    plans.push(plan_file(root, real_root, "", ".mcp.json", .Json)?)
+    // Only agents whose folder the project already has get a file.
+    if std.sys.Fs.exists("$root/.cursor") ?? false { plans.push(plan_file(root, real_root, ".cursor", "mcp.json", .Json)?) }
+    if std.sys.Fs.exists("$root/.codex") ?? false { plans.push(plan_file(root, real_root, ".codex", "config.toml", .Toml)?) }
+    plans.push(plan_file(root, real_root, "", "AGENTS.md", .Markdown)?)
+    plans
+}
+
+/// Whether two plans for a file would leave it the same.
+fn same_change(a: Planned, b: Planned) -> bool {
+    if a.path == b.path && a.outcome is .Change { content: x, .. } && b.outcome is .Change { content: y, .. } { x == y } else { false }
+}
+
+/// Writes a planned change, whole or not at all. Does nothing for one that is not a change.
+fn write_planned(p: Planned) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Change { content, .. } = p.outcome.clone() else { return }
+    if !std.sys.Fs.exists(p.path)? {
+        std.sys.Fs.write_atomic(p.path, std.bytes.of_str(content))?
+        return
+    }
+    // These files can hold keys, so a private one must stay private: the copy that takes its place
+    // is made with its permissions.
+    let copy = "${p.path}.pulo-new"
+    let cmd = std.sys.command("/bin/cp")
+    cmd.args = ["-p", p.path.clone(), copy.clone()]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { fail std.sys.IoError { path: p.path.clone(), kind: .Denied } }
+        _ => ?
+    }
+    std.sys.write_text(copy.clone(), content)?
+    std.sys.Fs.rename(copy, p.path)?
+}
+
+/// The lines that each pending change adds, for the person to read before we ask.
+fn show_plan(pending: Vec<Planned>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    tell("Connect agents:\n")?
+    for p in pending {
+        if p.outcome.clone() is .Change { added, removed, .. } {
+            tell("  ${p.file}\n")?
+            let kept = added.lines()
+            for line in removed.lines() { if !kept.contains(line) { tell("    - $line\n")? } }
+            for line in added.lines() { tell("    + $line\n")? }
+        }
+    }
+    tell("\n")?
+}
+
+/// What to tell the person when agents would not find `pulo`. Empty when they will.
+fn path_problem() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, boxes.Sys } {
+    let own = boxes.self_path() catch { boxes.Failed { .. } => { return "" } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(":")
+    let found = ""
+    for d in dirs {
+        if d == "" { continue }
+        if std.sys.Fs.exists("$d/pulo") ?? false {
+            found = "$d/pulo"
+            break
+        }
+    }
+    let local = "$home/.local/bin"
+    let dir = if dirs.contains(local) { local } else { "/opt/homebrew/bin" }
+    let link = "ln -s \"$own\" \"$dir/pulo\""
+    if found == "" { return "Agents won't find pulo: it isn't on your PATH. Link it with:\n  $link\n" }
+    let same = match real_path(found) {
+        .Some(p) => p == own
+        .None => false
+    }
+    if same { return "" }
+    "Another file, $found, comes first on your PATH, so agents would run that one. Move it, then link this one with:\n  $link\n"
+}
+
+test "a new settings file gets the whole entry" {
+    match plan_json(std.bytes.of_str("").view_of()) {
+        .Change { content, .. } => assert content.contains("\"args\": [\"mcp\"]")
+        _ => assert false
+    }
+}
+
+test "an entry is added and the rest of the file keeps its bytes" {
+    let text = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"other\": {\"command\": \"x\"}\n  }\n}\n"
+    match plan_json(std.bytes.of_str(text).view_of()) {
+        .Change { content, .. } => assert content == "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"other\": {\"command\": \"x\"},\n    \"pulo\": {\"command\": \"pulo\", \"args\": [\"mcp\"]}\n  }\n}\n"
+        _ => assert false
+    }
+}
+
+test "a file that is not JSON is never changed" {
+    match plan_json(std.bytes.of_str("{\"a\": 1,}").view_of()) {
+        .Skip { .. } => {}
+        _ => assert false
+    }
+}
+
+test "the markdown section is replaced when it is out of date" {
+    match plan_markdown("intro\n\n<!-- pulo -->\nold\n<!-- /pulo -->\nafter\n") {
+        .Change { content, .. } => assert content == "intro\n\n${SECTION}\nafter\n"
+        _ => assert false
+    }
+}
+
+test "text that only mentions the markers is left alone" {
+    let prose = "Pulo writes between <!-- pulo --> and\nkeep me\n<!-- /pulo --> in this file.\n"
+    assert plan_markdown(prose) is .Change { content, .. } && content.starts_with(prose)
+    assert plan_markdown("<!-- pulo -->\n<!-- /pulo -->\n<!-- pulo -->\nx\n<!-- /pulo -->\n") is .Skip { .. }
+    assert plan_markdown("<!-- pulo -->\nmine\n<!-- /pulo -->\n") is .Change { removed, .. } && removed.contains("mine")
+}
+
+test "a codex table is never added twice, however it is spelled" {
+    for header in ["[mcp_servers.pulo]  # mine", "[ mcp_servers . \"pulo\" ]", "[mcp_servers.'pulo']", "[mcp_servers.pulo.env]", "mcp_servers = {}"] {
+        assert plan_toml("model = \"x\"\n$header\ncommand = \"other\"\n") is .Skip { .. }
+    }
+    assert plan_toml("model = \"x\"\n\n$TOML_BLOCK") is .Current
+    assert plan_toml("[mcp_servers.other]\ncommand = \"x\"") is .Change { content, .. } && content.ends_with("\n\n$TOML_BLOCK")
+}

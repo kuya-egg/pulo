@@ -1,0 +1,89 @@
+/// The connection to `agents.sock` that tells the daemon this agent is still in a workspace. It is
+/// only closed when the daemon closes or refuses it: the process ending is what ends presence.
+namespace pulo
+
+/// How often a lost registration is retried.
+const RETRY_NS: u64 = 1_000_000_000
+
+/// A workspace this session has.
+struct Presence {
+    id: i64
+    name: str
+    socket: str
+    /// -1 while there is no connection. Never inherited: std makes the socket close-on-exec.
+    fd: i32 = -1
+    registered: bool = false
+    /// A refusal is reported once, not every second.
+    complained: bool = false
+    heard: std.bytes.Bytes
+    retry_ns: u64 = 0
+}
+
+fn new_presence(id: i64, name: str, move socket: str) -> Presence {
+    Presence { id: id, name: name.clone(), socket: socket, heard: std.bytes.Bytes.new() }
+}
+
+fn drop_presence(mut p: Presence) needs { std.os.Libc } {
+    if p.fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(p.fd))
+        p.fd = -1
+    }
+    p.registered = false
+}
+
+/// Connects and sends the workspace's number. The answer is read later.
+fn register(mut p: Presence) needs { std.os.Libc } {
+    p.retry_ns = std.perf.now_ns() + RETRY_NS
+    let fd = std.os.unix_connect_nonblocking(p.socket) catch { std.os.Errno { .. } => { return } }
+    let hello = "${p.id}\n"
+    let sent = std.os.send(fd, std.bytes.of_str(hello)) catch { std.os.Errno { .. } => 0u64 }
+    if sent != hello.len() {
+        std.os.close_quiet(move fd)
+        return
+    }
+    p.fd = std.os.into_raw(move fd)
+    p.heard.clear()
+}
+
+/// Reads what the daemon sent. Call only when the socket is ready.
+fn hear(mut p: Presence) needs { std.os.Libc, std.sys.Stdio } {
+    let part: Vec<u8> = Vec.filled<u8>(512, 0)
+    let fd = std.os.from_raw(p.fd)
+    let n: u64 = match try std.os.recv(fd, mut part) {
+        .Ok(got) => got
+        .Err(e) => {
+            if e.code == std.os.EAGAIN { let _ = std.os.into_raw(move fd); return }
+            0
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 {
+        drop_presence(mut p)
+        return
+    }
+    if p.registered { return }
+    p.heard.push_bytes(part[0..n])
+    let text = p.heard.view_of()
+    let end = std.bytes.find(text, 0, text.len(), b"\n")
+    if end == text.len() {
+        if text.len() > 4096 { drop_presence(mut p) }
+        return
+    }
+    let line = std.text.from_utf8_slice(text[0..end]) catch { std.Malformed { .. } => "an unreadable answer" }
+    if line == "ok" {
+        p.registered = true
+        p.complained = false
+        return
+    }
+    if !p.complained {
+        std.sys.Stdio.eprintln("pulo mcp: the daemon refused the agent in ${clean(p.name, false)}: ${clean(line, false)}")
+        p.complained = true
+    }
+    drop_presence(mut p)
+}
+
+/// Notices a daemon that went away and connects again. Call every few hundred milliseconds.
+fn keep_presence(mut p: Presence) needs { std.os.Libc, std.sys.Stdio } {
+    if p.fd >= 0 && std.os.term_poll(p.fd, std.os.POLLIN, 0) > 0 { hear(mut p) }
+    if p.fd < 0 && std.perf.now_ns() >= p.retry_ns { register(mut p) }
+}
