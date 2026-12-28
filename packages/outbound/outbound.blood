@@ -1,0 +1,413 @@
+/// The Mac's end of a job's internet. The job's VM has no network card; its forwarder sends each
+/// connection over vsock, saying where it wants to go, and only this code connects anywhere.
+///
+/// The VM listens and the Mac connects: it keeps a few spare vsock connections open, the guest puts a
+/// connection on a spare, and another is asked for. So nothing in the VM can make the Mac hold more
+/// than `MOST`, and nothing on the Mac listens. All the job sends is taken as hostile.
+///
+/// On each connection the guest writes one of
+///   1, 4 or 6, port, address (4 or 16 bytes)    a TCP connection; we answer one byte, 0 when
+///                                               connected, then copy both ways
+///   2, length, query                            a DNS question over UDP; we answer length, reply
+///   3, length, query                            the same over TCP
+/// with numbers in network order.
+///
+/// The caller owns the VM and the loop: while `wants` says so it asks the VM for a connection to
+/// `PORT`, gives the answer to `connected` or `unanswered`, and polls with `watch` and `step`.
+namespace outbound
+
+/// The guest's vsock port for spare connections.
+pub const PORT: u32 = 1030
+
+/// With about 250 vsock connections open (half-closed ones too), macOS's process for the VM crashes
+/// (`spike/ci-linux/run vsock-limit`), so stay well below.
+const MOST: u64 = 200
+const SPARE: u64 = 16
+const BUFFER: u64 = 65536
+/// Connections a job may start: this many at once, then one every `EVERY_NS`.
+const BURST: u64 = 400
+const EVERY_NS: u64 = 10_000_000
+
+const HEAD_NS: u64 = 5_000_000_000
+const DIAL_NS: u64 = 10_000_000_000
+const DNS_NS: u64 = 5_000_000_000
+const IDLE_NS: u64 = 600_000_000_000
+const HALF_NS: u64 = 60_000_000_000
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+const HEAD: u8 = 0
+const DIALING: u8 = 1
+const OPEN: u8 = 2
+
+const TCP: u8 = 1
+const DNS_UDP: u8 = 2
+const DNS_TCP: u8 = 3
+
+/// One direction of a connection.
+struct Flow { from: i32, to: i32, buf: Vec<u8> = [], at: u64 = 0, end: u64 = 0, ended: bool = false, told: bool = false }
+
+struct Conn {
+    guest: i32
+    remote: i32
+    stage: u8
+    head: std.bytes.Bytes
+    out: Flow
+    back: Flow
+    until: u64
+}
+
+pub struct Proxy {
+    priv conns: Vec<Conn>
+    priv asked: u64
+    priv tokens: u64
+    priv filled: u64
+    priv wait_until: u64
+    priv server: u64
+    priv cache: Cache
+    /// Whether the job may connect to port 25, to send mail. Refused unless set.
+    pub mail: bool
+    /// What was turned away, for the job's log. The caller takes the lines.
+    pub notes: Vec<str>
+}
+
+pub fn Proxy.new() -> Proxy needs { Posix } {
+    allow_descriptors()
+    Proxy { conns: [], asked: 0, tokens: BURST, filled: 0, wait_until: 0, server: 0, cache: Cache.new(), mail: false, notes: [] }
+}
+
+fn note(mut p: Proxy, line: str) { if p.notes.len() < 100 { p.notes.push(line.clone()) } }
+
+fn kind_of(c: Conn) -> u8 { if c.head.len() == 0 { 0 } else { c.head.view_of()[0] } }
+
+/// Whether to ask the VM for one more connection to `PORT`; the answer is then owed to us.
+pub fn Proxy.wants(mut p: Proxy, now: u64) -> bool {
+    let earned = (now - p.filled) / EVERY_NS
+    if earned > 0 {
+        p.tokens = std.num.min(p.tokens + std.num.min(earned, BURST), BURST)
+        p.filled = now
+    }
+    if now < p.wait_until || p.tokens == 0 || p.conns.len() + p.asked >= MOST { return false }
+    let spare = p.asked
+    for c in p.conns { if c.stage == HEAD && c.head.len() == 0 { spare += 1 } }
+    if spare >= SPARE { return false }
+    p.tokens -= 1
+    p.asked += 1
+    true
+}
+
+/// A connection asked for is open. The descriptor is ours from here.
+pub fn Proxy.connected(mut p: Proxy, fd: i32) needs { Posix, std.os.Libc } {
+    if p.asked > 0 { p.asked -= 1 }
+    no_sigpipe(fd)
+    if !nonblocking(fd) { let _ = Posix.close(fd); return }
+    p.conns.push(Conn {
+        guest: fd, remote: -1, stage: HEAD, head: std.bytes.Bytes.new()
+        out: Flow { from: fd, to: -1 }, back: Flow { from: -1, to: fd }, until: NEVER
+    })
+}
+
+/// The guest isn't listening, or not yet.
+pub fn Proxy.unanswered(mut p: Proxy, now: u64) {
+    if p.asked > 0 { p.asked -= 1 }
+    p.wait_until = now + 100_000_000
+}
+
+fn close_conn(c: Conn) needs { Posix } {
+    if c.remote >= 0 { let _ = Posix.close(c.remote) }
+    let _ = Posix.close(c.guest)
+}
+
+/// Closes everything.
+pub fn Proxy.close(mut p: Proxy) needs { Posix } {
+    for c in p.conns { close_conn(c) }
+    p.conns.clear()
+}
+
+fn wants_read(f: Flow) -> bool { !f.ended && f.at == f.end }
+fn wants_write(f: Flow) -> bool { f.at < f.end }
+
+/// What to wait for on the descriptor that `reads` reads from and `writes` writes to. A descriptor
+/// with nothing to do is left out (-1), or `poll` would keep reporting that its other end has gone.
+fn interest(reads: Flow, writes: Flow) -> PollFd {
+    let events: i16 = 0
+    if wants_read(reads) { events += 1 }
+    if wants_write(writes) { events += 4 }
+    PollFd { fd: if events == 0 { -1 } else { reads.from }, events: events, revents: 0 }
+}
+
+/// Adds two entries for every connection to `fds`, in the order `step` expects.
+pub fn Proxy.watch(p: Proxy, mut fds: Vec<PollFd>) {
+    for c in p.conns {
+        let guest = PollFd { fd: -1, events: 0, revents: 0 }
+        let remote = PollFd { fd: -1, events: 0, revents: 0 }
+        if c.stage == HEAD { guest = PollFd { fd: c.guest, events: 1, revents: 0 } }
+        else if c.stage == DIALING { remote = PollFd { fd: c.remote, events: 4, revents: 0 } }
+        else if kind_of(c) == DNS_UDP { remote = PollFd { fd: c.remote, events: 1, revents: 0 } }
+        else {
+            guest = interest(c.out, c.back)
+            remote = interest(c.back, c.out)
+        }
+        fds.push(guest)
+        fds.push(remote)
+    }
+}
+
+/// Moves what it can. Returns false when the connection is broken.
+fn move_bytes(mut f: Flow) -> bool needs { Posix } {
+    if wants_read(f) {
+        let size = f.buf.len()
+        let n = Posix.read(f.from, mut f.buf) catch {
+            std.os.Errno { code } => { if code != EAGAIN { return false }; -1i64 }
+        }
+        if n == 0 { f.ended = true }
+        if n > 0 { f.at = 0; f.end = std.num.min(n.to_u64(), size) }
+    }
+    if wants_write(f) {
+        let n = Posix.write(f.to, f.buf[f.at..f.end]) catch {
+            std.os.Errno { code } => { if code != EAGAIN { return false }; 0i64 }
+        }
+        f.at += n.to_u64()
+    }
+    if f.ended && f.at == f.end && !f.told {
+        let _ = Posix.shutdown(f.to, 1)
+        f.told = true
+    }
+    true
+}
+
+/// A short message to the guest. It is the first thing on the connection, so there is room for it.
+fn answer(c: Conn, bytes: [u8]) needs { Posix } {
+    let _ = Posix.write(c.guest, bytes) catch { std.os.Errno { .. } => 0i64 }
+}
+
+/// How long the header is, as far as what has arrived tells. 0 for one that makes no sense.
+fn head_length(head: [u8]) -> u64 {
+    if head.len() == 0 { return 1 }
+    if head[0] == TCP {
+        if head.len() < 2 { return 2 }
+        return if head[1] == 4 { 8 } else if head[1] == 6 { 20 } else { 0 }
+    }
+    if head[0] != DNS_UDP && head[0] != DNS_TCP { return 0 }
+    if head.len() < 3 { return 3 }
+    let length = head[1].to_u64() * 256 + head[2].to_u64()
+    if length < 17 || length > 4096 { return 0 }
+    3 + length
+}
+
+fn name_of(address: [u8], port: u16) -> str {
+    if address.len() == 4 { return "${address[0]}.${address[1]}.${address[2]}.${address[3]}:$port" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91) // [
+    for i in 0..address.len() {
+        if i > 0 && i % 2 == 0 { out.push_byte(58) } // :
+        for half in [address[i].to_u64() >> 4u64, address[i].to_u64() % 16] {
+            out.push_byte((half + if half < 10 { 48 } else { 87 }).to_u8())
+        }
+    }
+    "${std.text.from_utf8_lossy(out.view_of())}]:$port"
+}
+
+/// Starts connecting to `to`. False when that failed at once.
+fn dial(mut c: Conn, kind: i32, to: [u8], port: u16, now: u64) -> bool needs { Posix, std.os.Libc } {
+    let fd = Posix.socket(if to.len() == 16 { 30 } else { 2 }, kind, 0) catch { std.os.Errno { .. } => { return false } }
+    c.remote = fd
+    c.out.to = fd
+    c.back.from = fd
+    no_sigpipe(fd)
+    if !nonblocking(fd) { return false }
+    let address = socket_address(to, port)
+    c.stage = DIALING
+    c.until = now + DIAL_NS
+    let _ = Posix.connect(fd, address.view_of(), address.len().to_u32()) catch {
+        std.os.Errno { code } => { if code != EINPROGRESS { return false }; 0i32 }
+    }
+    true
+}
+
+fn has_ipv6() -> bool needs { Posix } {
+    let fd = Posix.socket(30, 2, 0) catch { std.os.Errno { .. } => { return false } }
+    defer { let _ = Posix.close(fd) }
+    let far: Vec<u8> = Vec.filled<u8>(16, 0)
+    far[0] = 0x26
+    far[1] = 0x06
+    far[2] = 0x47
+    far[15] = 0x11
+    let address = socket_address(far.view_of(), 53)
+    match try Posix.connect(fd, address.view_of(), 28) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// The header is in: connect where it says, if that is allowed. False to drop the connection.
+fn begin(mut p: Proxy, mut c: Conn, now: u64) -> bool needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    let head = c.head.view_of()
+    if head[0] == TCP {
+        let port = head[2].to_u16() * 256 + head[3].to_u16()
+        let to = head[4..head.len()]
+        let networks = try here()
+        let no = port == 0 || (port == 25 && !p.mail) || (if networks is .Ok(n) { refused(to, n) } else { true })
+        if no {
+            note(mut p, "refused ${name_of(to, port)}")
+            answer(c, [1])
+            return false
+        }
+        if !dial(mut c, 1, to, port, now) { answer(c, [2]); return false }
+        return true
+    }
+    let query = head[3..head.len()]
+    let .Some(asked) = question(query) else { return false }
+    if asked.kind == 28 && !has_ipv6() {
+        // A name must not lead a program to IPv6 that the Mac can't reach.
+        answer(c, nothing(query, asked).view_of())
+        return false
+    }
+    let kept = Cache.find(p.cache, key_of(query, asked).view_of(), now)
+    if kept is .Some(i) {
+        let left = ((p.cache.answers[i].until - now) / 1_000_000_000).to_u32()
+        answer(c, reply_with(query, asked, p.cache.answers[i].addresses, left).view_of())
+        return false
+    }
+    let text = std.sys.Fs.read_text("/etc/resolv.conf") catch { _ => "" }
+    let servers = resolvers(text)
+    if servers.is_empty() { note(mut p, "no resolver in /etc/resolv.conf"); return false }
+    let server = servers[p.server % servers.len()].clone()
+    p.server += 1
+    if !dial(mut c, if head[0] == DNS_UDP { 2 } else { 1 }, server.view_of(), 53, now) { return false }
+    c.until = now + DNS_NS
+    true
+}
+
+/// Reads the header, no byte past it: what follows belongs to the connection.
+fn read_head(mut p: Proxy, mut c: Conn, now: u64) -> bool needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    let part: Vec<u8> = Vec.filled<u8>(4099, 0)
+    while true {
+        let need = head_length(c.head.view_of())
+        if need == 0 { return false }
+        if c.head.len() == need { return begin(mut p, mut c, now) }
+        let n = Posix.read(c.guest, mut part[0..need - c.head.len()]) catch {
+            std.os.Errno { code } => { return code == EAGAIN }
+        }
+        if n <= 0 { return false }
+        if c.head.len() == 0 { c.until = now + HEAD_NS }
+        c.head.push_bytes(part[0..n.to_u64()])
+    }
+    true
+}
+
+fn open(mut c: Conn, now: u64) -> bool needs { Posix } {
+    c.stage = OPEN
+    let kind = kind_of(c)
+    let query = c.head.view_of()[3..c.head.len()]
+    if kind == DNS_UDP {
+        let sent = Posix.write(c.remote, query) catch { std.os.Errno { .. } => -1i64 }
+        return sent >= 0
+    }
+    c.out.buf = Vec.filled<u8>(BUFFER, 0)
+    c.back.buf = Vec.filled<u8>(BUFFER, 0)
+    if kind == TCP {
+        c.back.buf[0] = 0 // connected
+        c.back.end = 1
+        c.until = now + IDLE_NS
+        return true
+    }
+    // DNS over TCP: only the question we checked goes to the resolver, never what the job sends next.
+    c.out.buf[0] = c.head.view_of()[1]
+    c.out.buf[1] = c.head.view_of()[2]
+    for i in 0..query.len() { c.out.buf[i + 2] = query[i] }
+    c.out.end = query.len() + 2
+    c.out.ended = true
+    c.out.told = true
+    true
+}
+
+fn dialed(mut p: Proxy, mut c: Conn, now: u64) -> bool needs { Posix } {
+    let failure: Vec<i32> = [0]
+    let size: Vec<u32> = [4]
+    let _ = Posix.getsockopt(c.remote, 0xFFFF, 0x1007, mut failure, mut size) catch { std.os.Errno { .. } => -1i32 } // SO_ERROR
+    if failure[0] != 0 {
+        if kind_of(c) == TCP { answer(c, [2]) }
+        return false
+    }
+    open(mut c, now)
+}
+
+/// One DNS answer over UDP, after which the connection is done.
+fn relay_answer(mut p: Proxy, c: Conn, now: u64) needs { Posix, std.Unsafe } {
+    let reply: Vec<u8> = Vec.filled<u8>(4098, 0)
+    let n = Posix.read(c.remote, mut reply[2..4098]) catch { std.os.Errno { .. } => -1i64 }
+    if n < 12 { return }
+    let size = n.to_u64()
+    let query = c.head.view_of()[3..c.head.len()]
+    let .Some(asked) = question(query) else { return }
+    if reply[2] != query[0] || reply[3] != query[1] { return }
+    let key = key_of(query, asked)
+    if records(reply.view_of()[2..size + 2], key.view_of(), asked) is .Some(found) {
+        let networks = try here()
+        let .Ok(networks) = networks else { return }
+        let open: Vec<Vec<u8>> = []
+        for a in found.addresses { if !refused(a.view_of(), networks) { open.push(a.clone()) } }
+        answer(c, reply_with(query, asked, open, found.ttl).view_of())
+        if found.ttl > 0 {
+            Cache.keep(mut p.cache, Answer { key: move key, addresses: move open, until: now + found.ttl.to_u64() * 1_000_000_000 })
+        }
+        return
+    }
+    reply[0] = (size / 256).to_u8()
+    reply[1] = (size % 256).to_u8()
+    answer(c, reply[0..size + 2])
+}
+
+/// Deals with one connection. False when it is over.
+fn advance(mut p: Proxy, mut c: Conn, guest: PollFd, remote: PollFd, now: u64) -> bool needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    let stirred = guest.revents != 0 || remote.revents != 0
+    if c.stage == HEAD {
+        if stirred && !read_head(mut p, mut c, now) { return false }
+        return now < c.until
+    }
+    if c.stage == DIALING {
+        if stirred && !dialed(mut p, mut c, now) { return false }
+    } else if kind_of(c) == DNS_UDP {
+        if stirred { relay_answer(mut p, c, now); return false }
+    } else {
+        if stirred {
+            if !move_bytes(mut c.out) || !move_bytes(mut c.back) { return false }
+            if kind_of(c) == TCP { c.until = now + if c.out.ended || c.back.ended { HALF_NS } else { IDLE_NS } }
+        }
+        if c.out.told && c.back.told { return false }
+    }
+    now < c.until
+}
+
+/// Acts on what `poll` found: `fds` are the entries `watch` added.
+pub fn Proxy.step(mut p: Proxy, fds: [PollFd], now: u64) needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
+    let n = std.num.min(fds.len() / 2, p.conns.len())
+    let kept: Vec<Conn> = []
+    let i: u64 = 0
+    let old = std.mem.replace(mut p.conns, [])
+    for c in move old {
+        let one = c
+        if i >= n || advance(mut p, mut one, fds[i * 2], fds[i * 2 + 1], now) { kept.push(move one) } else { close_conn(one) }
+        i += 1
+    }
+    p.conns = kept
+}
+
+test "addresses read as people write them" {
+    assert name_of([10, 0, 0, 1], 80) == "10.0.0.1:80"
+    let six: Vec<u8> = Vec.filled<u8>(16, 0)
+    six[0] = 0xfe
+    six[1] = 0x80
+    six[15] = 1
+    assert name_of(six.view_of(), 443) == "[fe80:0000:0000:0000:0000:0000:0000:0001]:443"
+}
+
+test "a header is read to its end and no further" {
+    assert head_length(b"") == 1
+    assert head_length([1u8, 4]) == 8
+    assert head_length([1u8, 6]) == 20
+    assert head_length([1u8, 7]) == 0
+    assert head_length([2u8, 0, 40]) == 43
+    assert head_length([2u8, 255, 255]) == 0
+    assert head_length([9u8]) == 0
+}

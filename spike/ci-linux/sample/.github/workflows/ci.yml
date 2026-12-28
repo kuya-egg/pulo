@@ -1,0 +1,65 @@
+# A sample for `packages/ci`: run it with --workflows spike/ci-linux/sample
+name: ci
+on: [push]
+jobs:
+  matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.23', cache: false}
+      - name: Test on ${{ matrix.arch }}
+        run: GOARCH=${{ matrix.arch }} go test -v ./... && git log --oneline | head -1
+      - name: Keep a file
+        run: echo "${{ matrix.arch }}" > built-${{ matrix.arch }}.txt && ls -A
+      - uses: actions/upload-artifact@v4
+        with: {name: 'built-${{ matrix.arch }}', path: 'built-${{ matrix.arch }}.txt'}
+
+  x86:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - run: uname -m && node -e "console.log(process.arch)"
+
+  database:
+    runs-on: ubuntu-24.04-arm
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_PASSWORD: pw}
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.23', cache: false}
+      - name: Test against postgres
+        run: go test -run Database -v ./...
+        env:
+          DATABASE_URL: postgres://postgres:pw@localhost:5432/postgres?sslmode=disable
+
+  failing:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Fail
+        run: echo "about to fail" && exit 3
+      - name: Not reached
+        run: echo no
+      - name: Always
+        if: always()
+        run: echo yes
+
+  secret:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Needs a secret
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: test -n "$DEPLOY_KEY" || { echo "DEPLOY_KEY is not set"; exit 1; }

@@ -1,0 +1,226 @@
+/// A job on its own disk: move there, set up the machine, start Docker, then run the one command the
+/// Mac sends over vsock, returning its output as it comes and its exit code (see `packages/ci/wire`).
+namespace pulo_job
+
+const AF_VSOCK_ANY: u32 = 0xFFFF_FFFF
+
+/// Rosetta, shared by the Mac, runs every x86-64 program. `F` keeps it open, so it works inside
+/// containers; `C` keeps credentials.
+const ROSETTA: str = r#"
+mkdir -p /run/rosetta
+mount -t virtiofs rosetta /run/rosetta
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/run/rosetta/rosetta:CF' > /proc/sys/fs/binfmt_misc/register
+"#
+
+/// Starts Docker, when the disk has it, and waits for its socket.
+const DOCKER: str = r#"
+command -v dockerd >/dev/null || exit 0
+dockerd >/var/log/dockerd.log 2>&1 &
+for i in $(seq 1 3000); do [ -S /run/docker.sock ] && exit 0; sleep 0.01; done
+tail -5 /var/log/dockerd.log >&2
+exit 1
+"#
+
+/// Before the disk is kept: nothing may be writing to it, and everything must be on it.
+const SAVE: str = r#"
+if [ -f /run/docker.pid ]; then
+    kill $(cat /run/docker.pid)
+    for i in $(seq 1 3000); do [ -f /run/docker.pid ] || break; sleep 0.01; done
+fi
+sync
+"#
+
+/// The disk becomes `/`; the initramfs stays behind, out of reach.
+fn enter_disk() needs { Lx, std.mem.Arena } fails { std.os.Errno } {
+    let _ = Lx.mkdir(c"/dev", 493) catch { std.os.Errno { .. } => 0i32 }
+    let _ = Lx.mount(c"devtmpfs", c"/dev", .Some(c"devtmpfs"), 0, .None) catch { std.os.Errno { .. } => 0i32 }
+    let _ = Lx.mkdir(c"/disk", 493)?
+    let _ = Lx.mount(c"/dev/vda", c"/disk", .Some(c"ext4"), 0, .None)?
+    let _ = Lx.chdir(c"/disk")?
+    let _ = Lx.mount(c".", c"/", .None, 8192, .None)? // MS_MOVE
+    let _ = Lx.chroot(c".")?
+    let _ = Lx.chdir(c"/")?
+}
+
+fn prepare_disk(mut at: str)
+    needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena }
+    fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    set_up(mut at)?
+    at = "write /etc/hosts"
+    std.sys.write_text("/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 ci\n::1 localhost\n")?
+    if (std.os.env("ci_rosetta") catch { _ => "" }) != "" {
+        at = "set up Rosetta"
+        shell(ROSETTA)?
+    }
+    at = "start Docker"
+    shell(DOCKER)?
+}
+
+fn control_door() -> i32 needs { Lx } fails { std.os.Errno } {
+    let address = std.bytes.Bytes.new() // struct sockaddr_vm, any peer
+    address.push_u16_le(40)
+    address.push_u16_le(0)
+    address.push_u32_le(wire.PORT)
+    address.push_u32_le(AF_VSOCK_ANY)
+    address.push_u32_le(0)
+    listen_on(AF_VSOCK, STREAM, address.view_of())?
+}
+
+fn say(conn: i32, kind: u8, data: [u8]) needs { Lx } fails { std.os.Errno } {
+    write_all(conn, wire.frame(kind, data).view_of())?
+}
+
+fn read_order(conn: i32) -> wire.Order needs { Lx } fails { std.os.Errno, std.Malformed, wire.Bad } {
+    let head: Vec<u8> = [0, 0, 0, 0]
+    if read_full(conn, mut head)? != 4 { fail std.Malformed { at: 0 } }
+    let length = wire.order_length(head.view_of())?
+    let json: Vec<u8> = Vec.filled<u8>(length, 0)
+    if read_full(conn, mut json)? != length { fail std.Malformed { at: 0 } }
+    wire.order(json.view_of())?
+}
+
+/// In the command's process: its standard files, then the command, as `runner` unless asked otherwise.
+fn become_command(o: wire.Order, output: i32, errors: i32) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let nothing = Lx.open(c"/dev/null", 0)?
+    let _ = Lx.dup2(nothing, 0)?
+    let _ = Lx.dup2(output, 1)?
+    let _ = Lx.dup2(errors, 2)?
+    for fd in [nothing, output, errors] { if fd > 2 { let _ = Lx.close(fd) } }
+    let user = if o.root { "root" } else { "runner" }
+    let home = if o.root { "/root" } else { "/home/runner" }
+    let _ = Lx.chdir(cstr(home)?)?
+    // Writing to a closed pipe should end a program, as usual; we ignore it only for ourselves.
+    let _ = Lx.signal(13, 0)
+    let args: Vec<str> = ["/usr/bin/setpriv", "--reuid=$user", "--regid=$user", "--init-groups", "--"]
+    for a in o.command { args.push(a.clone()) }
+    let env: Vec<str> = [PATH, "HOME=$home", "USER=$user", "LOGNAME=$user", "LANG=C.UTF-8"]
+    for e in o.env {
+        let name = e[0..(e.find("=") ?? e.len())].clone()
+        env.retain { x => !x.starts_with("$name=") }
+        env.push(e.clone())
+    }
+    exec(args, env)?
+}
+
+/// Sends what is there on one of the command's pipes; closes it at its end.
+fn pass_on(conn: i32, kind: u8, mut fd: i32, mut part: Vec<u8>) needs { Lx } fails { std.os.Errno } {
+    let n = Lx.read(fd, mut part) catch {
+        std.os.Errno { code } => { if code == EINTR { return }; 0i64 }
+    }
+    if n <= 0 { let _ = Lx.close(fd); fd = -1; return }
+    say(conn, kind, part[0..n.to_u64()])?
+}
+
+/// Forks a program that writes to the pipes: the command, or the tar of what is to be collected.
+fn spawn(conn: i32, o: wire.Order, out: Vec<i32>, err: Vec<i32>) -> i32 needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let child = Lx.fork()?
+    if child == 0 {
+        for fd in [conn, out[0], err[0]] { let _ = Lx.close(fd) }
+        become_command(o, out[1], err[1]) catch {
+            std.os.Errno { .. } => { let _ = try write_all(err[1], b"pulo_job: the command could not be started\n") }
+            std.Malformed { .. } => {}
+        }
+        Lx.exit_now(127)
+    }
+    child
+}
+
+/// Runs a program, sending its output as frames of `kind` and its errors as `ERR`, and returns its
+/// exit code; 128 and up means a signal ended it.
+fn run(conn: i32, o: wire.Order, kind: u8) -> u32 needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let out: Vec<i32> = [0, 0]
+    let err: Vec<i32> = [0, 0]
+    let _ = Lx.pipe(mut out)?
+    let _ = Lx.pipe(mut err)?
+    let child = spawn(conn, o, out, err)?
+    let _ = Lx.close(out[1])
+    let _ = Lx.close(err[1])
+    if kind == wire.OUT { say(conn, wire.OUT, b"")? }
+    let from_out = out[0]
+    let from_err = err[0]
+    let part: Vec<u8> = Vec.filled<u8>(32768, 0)
+    let status: Vec<i32> = [0]
+    let code: Option<u32> = .None
+    let until: u64 = 0
+    while true {
+        // As the first process we inherit every orphan and have to collect them.
+        while code.is_none() {
+            let pid = Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 } // WNOHANG
+            if pid <= 0 { break }
+            if pid != child { continue }
+            let s = status[0].to_u32()
+            code = .Some(if s % 128 == 0 { (s / 256) % 256 } else { 128 + s % 128 })
+            // What the command left running may hold the pipes open for good.
+            until = std.perf.now_ns() + 2_000_000_000
+        }
+        if code.is_some() && ((from_out < 0 && from_err < 0) || std.perf.now_ns() >= until) { break }
+        let fds: Vec<PollFd> = [PollFd { fd: from_out, events: 1, revents: 0 }, PollFd { fd: from_err, events: 1, revents: 0 }]
+        let n = Lx.poll(mut fds, 2, 20) catch { std.os.Errno { .. } => 0i32 }
+        if n <= 0 {
+            // Ended and quiet: nothing more is coming that we'd wait for.
+            if code.is_some() { break }
+            continue
+        }
+        if fds[0].revents != 0 { pass_on(conn, kind, mut from_out, mut part)? }
+        if fds[1].revents != 0 { pass_on(conn, wire.ERR, mut from_err, mut part)? }
+    }
+    for fd in [from_out, from_err] { if fd >= 0 { let _ = Lx.close(fd) } }
+    code ?? 0
+}
+
+/// The command, then the folder to collect, if it made one, and the disk written out if it is kept.
+fn obey(conn: i32, o: wire.Order) -> u32 needs { Lx, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    let code = run(conn, o, wire.OUT)?
+    if o.collect != "" && std.sys.Fs.exists(o.collect)? {
+        let tar = wire.Order { command: ["tar", "-cf", "-", "-C", o.collect.clone(), "."], env: [], root: true, collect: "", save: false }
+        if run(conn, tar, wire.DATA)? != 0 { fail Failed {} }
+    }
+    if o.save { shell(SAVE)? }
+    code
+}
+
+/// The life of a job on a disk. Whatever goes wrong is told to the Mac, or else to the console.
+fn run_disk() needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.mem.Arena } {
+    let at: str = "mount the disk"
+    let why: str = ""
+    let entered = try enter_disk()
+    if entered is .Err(e) { std.sys.Stdio.eprintln("pulo_job: $at: errno ${e.code}"); return }
+    // Writing to something that has ended must be an error, not the end of us.
+    let _ = Lx.signal(13, 1)
+    try { prepare_disk(mut at)? } catch {
+        std.os.Errno { code } => { why = "$at: errno $code" }
+        std.Malformed { .. } => { why = "$at: not valid" }
+        std.sys.IoError { kind: _, path } => { why = "$at: could not use $path" }
+        Failed { .. } => { why = "$at: a command failed" }
+    }
+    let conn: i32 = -1
+    try {
+        at = "wait for the Mac"
+        let door = control_door()?
+        conn = Lx.accept(door, .None, .None)?
+        let _ = Lx.close(door)
+        if why == "" {
+            at = "read the order"
+            let order = read_order(conn)?
+            at = "run the command"
+            let code = obey(conn, order)?
+            say(conn, wire.EXIT, [0u8, 0, 0, code.to_u8()])?
+        }
+    } catch {
+        std.os.Errno { code } => { why = "$at: errno $code" }
+        std.Malformed { .. } => { why = "$at: not valid" }
+        std.sys.IoError { kind: _, path } => { why = "$at: could not use $path" }
+        Failed { .. } => { why = "$at: a command failed" }
+        wire.Bad { .. } => { why = "$at: not valid" }
+    }
+    if why != "" {
+        std.sys.Stdio.eprintln("pulo_job: $why")
+        if conn >= 0 { let _ = try say(conn, wire.FAILED, std.bytes.of_str(why).view_of()) }
+    }
+    // The Mac turns the power off once it has read the end.
+    if conn >= 0 {
+        let last: Vec<u8> = [0]
+        let _ = try Lx.read(conn, mut last)
+    }
+}

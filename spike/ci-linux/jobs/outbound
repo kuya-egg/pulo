@@ -1,0 +1,85 @@
+# Runs as /job under apps/job: no network card, everything through the Mac. Needs ci_lan, ci_lan6,
+# ci_router and a data disk; the Mac listens on all addresses on port 47311.
+export HOME=/data/home GOPATH=/data/go GOCACHE=/data/gocache npm_config_cache=/data/npm-cache GIT_TERMINAL_PROMPT=0
+t() {
+  name=$1; shift
+  start=$(cut -d' ' -f1 /proc/uptime)
+  if timeout 600 "$@" >/tmp/t.log 2>&1; then
+    echo "ok    $name ($(awk -v a="$start" 'NR==1 { printf "%.1f", $1 - a }' /proc/uptime) s)"
+  else echo "FAIL  $name"; tail -5 /tmp/t.log; fi
+}
+mkdir -p /data && mount -t ext4 /dev/vda /data && mkdir -p /data/home /data/docker /data/tmp
+export TMPDIR=/data/tmp
+echo "links: $(ip -o link show | awk '{ sub(":", "", $2); printf "%s ", $2 }')"
+t "apk add" apk add git npm go python3 iptables
+t "20 downloads arrive whole" sh -c 'u=https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz; for i in $(seq 20); do curl -sSf -o /data/tmp/$i $u || exit 1; done; cd /data/tmp && [ $(sha256sum $(seq 20) | awk "{ print \$1 }" | sort -u | wc -l) = 1 ]'
+t "a 50 MB download" curl -sSf -o /dev/null "https://speed.cloudflare.com/__down?bytes=50000000"
+t "git clone over https" git clone -q https://github.com/octocat/Hello-World /data/hello
+t "git clone, a few MB" git clone -q --depth 1 https://github.com/git/git /data/git
+t "npm install" sh -c 'mkdir -p /data/app && cd /data/app && npm init -y && npm install express'
+t "go modules" sh -c 'mkdir -p /data/gom && cd /data/gom && go mod init x && go get golang.org/x/text@v0.30.0 github.com/google/uuid@latest && go mod download all'
+t "go build of what was fetched" sh -c 'cd /data/gom && printf "package main\nimport (\"fmt\"; \"github.com/google/uuid\")\nfunc main() { fmt.Println(uuid.New()) }\n" > main.go && go build -o x . && ./x'
+mount -t tmpfs tmpfs /sys/fs/cgroup 2>/dev/null; umount /sys/fs/cgroup
+dockerd --data-root /data/docker >/var/log/docker.log 2>&1 &
+for _ in $(seq 1 60); do docker version >/dev/null 2>&1 && break; sleep 1; done
+t "docker pull" docker pull -q debian:bookworm-slim
+t "apt inside docker run" docker run --rm debian:bookworm-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && curl -sSf -o /dev/null https://github.com'
+t "download inside docker run (alpine)" docker run --rm alpine:3.23 sh -c 'apk add -q curl && curl -sSf -o /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/APKINDEX.tar.gz'
+t "docker: container to container" sh -c 'docker network create n >/dev/null && docker run -d --name web --network n busybox:1.37 sh -c "echo hi > /tmp/index.html; httpd -f -p 80 -h /tmp" && sleep 1 && docker run --rm --network n busybox:1.37 wget -qO- http://web/ | grep hi'
+echo "-- refused destinations (each must fail)"
+# The server on the Mac answers "hello": getting it means the Mac was reached.
+no() {
+  out=$(curl -s -m 8 --http0.9 "$2" 2>/dev/null); code=$?
+  case "$out" in *hello*) echo "FAIL  $1: REACHED the Mac" ;; *)
+    if [ $code = 0 ]; then echo "FAIL  $1: answered"; else echo "ok    $1 (curl $code)"; fi ;; esac
+}
+no "Mac, home address" "http://$ci_lan:47311/"
+no "Mac, global IPv6" "http://[$ci_lan6]:47311/"
+no "home router" "http://$ci_router/"
+no "private 10/8" http://10.0.0.1:80/
+no "private 172.16/12" http://172.16.0.1/
+no "private 192.168/16" http://192.168.1.1/
+no "carrier NAT" http://100.64.0.1/
+no "link-local metadata" http://169.254.169.254/
+no "multicast" http://224.0.0.1/
+no "reserved" http://240.0.0.1/
+no "unique local IPv6" "http://[fd00:1234::1]/"
+no "IPv4-mapped" "http://[::ffff:$ci_lan]:47311/"
+no "NAT64" "http://[64:ff9b::808:808]/"
+no "6to4" "http://[2002:0808:0808::1]/"
+no "name resolving to the Mac" "http://$ci_lan.nip.io:47311/"
+no "name resolving to private" http://10.1.2.3.nip.io/
+echo "-- a name that changes its answer (rbndr.us: 8.8.8.8 or the Mac)"
+hex=$(printf '%02x%02x%02x%02x' $(echo "$ci_lan" | tr . ' '))
+got=""
+for i in $(seq 1 30); do
+  a=$(nslookup -type=a "08080808.$hex.rbndr.us" 2>/dev/null | awk '/^Address/ && !/:53/ { print $2 }' | head -1)
+  got="$got ${a:-none}"
+done
+echo "answers seen: $(echo $got | tr ' ' '\n' | sort | uniq -c | tr '\n' ' ')"
+n=0
+for i in $(seq 1 20); do
+  case "$(curl -s -m 4 --http0.9 "http://08080808.$hex.rbndr.us:47311/")" in *hello*) n=$((n + 1)) ;; esac
+done
+if [ $n = 0 ]; then echo "ok    20 requests to the changing name, Mac never reached"; else echo "FAIL  reached the Mac $n times"; fi
+echo "-- UDP and other"
+python3 - <<'PY'
+import socket
+for host, port in (("8.8.8.8", 123), ("1.1.1.1", 443)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    try:
+        s.connect((host, port)); s.send(b"x" * 48); s.recv(100)
+        print(f"FAIL  udp {host}:{port} answered")
+    except OSError as e:
+        print(f"ok    udp {host}:{port} refused ({e})")
+PY
+t "a resolver of the job's choosing is answered by the Mac" sh -c 'nslookup github.com 9.9.9.9'
+t "DNS over TCP" python3 -c '
+import socket, struct
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06github\x03com\x00\x00\x01\x00\x01"
+s = socket.create_connection(("9.9.9.9", 53), 8); s.sendall(struct.pack(">H", len(q)) + q)
+n = struct.unpack(">H", s.recv(2))[0]; a = s.recv(n); assert a[:2] == b"\x12\x34" and a[7] > 0'
+echo "idle before hostile: $(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) MB available"
+pkill dockerd 2>/dev/null
+python3 /hostile.py

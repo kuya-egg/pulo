@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeats the CI-job VM experiments: run [boot|check|rosetta|net|k3s|docker ...].
+"""Repeats the CI-job VM experiments: run [boot|check|rosetta|net|k3s|docker|outbound|speed|vsock-limit ...].
 
 Needs spike/ci-linux/kernel.sh, guest/kernel/build.sh, tools/empty-disk.sh and
 tools/guest-toolchain.sh first. Downloads go to ~/.cache/pulo/ci-linux/. Uses no PULO_HOME and no
@@ -74,10 +74,10 @@ def cpio(out, entries):
     one("TRAILER!!!", 0, b"", 0)
 
 
-def initramfs(work, job, extra=()):
-    """Alpine's arm64 userland, our init, one job, and whatever `extra` adds."""
+def initramfs(work, job, extra=(), layers=None, init=None):
+    """Alpine's arm64 userland (or `layers`), our init (or `init`), one job, and whatever `extra` adds."""
     files = {}
-    for layer in image("alpine", "arm64"):
+    for layer in layers or image("alpine", "arm64"):
         with tarfile.open(layer) as tar:
             for m in tar:
                 name = m.name.removeprefix("./").rstrip("/")
@@ -89,7 +89,7 @@ def initramfs(work, job, extra=()):
                     files[name] = (0o120777, m.linkname.encode())
                 elif m.isreg() or m.islnk():
                     files[name] = (0o100000 | m.mode, tar.extractfile(m).read())
-    files["init"] = (0o100755, (HERE / "jobs/init").read_bytes())
+    files["init"] = (0o100755, init or (HERE / "jobs/init").read_bytes())
     files["job"] = (0o100644, (HERE / "jobs" / job).read_bytes())
     files["lib.sh"] = (0o100644, (HERE / "jobs/lib.sh").read_bytes())
     files.setdefault("boot", (0o040755, b""))
@@ -98,9 +98,21 @@ def initramfs(work, job, extra=()):
         for i in range(1, len(parts)):
             files.setdefault("/".join(parts[:i]), (0o040755, b""))
         files[name] = (0o100755, data)
-    path = work / f"{job}.cpio"
+    path = work / f"{job}{'-job' if init else ''}.cpio"
     with open(path, "wb") as f:
         cpio(f, files)
+    return path
+
+
+def job_rootfs():
+    """Alpine with what apps/job needs (nft) and curl, made once by Docker."""
+    path = DOWNLOADS / "job-rootfs.tar"
+    if not path.exists():
+        part = path.with_name(path.name + ".part")
+        with open(part, "wb") as f:
+            subprocess.run(["docker", "run", "--rm", "--platform", "linux/arm64", "alpine:3.23", "sh", "-ec",
+                            "apk add -q nftables curl >&2; cd /; tar -c bin etc lib sbin usr var"], stdout=f, check=True)
+        part.rename(path)
     return path
 
 
@@ -114,6 +126,14 @@ def bundle(work):
                     tar.add(layer, f"{name}-{arch}/{i}")
     os.truncate(path, -(-path.stat().st_size // 512) * 512)
     return path
+
+
+def build_init(work):
+    toolchain = subprocess.run(["tools/guest-toolchain.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    subprocess.run(["sh", "-ec", f"{toolchain}\nblood build pulo_job.main --release "
+                    f"--target aarch64-unknown-linux-musl -o {work}/pulo_job"], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    return (work / "pulo_job").read_bytes()
 
 
 def build_host(work):
@@ -298,16 +318,111 @@ def run_k3s(work, host):
                                    (f"boot/config-{version}", (CACHE / "ci-linux/kernel/full.config").read_bytes())])
 
 
-def docker(work, host):
+def docker_programs():
     tgz = fetch(f"https://download.docker.com/linux/static/stable/aarch64/docker-{DOCKER}.tgz", f"docker-{DOCKER}.tgz",
                 sha256="99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f")
     with tarfile.open(tgz) as tar:
-        extra = [(f"usr/local/bin/{m.name.split('/')[1]}", tar.extractfile(m).read()) for m in tar if m.isreg()]
-    engine_job(work, host, "docker", extra)
+        return [(f"usr/local/bin/{m.name.split('/')[1]}", tar.extractfile(m).read()) for m in tar if m.isreg()]
+
+
+def docker(work, host):
+    engine_job(work, host, "docker", docker_programs())
+
+
+def mac_addresses():
+    def output(*command):
+        return subprocess.run(command, capture_output=True, text=True).stdout
+    route = output("route", "-n", "get", "default")
+    router, card = re.search(r"gateway: (\S+)", route)[1], re.search(r"interface: (\S+)", route)[1]
+    lan = output("ipconfig", "getifaddr", card).strip()
+    six = re.findall(r"inet6 ([23][0-9a-f:]+) ", output("ifconfig", card))
+    return f"ci_lan={lan} ci_router={router} ci_lan6={six[0] if six else '2001:db8::1'}"
+
+
+def footprint(vm):
+    def on_line(line):
+        if line == "##flooded":
+            pid = str(vm[0].p.pid)
+            out = subprocess.run(["footprint", "-p", pid], capture_output=True, text=True).stdout
+            sockets = subprocess.run(["lsof", "-nP", "-a", "-p", pid, "-i"], capture_output=True, text=True).stdout
+            print("    ci_host on the Mac with the flood open:",
+                  next((l.split("Footprint:")[1].strip() for l in out.splitlines() if "Footprint:" in l), "?"),
+                  f"and {sockets.count('TCP')} internet sockets")
+    return on_line
+
+
+def outbound(work, host):
+    """apps/job with no network card: tools, refusals, and a hostile job."""
+    extra = docker_programs() + [("hostile.py", (HERE / "jobs/hostile.py").read_bytes())]
+    ramfs = initramfs(work, "outbound", extra, layers=[job_rootfs()], init=build_init(work))
+    server = [serve(socket.AF_INET, "0.0.0.0", 47311), serve(socket.AF_INET6, "::", 47311)]
+    vm = []
+    try:
+        vm.append(VM(host, KERNEL, ramfs, "--outbound", "--disk", disk(work, "outbound.disk"), "--memory", "4096",
+                     words=mac_addresses(), seconds=1500, on_line=footprint(vm)))
+        err = vm[0].finish()
+    finally:
+        for s in server:
+            s.close()
+    fails = sum(line.startswith("FAIL") for line in vm[0].lines)
+    print(f"    {fails} FAIL lines; the Mac refused {err.count('outbound: refused')} connections")
+
+
+def vsock_limit(work, host):
+    """macOS's process for a VM crashes with about 250 vsock connections open: with which kind?"""
+    reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+    ramfs = initramfs(work, "vsock-limit", [("vsock.py", (HERE / "jobs/vsock.py").read_bytes())],
+                      layers=[job_rootfs()], init=build_init(work))
+    for mode in ("hold", "half", "closed"):
+        before = set(reports.glob("com.apple.Virtualization.VirtualMachine*"))
+        vm = VM(host, KERNEL, ramfs, "--outbound", "--hold", "400", "--memory", "1024",
+                words=f"ci_mode={mode}", seconds=40, quiet=True)
+        err = vm.p.stderr.read()
+        vm.p.wait()
+        vm.reader.join()
+        time.sleep(5)  # the crash report takes a moment
+        crashes = set(reports.glob("com.apple.Virtualization.VirtualMachine*")) - before
+        beats = [int(n) for l in vm.lines for n in re.findall(r"^beat (\d+)", l)]
+        held = re.findall(r"host: holding (\d+)", err)
+        alive = any(l.startswith("##alive") for l in vm.lines)
+        print(f"    {mode:7} {'alive' if alive else 'STOPPED ANSWERING'}: guest accepted {beats[-1] if beats else 0} "
+              f"at its last word, host holds {held[-1] if held else 0}, crash reports of macOS's VM process: {len(crashes)}")
+
+
+def speed(work, host):
+    """The same downloads through a NAT card and through the Mac."""
+    ramfs = {"nat": initramfs(work, "speed", layers=[job_rootfs()]),
+             "outbound": initramfs(work, "speed", layers=[job_rootfs()], init=build_init(work))}
+    times = {}
+    for _ in range(2):  # alternating, so both see the same internet
+        for way in ramfs:
+            vm = VM(host, KERNEL, ramfs[way], f"--{way}", "--memory", "4096", seconds=600, quiet=True)
+            vm.finish()
+            for line in vm.lines:
+                if line.startswith("speed "):
+                    words = line.split()
+                    if words[1] == "request":
+                        times.setdefault((way, "request: name, connect, total (s)"), []).append([float(x) for x in words[2:]])
+                    else:
+                        key, value = line[6:].split(": ")
+                        times.setdefault((way, key), []).append(float(value.split()[0]))
+                elif line.startswith("FAIL") or "curl:" in line:
+                    print("   ", way, line)
+    print(f"    load average of the Mac: {os.getloadavg()[0]:.0f}")
+    for (way, key), values in sorted(times.items(), key=lambda x: x[0][1]):
+        if isinstance(values[0], list):
+            value = " ".join(f"{statistics.median(v):.3f}" for v in zip(*values))
+        elif key.startswith("one"):
+            value = f"{statistics.median(values) / 1e6:.1f} MB/s (min {min(values) / 1e6:.1f}, max {max(values) / 1e6:.1f})"
+        else:
+            value = f"{statistics.median(values):.2f} s (min {min(values):.2f}, max {max(values):.2f})"
+        print(f"    {way:9} {key:34} {value}")
 
 
 def main():
-    all_jobs = {"boot": boot, "check": check, "rosetta": rosetta, "net": net, "k3s": run_k3s, "docker": docker}
+    all_jobs = {"boot": boot, "check": check, "rosetta": rosetta, "net": net, "k3s": run_k3s, "docker": docker,
+                "outbound": outbound, "speed": speed,
+                "vsock-limit": vsock_limit}
     jobs = sys.argv[1:] or list(all_jobs)
     if not set(jobs) <= set(all_jobs):
         sys.exit(__doc__)

@@ -1,0 +1,58 @@
+/// The C library calls this needs.
+namespace outbound
+
+const EINPROGRESS: i32 = 36
+const EAGAIN: i32 = 35
+
+/// The C library's `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct PollFd { pub fd: i32, pub events: i16, pub revents: i16 }
+
+/// macOS `struct ifaddrs`, as far as we read it.
+@repr(C) @derive(Copy)
+priv struct IfAddr { next: u64, name: u64, flags: u64, address: u64, netmask: u64 }
+
+/// macOS `struct rlimit`.
+@repr(C) @derive(Copy)
+priv struct Limit { now: u64, most: u64 }
+
+pub extern service Posix {
+    fn close(fd: i32) -> i32 = "close"
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn freeifaddrs(list: u64) = "freeifaddrs"
+    fn getrlimit(what: i32, @ptr mut limit: [Limit]) -> i32 = "getrlimit"
+    fn getifaddrs(@ptr mut list: [u64]) -> i32 fails { std.os.Errno } = "getifaddrs"
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn inet_pton(family: i32, text: std.ffi.CStr, @ptr mut out: [u8]) -> i32 = "inet_pton"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn setrlimit(what: i32, @ptr limit: [Limit]) -> i32 = "setrlimit"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+/// Writing to a socket whose other end is gone must be an error, not the end of the program.
+fn no_sigpipe(fd: i32) needs { Posix } {
+    let on: Vec<i32> = [1]
+    let _ = Posix.setsockopt(fd, 0xFFFF, 0x1022, on, 4) catch { std.os.Errno { .. } => 0i32 } // SO_NOSIGPIPE
+}
+
+fn nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    match try std.os.fcntl_nonblocking(fd, true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Every connection takes two descriptors, and macOS gives a program 256. Running out breaks more
+/// than the connection: the framework can't hand over the VM's sockets, and the VM stops answering.
+fn allow_descriptors() needs { Posix } {
+    let limit: Vec<Limit> = [Limit { now: 0, most: 0 }]
+    if Posix.getrlimit(8, mut limit) != 0 { return } // RLIMIT_NOFILE
+    let most = limit[0].most
+    let want = std.num.min(most, 4096u64)
+    if limit[0].now >= want { return }
+    limit[0] = Limit { now: want, most: most }
+    let _ = Posix.setrlimit(8, limit)
+}

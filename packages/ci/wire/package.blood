@@ -1,0 +1,5 @@
+/// What the Mac and a job's VM say to each other about the one command the job runs.
+Package {
+    name: "wire"
+    caps: []
+}

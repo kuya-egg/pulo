@@ -1,0 +1,143 @@
+/// Which addresses a job may reach. Addresses are 4 or 16 bytes, in network order.
+///
+/// IPv4: everything except the ranges below. IPv6: only global unicast (2000::/3), less the ranges
+/// below, so IPv4-mapped, NAT64, loopback, link-local, unique-local and multicast are all refused.
+/// On top of both: every network the Mac itself is on, which includes its own addresses and, where
+/// the home network has public IPv6 addresses, the devices next to it.
+namespace outbound
+
+/// A range of addresses: the first `bits` of `address`.
+pub struct Range { pub address: Vec<u8>, pub bits: u32 }
+
+fn v4(a: u8, b: u8, c: u8, bits: u32) -> Range { Range { address: [a, b, c, 0], bits: bits } }
+
+fn v6(a: u8, b: u8, c: u8, d: u8, bits: u32) -> Range {
+    let address: Vec<u8> = Vec.filled<u8>(16, 0)
+    address[0] = a
+    address[1] = b
+    address[2] = c
+    address[3] = d
+    Range { address: address, bits: bits }
+}
+
+fn special() -> Vec<Range> {
+    [
+        v4(0, 0, 0, 8)          // this network
+        v4(10, 0, 0, 8)         // private
+        v4(100, 64, 0, 10)      // carrier NAT, and Tailscale
+        v4(127, 0, 0, 8)        // loopback
+        v4(169, 254, 0, 16)     // link-local
+        v4(172, 16, 0, 12)      // private
+        v4(192, 0, 0, 24)       // protocol assignments
+        v4(192, 0, 2, 24)       // documentation
+        v4(192, 88, 99, 24)     // 6to4 relays
+        v4(192, 168, 0, 16)     // private
+        v4(198, 18, 0, 15)      // benchmarking
+        v4(198, 51, 100, 24)    // documentation
+        v4(203, 0, 113, 24)     // documentation
+        v4(224, 0, 0, 4)        // multicast
+        v4(240, 0, 0, 4)        // reserved, and broadcast
+        v6(0x20, 0x01, 0, 0, 23)        // protocol assignments, Teredo among them
+        v6(0x20, 0x01, 0x0d, 0xb8, 32)  // documentation
+        v6(0x20, 0x02, 0, 0, 16)        // 6to4: an IPv4 address in disguise
+        v6(0x3f, 0xff, 0, 0, 20)        // documentation
+    ]
+}
+
+fn within(address: [u8], r: Range) -> bool {
+    if address.len() != r.address.len() { return false }
+    let bits = r.bits.to_u64()
+    for i in 0..address.len() {
+        if bits <= i * 8 { return true }
+        let used = std.num.min(bits - i * 8, 8u64)
+        let shift: u64 = 8 - used
+        if (address[i].to_u64() >> shift) != (r.address[i].to_u64() >> shift) { return false }
+    }
+    true
+}
+
+/// Whether a job may not connect to `address`, on a Mac that is on the networks `here`.
+pub fn refused(address: [u8], here: Vec<Range>) -> bool {
+    if address.len() == 16 { if (address[0].to_u64() >> 5u64) != 1 { return true } }
+    else if address.len() != 4 { return true }
+    for r in special() { if within(address, r) { return true } }
+    for r in here { if within(address, r) { return true } }
+    false
+}
+
+/// The address in a `struct sockaddr` at `at`, empty when it is neither IPv4 nor IPv6. macOS cuts
+/// netmasks short (`sa_len`), and the missing bytes are zero.
+fn address_at(at: u64, family: u8) -> Vec<u8> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let len = std.ffi.Ptr.read(p).to_u64()
+    let (from, size) = if family == 2 { (4u64, 4u64) } else if family == 30 { (8u64, 16u64) } else { (0u64, 0u64) }
+    let out: Vec<u8> = Vec.filled<u8>(size, 0)
+    for i in 0..size { if from + i < len { out[i] = std.ffi.Ptr.read(std.ffi.Ptr.add(p, from + i)) } }
+    out
+}
+
+fn ones(mask: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in mask {
+        let v = b
+        while v & 128 != 0 { n += 1; v = ((v.to_u64() * 2) % 256).to_u8() }
+        if b != 255 { break }
+    }
+    n
+}
+
+/// Every network this Mac is on now, one per address of each interface. Fails rather than guess.
+pub fn here() -> Vec<Range> needs { Posix, std.Unsafe } fails { std.os.Errno } {
+    let list: Vec<u64> = [0]
+    let _ = Posix.getifaddrs(mut list)?
+    defer Posix.freeifaddrs(list[0])
+    let found: Vec<Range> = []
+    let at = list[0]
+    while at != 0 {
+        let entry = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<IfAddr>(at))
+        at = entry.next
+        if entry.address == 0 { continue }
+        let family = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<u8>(entry.address + 1))
+        let address = address_at(entry.address, family)
+        if address.is_empty() { continue }
+        let bits: u32 = if entry.netmask == 0 { 0 } else { ones(address_at(entry.netmask, family).view_of()) }
+        // A mask of nothing would refuse the whole internet; then only the address itself.
+        if bits == 0 { bits = (address.len() * 8).to_u32() }
+        found.push(Range { address: move address, bits: bits })
+    }
+    found
+}
+
+/// 16 bytes: `head`, zeros, and a last byte of 1.
+fn long(head: [u8]) -> Vec<u8> {
+    let a: Vec<u8> = Vec.filled<u8>(16, 0)
+    for i in 0..head.len() { a[i] = head[i] }
+    a[15] = 1
+    a
+}
+
+test "private, local and disguised addresses are refused" {
+    let lan: Vec<Range> = [Range { address: [203, 0, 114, 7], bits: 24 }, v6(0x2a, 0x01, 0x4f, 0x8, 64)]
+    for a in [[0u8, 0, 0, 0], [10, 1, 2, 3], [100, 64, 0, 1], [100, 127, 255, 255], [127, 0, 0, 1], [169, 254, 169, 254], [172, 16, 0, 1], [172, 31, 255, 255], [192, 168, 1, 1], [198, 19, 0, 1], [224, 0, 0, 1], [240, 0, 0, 1], [255, 255, 255, 255], [203, 0, 114, 200]] {
+        assert refused(a, lan)
+    }
+    for a in [[1u8, 1, 1, 1], [8, 8, 8, 8], [100, 63, 0, 1], [100, 128, 0, 1], [172, 15, 0, 1], [172, 32, 0, 1], [140, 82, 121, 4]] {
+        assert !refused(a, lan)
+    }
+    assert refused(long(b""), lan) // ::1
+    assert refused(Vec.filled<u8>(16, 0).view_of(), lan) // ::
+    for head in [[0xfeu8, 0x80], [0xfc, 0], [0xfd, 0x07], [0xff, 0x02], [0x20, 0x02], [0x20, 0x01]] { assert refused(long(head), lan) }
+    assert refused(long([0u8, 0x64, 0xff, 0x9b]), lan) // NAT64
+    assert refused(long([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8]), lan) // IPv4-mapped
+    assert refused(long([0x2au8, 0x01, 0x4f, 0x8]), lan) // the Mac's own network
+    assert !refused(long([0x26u8, 0x06, 0x47, 0x00]), lan)
+    assert refused(b"", lan)
+}
+
+test "the Mac's own addresses are among its networks" {
+    provide { Posix, std.Unsafe } {
+        let networks = here()?
+        assert refused([127, 0, 0, 1], networks)
+        assert networks.any { r => r.address.len() == 4 && r.address[0] == 127 }
+    }
+}

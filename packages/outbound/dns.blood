@@ -1,0 +1,237 @@
+/// Names are asked of the Mac's own resolvers. The job's query goes on as it is, once it has been
+/// checked to be one plain question. Answers with addresses are kept for as long as they say, a minute
+/// at most, and written anew with only the addresses the job may connect to; others go back untouched.
+/// An answer is only information: what a job may connect to is decided when it connects, on the
+/// address itself.
+namespace outbound
+
+/// The question of a query: where it ends, and what kind of record it asks for.
+@derive(Copy)
+struct Question { end: u64, kind: u16 }
+
+/// `.None` unless `q` is a standard query with exactly one question and no answers.
+fn question(q: [u8]) -> Option<Question> {
+    if q.len() < 17 || q.len() > 4096 { return .None }
+    // Not a response, opcode 0; one question, no answer or authority records, at most one extra (EDNS).
+    if q[2].to_u64() >> 3u64 != 0 || q[4] != 0 || q[5] != 1 || q[6] != 0 || q[7] != 0 || q[8] != 0 || q[9] != 0 || q[10] != 0 || q[11] > 1 {
+        return .None
+    }
+    let at: u64 = 12
+    while true {
+        if at >= q.len() || at > 267 { return .None }
+        let label = q[at].to_u64()
+        at += 1
+        if label == 0 { break }
+        if label > 63 { return .None }
+        at += label
+    }
+    if at + 4 > q.len() || q[at + 2] != 0 || q[at + 3] != 1 { return .None }
+    .Some(Question { end: at + 4, kind: q[at].to_u16() * 256 + q[at + 1].to_u16() })
+}
+
+const KEPT: u64 = 256
+const TTL_MOST: u32 = 60
+const ADDRESSES_MOST: u64 = 32
+
+/// An answer we have: the question (name in lower case, type, class), the addresses, until when.
+struct Answer { key: Vec<u8>, addresses: Vec<Vec<u8>>, until: u64 }
+
+/// The last answers; the oldest goes when a new one needs room.
+struct Cache { answers: Vec<Answer>, next: u64 }
+
+fn Cache.new() -> Cache { Cache { answers: [], next: 0 } }
+
+fn key_of(q: [u8], asked: Question) -> Vec<u8> {
+    let key: Vec<u8> = []
+    for b in q[12..asked.end] { key.push(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    key
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn Cache.find(c: Cache, key: [u8], now: u64) -> Option<u64> {
+    for i in 0..c.answers.len() {
+        if c.answers[i].until > now && same(c.answers[i].key.view_of(), key) { return .Some(i) }
+    }
+    .None
+}
+
+fn Cache.keep(mut c: Cache, move answer: Answer) {
+    if c.answers.len() < KEPT { c.answers.push(move answer); return }
+    c.answers[c.next % KEPT] = move answer
+    c.next += 1
+}
+
+/// The addresses in a reply to the question `key`, and how long they hold. `.None` for a reply that
+/// is to be passed on as it is: an error, a cut one, one with no addresses, or one we can't read.
+struct Records { addresses: Vec<Vec<u8>>, ttl: u32 }
+
+fn records(reply: [u8], key: [u8], asked: Question) -> Option<Records> {
+    if reply.len() < asked.end || (asked.kind != 1 && asked.kind != 28) { return .None }
+    // A response, not cut short, no error, one question, and it is ours.
+    if reply[2].to_u64() >> 7u64 != 1 || reply[2].to_u64() & 2 != 0 || reply[3].to_u64() & 15 != 0 || reply[4] != 0 || reply[5] != 1 {
+        return .None
+    }
+    for i in 0..key.len() {
+        let b = reply[12 + i]
+        if key[i] != (if b >= 65 && b <= 90 { b + 32 } else { b }) { return .None }
+    }
+    let count = reply[6].to_u64() * 256 + reply[7].to_u64()
+    let size: u64 = if asked.kind == 1 { 4 } else { 16 }
+    let at = asked.end
+    let found: Vec<Vec<u8>> = []
+    let ttl = TTL_MOST
+    let n: u64 = 0
+    while n < count {
+        // Over the owner's name: labels, ended by nothing or by a pointer.
+        while true {
+            if at >= reply.len() { return .None }
+            let label = reply[at].to_u64()
+            if label >= 192 { at += 2; break }
+            at += 1
+            if label == 0 { break }
+            if label > 63 { return .None }
+            at += label
+        }
+        if at + 10 > reply.len() { return .None }
+        let kind = reply[at].to_u16() * 256 + reply[at + 1].to_u16()
+        let holds = reply[at + 4].to_u32() * 16777216 + reply[at + 5].to_u32() * 65536 + reply[at + 6].to_u32() * 256 + reply[at + 7].to_u32()
+        let length = reply[at + 8].to_u64() * 256 + reply[at + 9].to_u64()
+        at += 10
+        if at + length > reply.len() { return .None }
+        ttl = std.num.min(ttl, holds)
+        if kind == asked.kind && length == size && found.len() < ADDRESSES_MOST {
+            let address: Vec<u8> = []
+            for b in reply[at..at + length] { address.push(b) }
+            found.push(move address)
+        }
+        at += length
+        n += 1
+    }
+    if found.is_empty() { return .None }
+    .Some(Records { addresses: found, ttl: ttl })
+}
+
+/// An answer of our own to `q`, with its length first: these addresses, holding `ttl` seconds.
+fn reply_with(q: [u8], asked: Question, addresses: Vec<Vec<u8>>, ttl: u32) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    let length = asked.end
+    for x in addresses { length += 12 + x.len() }
+    a.push_u16_be(length.to_u16())
+    a.push_bytes(q[0..2])
+    a.push_byte(0x81)
+    a.push_byte(0x80)
+    a.push_u16_be(1)
+    a.push_u16_be(addresses.len().to_u16())
+    a.push_u32_be(0)
+    a.push_bytes(q[12..asked.end])
+    for x in addresses {
+        a.push_u16_be(0xC00C) // the name in the question
+        a.push_u16_be(asked.kind)
+        a.push_u16_be(1)
+        a.push_u32_be(ttl)
+        a.push_u16_be(x.len().to_u16())
+        a.push_bytes(x.view_of())
+    }
+    a
+}
+
+/// "There is no such record": the query back, marked as an answer with nothing in it.
+fn nothing(q: [u8], asked: Question) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u16_be(asked.end.to_u16())
+    a.push_bytes(q[0..2])
+    a.push_byte(0x81) // a response; recursion was wanted
+    a.push_byte(0x80) // and is available
+    a.push_u16_be(1)
+    a.push_u16_be(0)
+    a.push_u32_be(0)
+    a.push_bytes(q[12..asked.end])
+    a
+}
+
+/// A `struct sockaddr_in` or `sockaddr_in6` for a 4 or 16 byte address.
+fn socket_address(address: [u8], port: u16) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    let v6 = address.len() == 16
+    a.push_byte(if v6 { 28 } else { 16 })
+    a.push_byte(if v6 { 30 } else { 2 })
+    a.push_u16_be(port)
+    if v6 { a.push_u32_le(0) }
+    a.push_bytes(address)
+    if v6 { a.push_u32_le(0) } else { a.push_u64_le(0) }
+    a
+}
+
+/// The addresses of the `nameserver` lines of a resolv.conf.
+fn resolvers(text: str) -> Vec<Vec<u8>> needs { Posix } {
+    let found: Vec<Vec<u8>> = []
+    for line in text.lines() {
+        if !line.starts_with("nameserver ") { continue }
+        let name = line[11..line.len()].trim()
+        provide { std.mem.Arena } {
+            let c = try std.ffi.CStr.from_str(name)
+            if c is .Ok(c) {
+                let four: Vec<u8> = Vec.filled<u8>(4, 0)
+                let six: Vec<u8> = Vec.filled<u8>(16, 0)
+                if Posix.inet_pton(2, c, mut four) == 1 { found.push(move four) }
+                else if Posix.inet_pton(30, c, mut six) == 1 { found.push(move six) }
+            }
+        }
+    }
+    found
+}
+
+test "only a plain question goes to the resolver" {
+    let q = std.bytes.Bytes.new()
+    q.push_bytes([0u8, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 0, 0, 28, 0, 1])
+    let asked = question(q.view_of())
+    assert asked is .Some(x) && x.kind == 28 && x.end == 19
+    let a = nothing(q.view_of(), Question { end: 19, kind: 28 })
+    assert a.len() == 21 && a.view_of()[1] == 19 && a.view_of()[4] == 0x81 && a.view_of()[9] == 0
+    for at in [2u64, 5, 7, 9, 11] {
+        let bad = std.bytes.of_str("")
+        bad.clear()
+        for b in q.view_of() { bad.push(b) }
+        bad[at] = if at == 2 { 0x81 } else { 2 }
+        assert question(bad.view_of()).is_none()
+    }
+    assert question(q.view_of()[0..18]).is_none()
+}
+
+test "addresses are laid out as macOS expects" {
+    let a = socket_address([1, 2, 3, 4], 443)
+    assert a.len() == 16 && a.view_of()[0] == 16 && a.view_of()[2] == 1 && a.view_of()[3] == 187 && a.view_of()[7] == 4
+    assert socket_address(Vec.filled<u8>(16, 0).view_of(), 53).len() == 28
+}
+
+test "answers are read, kept and written anew" {
+    let q = std.bytes.Bytes.new()
+    q.push_bytes([0u8, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 65, 0, 0, 1, 0, 1])
+    let asked = Question { end: 19, kind: 1 }
+    let key = key_of(q.view_of(), asked)
+    assert key[1] == 97
+    // A CNAME (ttl 300) and two addresses (ttl 30), with names as pointers.
+    let r = std.bytes.Bytes.new()
+    r.push_bytes([0u8, 9, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0, 1, 97, 0, 0, 1, 0, 1])
+    r.push_bytes([0xC0u8, 12, 0, 5, 0, 1, 0, 0, 1, 44, 0, 3, 1, 98, 0])
+    r.push_bytes([0xC0u8, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 1, 1, 1])
+    r.push_bytes([0xC0u8, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 0, 0, 1])
+    let .Some(found) = records(r.view_of(), key.view_of(), asked) else { assert false; return }
+    assert found.ttl == 30 && found.addresses.len() == 2
+    let a = reply_with(q.view_of(), asked, found.addresses, 30)
+    assert a.len() == 2 + 19 + 2 * 16 && a.view_of()[9] == 2 && a.view_of()[3] == 9
+    for cut in 0..r.len() { let _ = records(r.view_of()[0..cut], key.view_of(), asked) }
+    assert records(r.view_of()[0..r.len() - 1], key.view_of(), asked).is_none()
+    let other: Vec<u8> = [1, 99, 0, 0, 1, 0, 1]
+    assert records(r.view_of(), other.view_of(), asked).is_none()
+    let c = Cache.new()
+    Cache.keep(mut c, Answer { key: key_of(q.view_of(), asked), addresses: [], until: 10 })
+    assert Cache.find(c, key.view_of(), 9).is_some() && Cache.find(c, key.view_of(), 10).is_none()
+    for i in 0..600u64 { Cache.keep(mut c, Answer { key: [(i % 250).to_u8()], addresses: [], until: 20 }) }
+    assert c.answers.len() == KEPT
+}

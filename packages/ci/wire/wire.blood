@@ -1,0 +1,140 @@
+/// The Mac connects to the VM's vsock `PORT` and writes the order: its length (4 bytes, big-endian),
+/// then JSON. The VM answers in frames: a kind, a length (4 bytes, big-endian), that many bytes.
+/// `OUT` and `ERR` are the command's output as it comes, the first an empty `OUT` once it has started;
+/// then, when asked to collect a folder, `DATA` is a tar of it. One `EXIT` (the code, 4 bytes) or
+/// `FAILED` (why the command couldn't be run) ends it. The job is root in its VM, so the Mac takes
+/// every byte as hostile: a frame longer than `MOST` or of no known kind ends the job.
+namespace wire
+
+pub const PORT: u32 = 1031
+pub const OUT: u8 = 1
+pub const ERR: u8 = 2
+pub const EXIT: u8 = 3
+pub const FAILED: u8 = 4
+pub const DATA: u8 = 5
+pub const MOST: u64 = 65536
+pub const ORDER_MOST: u64 = 1048576
+
+@derive(std.Json)
+pub struct Order {
+    pub command: Vec<str>
+    /// `NAME=value`, on top of `PATH`, `HOME` and `USER`.
+    pub env: Vec<str>
+    /// Run as root rather than as the user `runner`.
+    pub root: bool
+    /// A folder to send back as a tar once the command has ended; empty for none.
+    pub collect: str
+    /// Stop Docker and write everything to the disk before saying the command has ended: the disk is
+    /// going to be kept.
+    pub save: bool
+}
+
+pub struct Frame { pub kind: u8, pub data: Vec<u8> }
+
+pub struct Bad {}
+
+fn length(b: [u8]) -> u64 { b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64() }
+
+pub fn order_message(o: Order) -> std.bytes.Bytes {
+    let json = std.json.encode(o)
+    let m = std.bytes.Bytes.new()
+    m.push_u32_be(json.len().to_u32())
+    m.push_str(json)
+    m
+}
+
+/// How long the order is that follows these 4 bytes.
+pub fn order_length(head: [u8]) -> u64 fails { Bad } {
+    let n = length(head)
+    if n == 0 || n > ORDER_MOST { fail Bad {} }
+    n
+}
+
+pub fn order(json: [u8]) -> Order fails { Bad } {
+    let text = std.text.from_utf8_slice(json) catch { std.Malformed { .. } => { fail Bad {} } }
+    let o = std.json.decode<Order>(text) catch { std.json.Bad { .. } => { fail Bad {} } }
+    if o.command.is_empty() { fail Bad {} }
+    o
+}
+
+pub fn frame(kind: u8, data: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(kind)
+    m.push_u32_be(data.len().to_u32())
+    m.push_bytes(data)
+    m
+}
+
+pub fn exit_code(data: [u8]) -> u32 fails { Bad } {
+    if data.len() != 4 { fail Bad {} }
+    length(data).to_u32()
+}
+
+/// Puts frames together from the bytes as they arrive. Holds at most one frame and one read.
+pub struct Reader { priv buf: Vec<u8>, priv at: u64 }
+
+pub fn Reader.new() -> Reader { Reader { buf: [], at: 0 } }
+
+pub fn Reader.push(mut r: Reader, bytes: [u8]) {
+    if r.at > 0 {
+        let rest: Vec<u8> = []
+        for b in r.buf.view_of()[r.at..r.buf.len()] { rest.push(b) }
+        r.buf = rest
+        r.at = 0
+    }
+    for b in bytes { r.buf.push(b) }
+}
+
+/// The next whole frame, or `.None` until more arrives.
+pub fn Reader.next(mut r: Reader) -> Option<Frame> fails { Bad } {
+    let have = r.buf.len() - r.at
+    if have < 5 { return .None }
+    let kind = r.buf[r.at]
+    let n = length(r.buf.view_of()[r.at + 1..r.at + 5])
+    if kind < OUT || kind > DATA || n > MOST { fail Bad {} }
+    if have < 5 + n { return .None }
+    let data: Vec<u8> = []
+    for b in r.buf.view_of()[r.at + 5..r.at + 5 + n] { data.push(b) }
+    r.at += 5 + n
+    .Some(Frame { kind: kind, data: data })
+}
+
+test "an order arrives as it was sent" {
+    let sent = Order { command: ["/bin/echo", "a \"b\"\n"], env: ["A=1"], root: true, collect: "/a", save: true }
+    let m = order_message(sent)
+    assert order_length(m.view_of()[0..4])? == m.len() - 4
+    let got = order(m.view_of()[4..m.len()])?
+    assert got.command.len() == 2 && got.command[1] == "a \"b\"\n" && got.env[0] == "A=1" && got.root && got.collect == "/a" && got.save
+}
+
+test "frames are put together from any pieces" {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(frame(OUT, b"hello").view_of())
+    all.push_bytes(frame(ERR, b"").view_of())
+    all.push_bytes(frame(EXIT, [0u8, 0, 0, 7]).view_of())
+    let r = Reader.new()
+    let kinds: Vec<u8> = []
+    let code: u32 = 0
+    for b in all.view_of() {
+        Reader.push(mut r, [b])
+        while true {
+            let .Some(f) = Reader.next(mut r)? else { break }
+            kinds.push(f.kind)
+            if f.kind == OUT { assert f.data.len() == 5 }
+            if f.kind == EXIT { code = exit_code(f.data.view_of())? }
+        }
+    }
+    assert kinds.len() == 3 && kinds[0] == OUT && kinds[1] == ERR && code == 7
+}
+
+test "what a hostile job writes is refused" {
+    for bad in [[6u8, 0, 0, 0, 0], [0u8, 0, 0, 0, 0], [1u8, 0, 1, 0, 1], [1u8, 255, 255, 255, 255]] {
+        let r = Reader.new()
+        Reader.push(mut r, bad)
+        assert (try Reader.next(mut r)).is_err()
+    }
+    assert (try exit_code(b"1")).is_err()
+    assert (try order_length([255u8, 255, 255, 255])).is_err()
+    assert (try order(b"{}")).is_err()
+    assert (try order(b"{\"command\":[],\"env\":[],\"root\":false,\"collect\":\"\",\"save\":false}")).is_err()
+}

@@ -1,0 +1,4 @@
+# How many vsock connections can a VM have open? The host opens them one after another and keeps them;
+# the guest says once a second that it is alive, until it can't. See `run vsock-limit`.
+apk add -q python3 >/dev/null || { echo "FAIL apk"; return; }
+python3 -u /vsock.py "$ci_mode"

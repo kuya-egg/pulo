@@ -4,6 +4,7 @@ Package {
     entry: "ci_host.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     deps: [
+        Dep { name: "outbound", allow_ffi: true }
         Dep { name: "vz", allow_ffi: true }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
     ]

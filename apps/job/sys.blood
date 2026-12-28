@@ -1,0 +1,81 @@
+/// The Linux calls this needs.
+namespace pulo_job
+
+const EINTR: i32 = 4
+const EEXIST: i32 = 17
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+@repr(C) @derive(Copy)
+struct TimeSpec { sec: i64, nsec: i64 }
+
+extern service Lx {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn chroot(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chroot"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn clock_settime(clock: i32, to: TimeSpec) -> i32 fails { std.os.Errno } = "clock_settime"
+    fn close(fd: i32) -> i32 = "close"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn exit_now(code: i32) = "_exit"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: Option<std.ffi.CStr>, flags: u64, data: Option<std.ffi.CStr>) -> i32 fails { std.os.Errno } = "mount"
+    fn poll(@ptr mut fds: [PollFd], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn reboot(command: i32) -> i32 fails { std.os.Errno } = "reboot"
+    fn recvfrom(fd: i32, mut into: [u8], flags: i32, @ptr mut from: [u8], @ptr mut len: [u32]) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn sendto(fd: i32, bytes: [u8], flags: i32, @ptr to: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto"
+    fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn symlink(target: std.ffi.CStr, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn sync() = "sync"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } { std.ffi.CStr.from_str(s)? }
+
+/// Replaces this process. Returns only on failure.
+fn exec(args: [str], env: [str]) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let argv: Vec<u64> = []
+    for a in args { argv.push(cstr(a)?.as_ptr()) }
+    argv.push(0)
+    let envp: Vec<u64> = []
+    for e in env { envp.push(cstr(e)?.as_ptr()) }
+    envp.push(0)
+    let _ = Lx.execve(cstr(args[0])?, argv, envp)?
+}
+
+fn write_all(fd: i32, bytes: [u8]) needs { Lx } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Lx.write(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        at += n.to_u64()
+    }
+}
+
+/// Reads until `into` is full or the input ends; returns how much arrived.
+fn read_full(fd: i32, mut into: [u8]) -> u64 needs { Lx } fails { std.os.Errno } {
+    let at: u64 = 0
+    let size = into.len()
+    while at < size {
+        let n = Lx.read(fd, mut into[at..size]) catch {
+            std.os.Errno { code } => { if code == EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        if n == 0 { break }
+        at += n.to_u64()
+    }
+    at
+}

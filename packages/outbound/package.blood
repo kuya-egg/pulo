@@ -1,0 +1,11 @@
+/// Gives a VM without a network card the internet, and nothing else: the Mac makes each connection.
+Package {
+    name: "outbound"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "close", "connect", "freeifaddrs", "getifaddrs", "getrlimit", "getsockopt", "inet_pton", "read", "setrlimit",
+            "setsockopt", "shutdown", "socket", "write",
+        ]
+    }
+}

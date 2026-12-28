@@ -1,0 +1,163 @@
+/// The first program in a CI job's VM. It moves to the job's disk, sets up the machine and a network
+/// that leads only to the forwarder, and runs the command the Mac sends (`disk.blood`). Words like
+/// name=value on the kernel's command line arrive as variables; `ci_time` sets the clock, which the
+/// VM doesn't have, and `ci_disk` says there is a disk. Without one, for trials, it stays in the files
+/// of the initramfs and runs `/job`, printing to the console.
+namespace pulo_job
+
+const PATH: str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/// Addresses, routes that send every other address out of `dummy0`, and rules that turn what would
+/// leave by it back to the forwarder. Connections between containers go out of their bridge and are
+/// left alone. UDP other than DNS is refused.
+const NETWORK: str = r#"
+ip link set lo up
+[ -e /sys/class/net/dummy0 ] || ip link add dummy0 type dummy
+ip addr add 10.0.2.1/32 dev dummy0
+ip -6 addr add fd00:2::1/128 dev dummy0
+ip link set dummy0 up
+ip route add default dev dummy0 src 10.0.2.1
+ip -6 route add default dev dummy0 src fd00:2::1
+nft -f - <<'END'
+table inet pulo {
+    chain output {
+        type nat hook output priority -90
+        oifname "dummy0" meta nfproto ipv4 udp dport 53 dnat ip to 10.0.2.1:53
+        oifname "dummy0" meta nfproto ipv6 udp dport 53 dnat ip6 to [fd00:2::1]:53
+        oifname "dummy0" meta nfproto ipv4 tcp dport 53 dnat ip to 10.0.2.1:53
+        oifname "dummy0" meta nfproto ipv6 tcp dport 53 dnat ip6 to [fd00:2::1]:53
+        oifname "dummy0" meta nfproto ipv4 meta l4proto tcp dnat ip to 10.0.2.1:3128
+        oifname "dummy0" meta nfproto ipv6 meta l4proto tcp dnat ip6 to [fd00:2::1]:3128
+    }
+    chain prerouting {
+        type nat hook prerouting priority -90
+        meta nfproto ipv4 fib daddr oifname "dummy0" udp dport 53 dnat ip to 10.0.2.1:53
+        meta nfproto ipv4 fib daddr oifname "dummy0" tcp dport 53 dnat ip to 10.0.2.1:53
+        meta nfproto ipv4 fib daddr oifname "dummy0" meta l4proto tcp dnat ip to 10.0.2.1:3128
+        meta nfproto ipv6 fib daddr oifname "dummy0" meta l4proto tcp dnat ip6 to [fd00:2::1]:3128
+    }
+    chain refuse_output {
+        type filter hook output priority 0
+        ct status dnat accept
+        oifname "dummy0" meta l4proto udp reject
+    }
+    chain refuse_forward {
+        type filter hook forward priority 0
+        oifname "dummy0" reject
+    }
+}
+END
+"#
+
+struct Failed {}
+
+/// Runs a shell script and waits for it.
+fn shell(script: str) needs { Lx, std.sys.Env, std.mem.Arena } fails { std.os.Errno, std.Malformed, Failed } {
+    let child = Lx.fork()?
+    if child == 0 {
+        exec(["/bin/sh", "-ec", script.clone()], environment()) catch { _ => {} }
+        Lx.exit_now(127)
+    }
+    let status: Vec<i32> = [0]
+    let _ = Lx.waitpid(child, mut status, 0)?
+    if status[0] != 0 { fail Failed {} }
+}
+
+/// The words of the kernel's command line came to us as variables; what we start gets them too.
+fn environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [PATH, "HOME=/root"]
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(e.key.view_of())
+        if key != "PATH" && key != "HOME" { env.push("$key=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    }
+    env
+}
+
+/// The initramfs can't be pivoted away from, so move everything to a filesystem that can.
+fn leave_boot_files() needs { Lx, std.sys.Env, std.mem.Arena } fails { std.os.Errno, std.Malformed, Failed } {
+    let _ = Lx.mkdir(c"/newroot", 493)?
+    let _ = Lx.mount(c"tmpfs", c"/newroot", .Some(c"tmpfs"), 0, .Some(c"size=90%,mode=755"))?
+    shell("cd /; for f in *; do [ $$f = newroot ] || cp -a $$f newroot/; done; mkdir -p newroot/proc newroot/sys newroot/dev newroot/tmp newroot/run newroot/mnt newroot/root; touch newroot/.moved")?
+    let _ = Lx.chdir(c"/newroot")?
+    exec(["/sbin/switch_root", "/newroot", "/init"], environment())?
+}
+
+fn mount_all() needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let _ = Lx.mount(c"proc", c"/proc", .Some(c"proc"), 0, .None)?
+    let _ = Lx.mount(c"sysfs", c"/sys", .Some(c"sysfs"), 0, .None)?
+    let _ = Lx.mount(c"devtmpfs", c"/dev", .Some(c"devtmpfs"), 0, .None)?
+    let _ = Lx.mkdir(c"/dev/pts", 493)?
+    let _ = Lx.mkdir(c"/dev/shm", 493)?
+    let _ = Lx.mount(c"devpts", c"/dev/pts", .Some(c"devpts"), 0, .None)?
+    let _ = Lx.mount(c"shm", c"/dev/shm", .Some(c"tmpfs"), 0, .None)?
+    let _ = Lx.mount(c"cgroup2", c"/sys/fs/cgroup", .Some(c"cgroup2"), 0, .None)?
+    let _ = Lx.symlink(c"/proc/self/fd", c"/dev/fd")?
+    let _ = Lx.symlink(c"fd/0", c"/dev/stdin")?
+    let _ = Lx.symlink(c"fd/1", c"/dev/stdout")?
+    let _ = Lx.symlink(c"fd/2", c"/dev/stderr")?
+}
+
+/// Mounts, name, clock, network and the forwarder.
+fn set_up(mut at: str)
+    needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena }
+    fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    at = "mount"
+    mount_all()?
+    let _ = Lx.sethostname(b"ci")?
+    let time = std.os.env("ci_time") catch { _ => "" }
+    let seconds = std.num.parse_i64(time) catch { _ => 0i64 }
+    if seconds > 0 { let _ = Lx.clock_settime(0, TimeSpec { sec: seconds, nsec: 0 })? }
+    at = "write resolv.conf"
+    std.sys.write_text("/etc/resolv.conf", "nameserver 10.0.2.1\n")?
+    at = "set up the network"
+    shell(NETWORK)?
+    at = "listen"
+    let doors = open_doors()?
+    if Lx.fork()? == 0 {
+        let _ = try forward(doors)
+        Lx.exit_now(1)
+    }
+    for door in [doors.vsock, doors.tcp4, doors.tcp6, doors.names4, doors.names6, doors.udp4, doors.udp6] { let _ = Lx.close(door) }
+}
+
+/// Runs `/job` from the initramfs's files and waits for it.
+fn run_boot_files(mut at: str)
+    needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.mem.Arena }
+    fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    at = "leave the boot files"
+    if !std.sys.Fs.exists("/.moved")? { leave_boot_files()? }
+    set_up(mut at)?
+    at = "start /job"
+    let job = Lx.fork()?
+    if job == 0 {
+        exec(["/bin/sh", "/job"], environment()) catch { _ => {} }
+        Lx.exit_now(127)
+    }
+    std.sys.Stdio.write_out(b"##up\n")?
+    // As the first process we inherit every orphan and have to collect them.
+    let status: Vec<i32> = [0]
+    while Lx.waitpid(-1, mut status, 0)? != job {}
+}
+
+pub fn main() {
+    provide { std.sys.Host, Lx } {
+        provide { std.mem.Arena } {
+            if (std.os.env("ci_disk") catch { _ => "" }) != "" { run_disk() }
+            else {
+                let at: str = ""
+                try { run_boot_files(mut at)? } catch {
+                    std.os.Errno { code } => { std.sys.Stdio.eprintln("pulo_job: $at: errno $code") }
+                    std.Malformed { .. } => { std.sys.Stdio.eprintln("pulo_job: $at: not valid") }
+                    std.sys.IoError { kind: _, path } => { std.sys.Stdio.eprintln("pulo_job: $at: could not use $path") }
+                    Failed { .. } => { std.sys.Stdio.eprintln("pulo_job: $at: a command failed") }
+                }
+                Lx.sync()
+                let _ = try std.sys.Stdio.write_out(b"\n##done\n")
+                // The Mac turns the power off when it sees the line above.
+                let pause: Vec<PollFd> = []
+                let _ = try Lx.poll(mut pause, 0, 30000)
+            }
+            let _ = try Lx.reboot(0x4321FEDC) // LINUX_REBOOT_CMD_POWER_OFF
+        }
+    }
+}

@@ -1,0 +1,156 @@
+/// Runs one job in a VM of its own:
+///
+///   ci_tool [options] -- COMMAND...                  one command
+///   ci_tool [options] --workflows DIR                the GitHub workflows of the folder DIR
+///   ci_tool [options] --warm DIR                     the disk DIR's workflows then start from
+///
+/// Options: `--base DISK --kernel IMAGE --initramfs FILE` (all needed), `--cache DIR` (default
+/// `~/.cache/pulo/ci`), `--root`, `--env NAME=VALUE`, `--secret NAME=VALUE`, `--job ID`,
+/// `--matrix KEY:VALUE`, `--artifacts FILE` (a tar of what the workflows uploaded), `--cpus N`,
+/// `--memory MB`, `--timeout S`, `--console`, `--times`.
+///
+/// Exits with the command's code, or 125 when the job itself failed.
+namespace ci_tool
+
+priv extern service Posix {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+}
+
+struct Usage { why: str }
+
+struct Args {
+    job: ci.Job
+    workflow: ci.Workflow
+    cache: str
+    warm: bool = false
+    times: bool = false
+}
+
+fn number(option: str, value: str) -> u64 fails { Usage } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => { fail Usage { why: "$option needs a number" } }
+        std.Overflow { .. } => { fail Usage { why: "$option is too big" } }
+    }
+}
+
+fn parse(args: Vec<str>, cache: str) -> Args needs { Posix } fails { Usage } {
+    let a = Args {
+        job: ci.Job { base: "", kernel: "", initramfs: "", clones: "", console: -1, order: wire.Order { command: [], env: [], root: false, collect: "", save: false } }
+        workflow: ci.Workflow { folder: "" }
+        cache: cache.clone()
+    }
+    let console = false
+    let i: u64 = 0
+    while i < args.len() {
+        let option = args[i].clone()
+        i += 1
+        if option == "--" { break }
+        if option == "--root" { a.job.order.root = true; continue }
+        if option == "--console" { console = true; continue }
+        if option == "--times" { a.times = true; continue }
+        if i >= args.len() { fail Usage { why: "$option needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        if option == "--base" { a.job.base = value }
+        else if option == "--kernel" { a.job.kernel = value }
+        else if option == "--initramfs" { a.job.initramfs = value }
+        else if option == "--cache" { a.cache = value }
+        else if option == "--env" { a.job.order.env.push(value.clone()) }
+        else if option == "--workflows" { a.workflow.folder = value }
+        else if option == "--warm" { a.workflow.folder = value; a.warm = true }
+        else if option == "--secret" { a.workflow.secrets.push(value.clone()) }
+        else if option == "--job" { a.workflow.job = value }
+        else if option == "--matrix" { a.workflow.matrices.push(value.clone()) }
+        else if option == "--artifacts" { a.job.collected = value }
+        else if option == "--cpus" { a.job.cpus = number(option, value)? }
+        else if option == "--memory" { a.job.memory_mb = number(option, value)? }
+        else if option == "--timeout" { a.job.timeout_s = number(option, value)? }
+        else { fail Usage { why: "unknown option $option" } }
+    }
+    while i < args.len() { a.job.order.command.push(args[i].clone()); i += 1 }
+    if a.job.base == "" || a.job.kernel == "" || a.job.initramfs == "" || (a.job.order.command.is_empty() == (a.workflow.folder == "")) {
+        fail Usage { why: "usage: ci_tool --base DISK --kernel IMAGE --initramfs FILE [options] (-- COMMAND... | --workflows DIR | --warm DIR)" }
+    }
+    a.job.clones = "${a.cache}/jobs"
+    a.job.console = if console { 2 } else {
+        provide { std.mem.Arena } { Posix.open(c"/dev/null", 1) catch { std.os.Errno { .. } => 2i32 } }
+    }
+    a
+}
+
+/// FNV-1a, to name a warm disk after what it was made from.
+@overflow(wrap)
+fn hash(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// The last part of the folder's path, as a name `act` and Git accept.
+fn name_of(folder: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in folder.split("/") {
+        if part == "" || part == "." || part == ".." { continue }
+        out.clear()
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let fine = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+            out.push_byte(if fine { b } else { 45 })
+        }
+    }
+    if out.len() == 0 { return "project" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Turns the arguments about workflows into the job, packing the folder into `staging`.
+fn prepare(mut a: Args, staging: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ci.Failed, std.sys.IoError } {
+    let folder = a.workflow.folder.clone()
+    let text = ci.workflows(folder)?
+    let name = name_of(folder)
+    let warm = "${a.cache}/warm-${hash("${a.job.base}\n$text")}.ext4"
+    std.sys.Fs.make_dir_all(staging)?
+    a.job.input = ci.pack(folder, staging)?
+    if a.warm {
+        ci.warm_up(mut a.job, name)
+        a.job.keep = warm
+        return
+    }
+    let keys = ci.unrunnable(text, a.workflow.matrices)
+    if !keys.is_empty() {
+        fail ci.Failed { why: "runs-on uses matrix.${keys[0]}, which act runs wrong: give each value with --matrix ${keys[0]}:VALUE" }
+    }
+    // Names only, made of letters, digits and `_`: safe to put between quotes as they are.
+    for secret in ci.missing_secrets(text, a.workflow.secrets) {
+        std.sys.Stdio.write_out(std.bytes.of_str("{\"event\":\"missing-secret\",\"line\":\"$secret\"}\n"))?
+    }
+    if std.sys.Fs.exists(warm)? { a.job.base = warm }
+    ci.run_workflows(mut a.job, a.workflow, name)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, Posix, vz.Vz, ci.CiPosix, outbound.Posix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let a = parse(std.os.args(), "$home/.cache/pulo/ci") catch {
+            Usage { why } => { std.sys.Stdio.eprintln(why); return 125 }
+        }
+        let staging = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/pulo-ci-pack-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(staging) }
+        if a.workflow.folder != "" {
+            prepare(mut a, staging) catch {
+                ci.Failed { why } => { std.sys.Stdio.eprintln("ci: $why"); return 125 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ci: can't write"); return 125 }
+            }
+            if a.warm && (std.sys.Fs.exists(a.job.keep) catch { std.sys.IoError { .. } => false }) {
+                std.sys.Stdio.eprintln("ci: already warm: ${a.job.keep}")
+                return 0
+            }
+        }
+        let done = ci.run(a.job) catch { ci.Failed { why } => { std.sys.Stdio.eprintln("ci: $why"); return 125 } }
+        for line in done.refusals { std.sys.Stdio.eprintln("ci: $line") }
+        if done.more_refusals > 0 { std.sys.Stdio.eprintln("ci: and ${done.more_refusals} more refusals") }
+        if a.times {
+            std.sys.Stdio.eprintln("ci: times clone=${done.clone_ms} command=${done.command_ms} total=${done.total_ms} ms")
+        }
+        std.num.min(done.code, 255u32).to_u8()
+    }
+}

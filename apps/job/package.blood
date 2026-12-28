@@ -1,0 +1,15 @@
+/// The first program in a CI job's VM. There is no network card: what the job sends out goes to the
+/// Mac over vsock, and the Mac decides where it may go.
+Package {
+    name: "pulo_job"
+    entry: "pulo_job.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "wire" }]
+    ffi: Ffi {
+        symbols: [
+            "accept", "bind", "chdir", "chroot", "clock_settime", "close", "connect", "dup2", "execve", "fork", "getsockopt", "listen", "mkdir",
+            "mount", "open", "pipe", "poll", "read", "reboot", "recvfrom", "sendto", "sethostname", "setsockopt", "shutdown", "signal", "socket",
+            "symlink", "sync", "waitpid", "write", "_exit",
+        ]
+    }
+}

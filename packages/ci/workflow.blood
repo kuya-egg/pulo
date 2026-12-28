@@ -1,0 +1,231 @@
+/// Runs a folder's GitHub workflows with act (nektos/act) inside a job's VM, with the VM's own Docker.
+/// The folder goes in as a copy on a disk of its own: what Git knows or would add, without what it
+/// ignores, and its history as a bundle, so that `actions/checkout` and `git log` work with no remote.
+/// Nothing else goes in: no keys, no tokens, no environment; secrets only when the caller gives them.
+namespace ci
+
+/// The images act runs jobs in, pinned: Ubuntu 24.04 and 22.04, x86-64 and arm64. A label means what
+/// it means on GitHub, so `ubuntu-latest` is x86-64, run through Rosetta.
+const PLATFORMS: str = r#"
+amd24=catthehacker/ubuntu@sha256:1b99251a2be714eae15c05f0226a55933815382e443d585319be95e661305fd9
+arm24=catthehacker/ubuntu@sha256:eb6c3b777e961b4507bce67d57154767f92d014737fc5ab28d4408a5e22d7588
+amd22=catthehacker/ubuntu@sha256:56dcbe0cfd2a81c53fc0aee8a32d43d69de492c1245a2a09346a5e9bbcc51c9e
+arm22=catthehacker/ubuntu@sha256:ffddc552180b7125059e3417a06ca461653b5bc591a5fa95942f25d00eb6c68f
+"#
+
+/// `bash -c SCRIPT workflow NAME [act arguments]`. The folder is on /dev/vdb; `PULO_MATRICES` has a
+/// `key:value` a line, each run by itself.
+const RUN: str = r#"
+set -eu
+name=$1; shift
+in=/tmp/pulo-input work=/home/runner/work/$name
+mkdir -p $in $work
+sudo cat /dev/vdb | tar -xf - -C $in
+if [ -f $in/repo.bundle ]; then
+    git clone -q --no-checkout $in/repo.bundle $work
+    tar -xf $in/code.tar -C $work
+    git -C $work reset -q
+    git -C $work remote remove origin
+else
+    tar -xf $in/code.tar -C $work
+    git -C $work init -q -b main
+    git -C $work add -A
+    git -C $work -c user.name=pulo -c user.email=ci@localhost commit -qm 'the folder as it is' --allow-empty
+fi
+# Only the name act shows as the repository; nothing is ever fetched from it.
+git -C $work remote add origin https://github.com/local/$name.git
+cd $work
+# act runs the legs of a matrix side by side however we ask, and gives every job one tool cache: two
+# `setup-go` unpacking into it at once corrupt it. Each job gets a tool cache of its own instead.
+set -- --json --concurrent-jobs 1 --env RUNNER_TOOL_CACHE=/tmp/tool-cache --pull=false --artifact-server-path /home/runner/artifacts \
+    --secret-file /dev/null --env-file /dev/null --var-file /dev/null --input-file /dev/null \
+    -P ubuntu-latest=$amd24 -P ubuntu-24.04=$amd24 -P ubuntu-22.04=$amd22 -P ubuntu-24.04-arm=$arm24 -P ubuntu-22.04-arm=$arm22 "$@"
+status=0
+if [ -z "${PULO_MATRICES:-}" ]; then
+    act "$@" 2>&1 || status=$?
+else
+    while IFS= read -r one; do act "$@" --matrix "$one" 2>&1 </dev/null || status=$?; done <<< "$PULO_MATRICES"
+fi
+exit $status
+"#
+
+/// What makes the disk the next jobs start from: the images, pulled, never run, with those the
+/// workflows name (`image:`, `container:`), and their actions, which a dry run of act fetches. Nothing
+/// of the folder runs, and it is removed again.
+const WARM: str = r#"
+set -eu
+name=$1
+in=/tmp/pulo-input
+mkdir -p $in
+sudo cat /dev/vdb | tar -xf - -C $in
+mkdir $in/code && tar -xf $in/code.tar -C $in/code
+for image in $amd24 $arm24; do docker pull -q $image; done
+sed -nE "s/^[[:space:]-]*(image|container):[[:space:]]*[\"']?([A-Za-z0-9._\/-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?)[\"']?[[:space:]]*(#.*)?\$/\2/p" \
+    $in/code/.github/workflows/*.y*ml | sort -u | while read -r image; do docker pull -q "$image" || echo "not pulled: $image"; done
+# A dry run of the workflows themselves crashes act on a service with a health check, so the actions
+# are named in a workflow of our own, with nothing else in it.
+mkdir -p $in/fetch/.github/workflows && git -C $in/fetch init -q
+{
+    printf 'on: push\njobs:\n  fetch:\n    runs-on: ubuntu-24.04-arm\n    steps:\n'
+    sed -nE "s/^[[:space:]-]*uses:[[:space:]]*[\"']?([A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+@[A-Za-z0-9._\/-]+).*/      - uses: \1/p" \
+        $in/code/.github/workflows/*.y*ml | sort -u
+} > $in/fetch/.github/workflows/fetch.yml
+(cd $in/fetch && act -n -P ubuntu-24.04-arm=$arm24 >$in/act.log 2>&1) || { echo "not every action was fetched:"; grep -v '^$' $in/act.log | tail -5; }
+rm -rf $in
+du -sh $HOME/.cache/act 2>/dev/null
+docker system df
+"#
+
+pub struct Workflow {
+    /// The folder; its `.github/workflows` are run.
+    pub folder: str
+    /// `NAME=value`, for `secrets.NAME`.
+    pub secrets: Vec<str> = []
+    /// One job of the workflows (act's `--job`), or all.
+    pub job: str = ""
+    /// `key:value` of a matrix (act's `--matrix`), each run by itself.
+    pub matrices: Vec<str> = []
+}
+
+fn ok() -> std.sys.Exit { .Code { code: 0 } }
+
+fn git(folder: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command("/usr/bin/git")
+    // The folder is an agent's: nothing its Git settings name may run on the Mac.
+    c.args = ["-C", folder.clone(), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false"]
+    for a in args { c.args.push(a.clone()) }
+    c.timeout_ns = 60_000_000_000
+    std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => { fail Failed { why: "git didn't run" } } }
+}
+
+fn tar(args: Vec<str>) needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command("/usr/bin/tar")
+    c.args = ["--no-mac-metadata", "--no-xattrs"]
+    for a in args { c.args.push(a.clone()) }
+    c.timeout_ns = 600_000_000_000
+    let _ = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => { fail Failed { why: "tar didn't run" } }
+        std.sys.Nonzero { .. } => { fail Failed { why: "the folder could not be packed" } }
+    }
+}
+
+/// Packs the folder into `staging/input.tar`, which becomes the job's second disk.
+pub fn pack(folder: str, staging: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    // How far up the repository starts: nothing when the folder is one itself.
+    let up = git(folder, ["rev-parse", "--show-cdup"])?
+    let repo = up.status == ok()
+    let parts: Vec<str> = ["code.tar"]
+    if repo {
+        let listed = git(folder, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?
+        if listed.status != ok() { fail Failed { why: "git could not list the folder" } }
+        // Files deleted but not yet committed are still listed.
+        let names = std.bytes.Bytes.new()
+        for name in listed.stdout.split("\0") {
+            if name != "" && (std.sys.Fs.exists("$folder/$name") catch { std.sys.IoError { .. } => false }) {
+                names.push_str(name)
+                names.push_byte(0)
+            }
+        }
+        std.sys.Fs.write("$staging/names", std.bytes.Bytes.into_vec(move names)) catch { std.sys.IoError { .. } => { fail Failed { why: "can't write $staging" } } }
+        tar(["-C", folder.clone(), "--null", "-n", "-T", "$staging/names", "-cf", "$staging/code.tar"])?
+        // A folder inside a repository goes without history: a bundle would carry the whole repository.
+        // A repository with no commit has nothing to bundle.
+        if up.stdout.trim() == "" {
+            let bundled = git(folder, ["bundle", "create", "$staging/repo.bundle", "HEAD", "--branches", "--tags"])?
+            if bundled.status == ok() { parts.push("repo.bundle") }
+        }
+    } else {
+        tar(["-C", folder.clone(), "-cf", "$staging/code.tar", "."])?
+    }
+    let args: Vec<str> = ["-C", staging.clone(), "-cf", "$staging/input.tar"]
+    for p in parts { args.push(p.clone()) }
+    tar(args)?
+    "$staging/input.tar"
+}
+
+/// The text of every workflow file.
+pub fn workflows(folder: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let dir = "$folder/.github/workflows"
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { fail Failed { why: "no .github/workflows in $folder" } } }
+    let names: Vec<str> = []
+    for e in entries { if e.name.ends_with(".yml") || e.name.ends_with(".yaml") { names.push(e.name.clone()) } }
+    if names.is_empty() { fail Failed { why: "no workflow files in $dir" } }
+    names.sort()
+    let all = ""
+    for n in names {
+        let text = std.sys.Fs.read_text("$dir/$n") catch { _ => { fail Failed { why: "can't read $dir/$n" } } }
+        all = "$all\n$text"
+    }
+    all
+}
+
+fn is_name(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 }
+
+/// The names after every `prefix` in `text`.
+fn names_after(text: str, prefix: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let from: u64 = 0
+    while true {
+        let at = text.find_from(prefix, from) catch { std.NotFound { .. } => { break } }
+        let start = at + prefix.len()
+        let end = start
+        while end < text.len() && is_name(text.byte(end)) { end += 1 }
+        let name = text[start..end].clone()
+        if name != "" && !found.contains(name.clone()) { found.push(move name) }
+        from = start
+    }
+    found
+}
+
+/// The secrets the workflows ask for and the caller didn't give. `GITHUB_TOKEN` is never there.
+pub fn missing_secrets(text: str, given: Vec<str>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for name in names_after(text, "secrets.") {
+        if !(given.any { g => g.starts_with("$name=") }) { missing.push(name.clone()) }
+    }
+    missing
+}
+
+/// The matrix keys that choose a job's runner and have no value asked for. act (0.2.99) gives every
+/// leg of such a matrix the runner of whichever it looks at first, so a test for x86-64 would run on
+/// arm64 and pass; we have to run the legs one by one.
+pub fn unrunnable(text: str, matrices: Vec<str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for line in text.lines() {
+        if !line.trim().starts_with("runs-on:") { continue }
+        for key in names_after(line, "matrix.") {
+            if !(matrices.any { m => m.starts_with("$key:") }) && !keys.contains(key.clone()) { keys.push(key.clone()) }
+        }
+    }
+    keys
+}
+
+/// Sets up `job` to run the workflows.
+pub fn run_workflows(mut job: Job, w: Workflow, name: str) {
+    let command: Vec<str> = ["bash", "-c", "$PLATFORMS$RUN", "workflow", name.clone()]
+    if w.job != "" { command.push("--job"); command.push(w.job.clone()) }
+    let env: Vec<str> = []
+    for s in w.secrets {
+        env.push(s.clone())
+        command.push("--secret")
+        command.push(s[0..(s.find("=") ?? s.len())].clone())
+    }
+    env.push("PULO_MATRICES=${std.text.join(w.matrices.clone(), "\n")}")
+    let collect = if job.collected == "" { "" } else { "/home/runner/artifacts" }
+    job.order = wire.Order { command: command, env: env, root: false, collect: collect, save: false }
+    job.events = true
+}
+
+/// Sets up `job` to fill the disk that later jobs of this folder start from.
+pub fn warm_up(mut job: Job, name: str) {
+    job.order = wire.Order { command: ["bash", "-c", "$PLATFORMS$WARM", "warm", name.clone()], env: [], root: false, collect: "", save: true }
+}
+
+test "missing secrets and matrix runners are seen" {
+    let text = "    runs-on: $${{ matrix.os }}\n      run: echo $${{ secrets.DEPLOY_KEY }} $${{secrets.GIVEN}} $${{ secrets.DEPLOY_KEY }}\n"
+    let missing = missing_secrets(text, ["GIVEN=1"])
+    assert missing.len() == 1 && missing[0] == "DEPLOY_KEY"
+    assert unrunnable(text, [])[0] == "os"
+    assert unrunnable(text, ["os:ubuntu-latest"]).is_empty()
+    assert unrunnable("    runs-on: ubuntu-latest\n    name: $${{ matrix.os }}\n", []).is_empty()
+}

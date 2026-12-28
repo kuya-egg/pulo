@@ -1,0 +1,133 @@
+/// act's JSON log becomes our events, one JSON object a line, so that the app can show a workflow's
+/// jobs and steps as they run:
+///
+///   {"event":"step","job":"ci/test-1","matrix":{..},"stage":"Main","step":"..","state":"running"}
+///   {.."state":"passed" | "failed" | "skipped","ms":12}
+///   {"event":"log","job":..,"step":..,"line":".."}
+///   {"event":"job","job":..,"state":"passed" | "failed" | "unsupported"}
+///   {"event":"note","line":".."}          what act says that belongs to no job
+///
+/// with "time" as act gives it. The job is root in its VM, so these lines are what it says happened:
+/// a line that isn't what we expect is passed on as a note, never trusted further.
+namespace ci
+
+/// Which jobs have had a step fail. act counts a failure of one leg of a matrix against them all, so a
+/// job's state is worked out from its own steps.
+pub struct Translator {
+    priv failed: Vec<str>
+    priv ran: Vec<str>
+    /// A job was left out because nothing here can run it.
+    pub unsupported: bool
+}
+
+pub fn Translator.new() -> Translator { Translator { failed: [], ran: [], unsupported: false } }
+
+@derive(std.Json)
+struct Event {
+    event: str
+    @std.Json(omit_empty) job: str
+    @std.Json(omit_empty) matrix: str
+    @std.Json(omit_empty) stage: str
+    @std.Json(omit_empty) step: str
+    @std.Json(omit_empty) state: str
+    @std.Json(omit_empty) ms: Option<i64>
+    @std.Json(omit_empty) line: str
+    @std.Json(omit_empty) time: str
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(x) = std.json.Value.get_view(v, key) else { return "" }
+    std.json.Value.as_str(x) ?? ""
+}
+
+fn number_of(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = std.json.Value.get_view(v, key) else { return 0 }
+    std.json.Value.as_i64(x) ?? 0
+}
+
+fn blank(event: str) -> Event {
+    Event { event: event.clone(), job: "", matrix: "", stage: "", step: "", state: "", ms: .None, line: "", time: "" }
+}
+
+fn note_of(line: str) -> Vec<str> {
+    let e = blank("note")
+    e.line = line.trim().clone()
+    if e.line == "" { return [] }
+    [std.json.encode(e)]
+}
+
+fn trimmed_end(line: str) -> str {
+    if line.ends_with("\n") { line[0..line.len() - 1].clone() } else { line.clone() }
+}
+
+/// The events one line of act's output stands for; act's own chatter about Docker stands for none.
+pub fn Translator.line(mut t: Translator, line: str) -> Vec<str> {
+    if !line.starts_with("{") { return note_of(line) }
+    let v = std.json.decode<std.json.Value>(line) catch { std.json.Bad { .. } => { return note_of(line) } }
+    let message = text_of(v, "msg")
+    let job = text_of(v, "job").trim().clone()
+    if job == "" {
+        let level = text_of(v, "level")
+        return if level == "error" || level == "warning" { note_of(message) } else { [] }
+    }
+    let e = blank("log")
+    e.job = job.clone()
+    e.time = text_of(v, "time")
+    e.step = text_of(v, "step")
+    e.stage = text_of(v, "stage")
+    if std.json.Value.get_view(v, "matrix") is .Some(m) {
+        let shown = "$m"
+        if shown != "{}" { e.matrix = shown }
+    }
+    let raw = if std.json.Value.get_view(v, "raw_output") is .Some(r) { std.json.Value.as_bool(r) ?? false } else { false }
+    let result = text_of(v, "stepResult")
+    let ended = text_of(v, "jobResult")
+    if raw { e.line = trimmed_end(message) }
+    else if result != "" {
+        e.event = "step"
+        e.state = if result == "success" { "passed" } else if result == "failure" { "failed" } else { result.clone() }
+        // act gives no time for setting a job up and ending it; "time" tells those.
+        if std.json.Value.get_view(v, "executionTime").is_some() { e.ms = .Some(number_of(v, "executionTime") / 1_000_000) }
+        if e.state == "failed" && !t.failed.contains(job.clone()) { t.failed.push(job.clone()) }
+        if !t.ran.contains(job.clone()) { t.ran.push(job.clone()) }
+    } else if ended != "" {
+        e = blank("job")
+        e.job = job.clone()
+        e.time = text_of(v, "time")
+        e.state = if t.failed.contains(job.clone()) || (ended == "failure" && !t.ran.contains(job.clone())) { "failed" } else { "passed" }
+    } else if message.contains("Skipping unsupported platform") {
+        e.event = "job"
+        t.unsupported = true
+        e.state = "unsupported"
+        e.line = message.trim().clone()
+        e.step = ""
+    } else if message.starts_with("⭐ Run ") {
+        e.event = "step"
+        e.state = "running"
+    } else if text_of(v, "level") == "error" || message.starts_with("  ❗") {
+        e.line = message.trim().clone()
+    } else {
+        return []
+    }
+    [std.json.encode(e)]
+}
+
+test "act's log becomes events" {
+    let t = Translator.new()
+    assert Translator.line(mut t, r#"{"job":"ci/a-1","msg":"  🐳  docker pull","step":"Set up job","level":"info"}"#).is_empty()
+    let run = Translator.line(mut t, r#"{"job":"ci/a-1","msg":"⭐ Run Main x","step":"x","stage":"Main","matrix":{"os":"l"},"time":"T"}"#)
+    assert run.len() == 1 && run[0].contains(r#""state":"running""#) && run[0].contains(r#""matrix":"{\"os\":\"l\"}""#)
+    let log = Translator.line(mut t, r#"{"job":"ci/a-1","msg":"hi \"there\"\n","raw_output":true,"step":"x"}"#)
+    assert log[0].contains(r#""event":"log""#) && log[0].contains(r#""line":"hi \"there\"""#)
+    let failed = Translator.line(mut t, r#"{"job":"ci/a-1","msg":"Failure","step":"x","stepResult":"failure","executionTime":5000000}"#)
+    assert failed[0].contains(r#""state":"failed""#) && failed[0].contains(r#""ms":5"#)
+    assert Translator.line(mut t, r#"{"job":"ci/a-1","jobResult":"failure","msg":"Job failed"}"#)[0].contains(r#""state":"failed""#)
+    // The other leg's steps passed: act says it failed, its own steps say it didn't.
+    let _ = Translator.line(mut t, r#"{"job":"ci/a-2","msg":"ok","step":"x","stepResult":"success"}"#)
+    assert Translator.line(mut t, r#"{"job":"ci/a-2","jobResult":"failure","msg":"Job failed"}"#)[0].contains(r#""state":"passed""#)
+    assert Translator.line(mut t, "Error: no workflows")[0] == r#"{"event":"note","line":"Error: no workflows"}"#
+    assert !t.unsupported
+    let skipped = Translator.line(mut t, r#"{"job":"ci/mac","msg":"🚧  Skipping unsupported platform -- Try running with x"}"#)
+    assert skipped[0].contains(r#""state":"unsupported""#) && t.unsupported
+    for bad in ["{", r#"{"job":1,"msg":[]}"#, "[1]", ""] { let _ = Translator.line(mut t, bad) }
+}

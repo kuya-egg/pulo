@@ -1,0 +1,14 @@
+/// Runs a command or a folder's workflows in a throwaway VM, for tests.
+Package {
+    name: "ci_tool"
+    entry: "ci_tool.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "ci", source: .Path { path: ".." }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "wire" }
+        Dep { name: "outbound", allow_ffi: true }
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["open"] }
+}
