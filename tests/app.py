@@ -27,6 +27,8 @@ FIND_NEXT, FIND_BACK, LOG_COPY, FOLLOW, JUMP, PICK_LOG = 26, 27, 29, 31, 32, 34
 RESTART_SERVICE, ROW_APP, NEED_FIX, MORE = 4000, 6000, 8000, 999999
 ROOM_AGAIN, ROOM_CLOSE, SET_MEMORY, SET_CPUS, TYPE_KEEP, USUAL_MEMORY, USUAL_CPUS, USUAL_KEEP, USUAL_IDLE, IDLE_5 = 35, 36, 37, 39, 40, 41, 42, 43, 44, 45
 ONLY_OURS, ROOM_STOP, OVER_RESTART = 51, 10000, 11000
+MAP, FIT, CONNECT, MAP_FIX = 52, 53, 54, 20000
+PANEL_LOGS, PANEL_CONNECT, PANEL_UNLINK, PANEL_CLOSE, PANEL_GO = 56, 58, 59, 60, 61
 OPEN_APP, COPY_SERVICE, STOP_PROGRAM, ROW_GO = 1000, 3000, 5000, 7000
 
 
@@ -66,12 +68,60 @@ class App:
             assert time.time() < end, "never showed %r without %r:\n%s" % (texts, without, screen)
             time.sleep(0.03)
 
+    def front(self):
+        """Brings the window in front, which the pointer needs for lists and menus. macOS may leave
+        the app behind the one the person at the Mac is using, so System Events is asked too."""
+        self.do("activate")
+        subprocess.run(["/usr/bin/osascript", "-e", 'tell application "System Events" to set frontmost of (first process whose unix id is %d) to true' % self.p.pid],
+                       capture_output=True, timeout=20)
+        time.sleep(0.2)
+
+    def pointed(self, click, shows, without=()):
+        """A click that needs the window in front, again if the person at the Mac took that back."""
+        for _ in range(10):
+            self.front()
+            self.do(click)
+            end = time.time() + 1.5
+            while time.time() < end:
+                screen = self.tell("screen")
+                if shows in screen and not any(t in screen for t in without):
+                    return
+                time.sleep(0.05)
+        raise AssertionError("%s never showed %r:\n%s" % (click, shows, self.tell("screen")))
+
     def logged(self, text):
         """Waits for the log view, which draws a moment after the lines come."""
         end = time.time() + 5
         while text not in self.tell("logtext"):
             assert time.time() < end, "the log never showed %r:\n%s" % (text, self.tell("logtext"))
             time.sleep(0.05)
+
+    def drawn(self):
+        """The map: where its islands, cards and words are, what is looked at, and the card's words."""
+        found = {"islands": {}, "names": {}, "panel": "", "look": ""}
+        for line in self.tell("map").splitlines():
+            f = line.split()
+            if f[0] == "size":
+                found["size"] = line
+            elif f[0] == "isle" and len(f) > 8:
+                found["names"][f[7]] = f[6]
+                found[f[6]] = tuple(float(x) for x in f[1:5])
+                found["islands"][f[6]] = f[8]
+            elif f[0] == "card":
+                found[f[-2]] = tuple(float(x) for x in f[1:5])
+            elif f[0] == "pill":
+                found[f[4]] = (float(f[1]), float(f[2]))
+            elif f[0] in ("panel", "focus"):
+                found["panel" if f[0] == "panel" else "look"] = line
+        return found
+
+    def click_at(self, spot):
+        """A real click at a place of the map: its middle when a box, else the point."""
+        x, y = (spot[0] + spot[2] / 2, spot[1] + spot[3] / 2) if len(spot) == 4 else spot
+        self.do("point %d %d" % (x, y))
+
+    def drag(self, a, b):
+        self.do("drag %d %d %d %d" % (a[0] + a[2] / 2, a[1] + a[3] / 2, b[0] + b[2] / 2, b[1] + b[3] / 2))
 
     def motions(self):
         """What started moving since the last call: (kind, milliseconds, milliseconds before)."""
@@ -118,7 +168,7 @@ def cpu_seconds(pid):
 
 def resting(app, page):
     """What the page costs while nobody touches it: the share of a core, and the footprint."""
-    app.do("activate")
+    app.front()
     app.do("rest 12000")
     time.sleep(2)
     used, began = cpu_seconds(app.p.pid), time.time()
@@ -152,11 +202,11 @@ def settings_story(app, port):
     resting(app, "Logs")
 
     app.do("menu %d" % SETTINGS)
-    app.see("Memory for all workspaces: ", "Keep free on disk: 10 GB")
+    app.see("Memory for all islands: ", "Keep free on disk: 10 GB")
     app.shot("settings")
-    app.do("activate")
+    app.front()
     app.do("slide %d 2" % SET_MEMORY)  # the pointer at the slider's start: 1 GB
-    app.see("Memory for all workspaces: 1 GB", "Saved memory_mb", "Over the limit: agent-1")
+    app.see("Memory for all islands: 1 GB", "Saved memory_mb", "Over the limit: agent-1")
     assert kept()["memory_mb"] == 1024
     app.shot("settings-over")
     app.do("click %d" % OVER_RESTART)
@@ -168,11 +218,11 @@ def settings_story(app, port):
     app.see("notes · Stopped")
     app.do("click %d" % START_STOP)
     app.see("No room: agent-1 needs")
-    app.shot("refused-workspace")
+    app.shot("refused-island")
     app.do("click %d" % SETTINGS)  # Change the limit
-    app.see("Memory for all workspaces: 1 GB")
+    app.see("Memory for all islands: 1 GB")
     app.do("click %d" % USUAL_MEMORY)
-    app.see("Saved memory_mb", without=["Memory for all workspaces: 1 GB"])
+    app.see("Saved memory_mb", without=["Memory for all islands: 1 GB"])
     assert kept()["memory_mb"] == usual["memory_mb"]
     app.do("click %d" % ROOM_AGAIN)
     app.do("row agent-1")
@@ -180,20 +230,20 @@ def settings_story(app, port):
     W.say("a limit set by sliding refuses a start, says why, and Try Again starts it once there is room")
 
     app.do("menu %d" % SETTINGS)
-    app.see("Cores for each workspace: 2")
+    app.see("Cores for each island: 2")
     app.do("slide %d 2" % SET_CPUS)
-    app.see("Cores for each workspace: 1", "Saved cpus")
+    app.see("Cores for each island: 1", "Saved cpus")
     app.do("click %d" % USUAL_CPUS)
-    app.see("Cores for each workspace: 2")
+    app.see("Cores for each island: 2")
     app.do("enter %d 11" % TYPE_KEEP)
     app.see("Keep free on disk: 11 GB", "Saved keep_free_mb")
     app.do("click %d" % USUAL_KEEP)
     app.see("Keep free on disk: 10 GB")
     app.do("click %d" % IDLE_5)
-    app.see("Stop idle workspaces after: 5 minutes", "Saved idle_minutes")
+    app.see("Stop idle islands after: 5 minutes", "Saved idle_minutes")
     assert kept()["idle_minutes"] == 5
     app.do("click %d" % USUAL_IDLE)
-    app.see("Stop idle workspaces after: 10 minutes")
+    app.see("Stop idle islands after: 10 minutes")
     assert kept()["cpus"] == usual["cpus"] and kept()["keep_free_mb"] == usual["keep_free_mb"]
     W.say("settings are saved as they change and go back to the usual ones")
 
@@ -205,7 +255,7 @@ def settings_story(app, port):
     app.see(without=["%d  node" % port])
     app.shot("this-mac-nothing")
     app.do("filter ")
-    app.do("activate")
+    app.front()
     app.do("click %d" % ONLY_OURS)  # the switch
     app.see("only-ours=true", "%d  node" % port)
     app.shot("this-mac-ours")
@@ -227,7 +277,7 @@ def fake_story():
         for part in stopped["apps"]:
             part["status"] = "stopped"
         app = App(home)
-        app.see("5 of 6 workspaces are running.", "agent-2", seconds=30)
+        app.see("5 of 6 islands are running.", "agent-2", seconds=30)
         rows = [l for l in app.tell("screen").splitlines() if "agent-" in l]
         assert rows.index(next(l for l in rows if "agent-2 " in l)) < rows.index(next(l for l in rows if "agent-10" in l))
         time.sleep(4.5)
@@ -242,17 +292,199 @@ def fake_story():
         app.do("click %d" % START_STOP)
         app.see("No room: checkout needs", "could stop agent-1", "could stop agent-10", "could stop search")
         app.shot("fake-refused")
-        app.do("activate")
+        app.front()
         app.do("click %d" % (ROOM_STOP + 1))  # Stop agent-10
         app.see(without=["could stop agent-10"])
         assert any(path.endswith("/3/stop") for _, path, _ in fake.requests)
         fake.refuse = None
         app.do("click %d" % ROOM_AGAIN)
         app.see("checkout  notes · Ready", without=["No room:"])
+        app.do("menu %d" % MAP)
+        app.see("Map  6 islands · 1 needs you")
+        drawn = app.tell("map").splitlines()
+        isles = [l.split()[6] for l in drawn if l.startswith("isle ")]
+        assert sorted(isles) == sorted(w["name"] for w in fake.workspaces.values()), drawn
+        app.shot("fake-map")
+        app.do("menu %d" % FIT)
+        app.do("mappress %d" % (MAP_FIX + isles.index("agent-2")))
+        end = time.time() + 5
+        while not any(path.endswith("/2/reset") for _, path, _ in fake.requests):
+            assert time.time() < end, "the fix on the island asked for nothing"
+            app.tell("screen")
+        map_story(app, fake)
         app.p.stdin.write("quit\n")
         app.p.wait(5)
     W.shutil.rmtree(home)
     W.say("a refusal names what can be stopped, one button each (pretend daemon)")
+
+
+def map_story(app, fake):
+    """The map by pointer and keys: a card, a focus, a link dragged and taken away, an island moved."""
+    def asked(method, end):
+        end_at = time.time() + 5
+        while not any(m == method and p.endswith(end) for m, p, _ in fake.requests):
+            assert time.time() < end_at, "nothing was asked for %s %s:\n%s" % (method, end, app.tell("screen"))
+            app.tell("screen")
+
+    def links():
+        return [(p, b) for m, p, b in fake.requests if "/links" in p]
+
+    app.front()
+    app.do("menu %d" % MAP)
+    app.see("Map  6 islands")
+    time.sleep(0.5)
+    drawn = app.drawn()
+    app.motions()
+    app.click_at(drawn["c:1:web"])
+    drawn = app.drawn()
+    assert "panel web | App of agent-1 | localhost:" in drawn["panel"] and "Uses db" in drawn["panel"], drawn["panel"]
+    assert "focus 1 " in drawn["look"] and drawn["islands"]["agent-1"] == "false" and drawn["islands"]["search"] == "true"
+    assert "focus" in app.kinds()
+    app.shot("map-card")
+    app.do("key escape")
+    app.do("key escape")
+    drawn = app.drawn()
+    assert not drawn["panel"] and "focus 0 " in drawn["look"] and set(drawn["islands"].values()) == {"false"}
+    # A link: dragged from the app of one island onto the app of another.
+    app.motions()
+    app.drag(drawn["c:1:web"], drawn["c:2:web"])
+    asked("POST", "/1/links")
+    assert links()[-1][1] == {"to": 2, "app": "web", "name": ""}
+    app.see("Map  ")
+    end = time.time() + 5
+    while "l:1:WEB_URL" not in app.drawn():
+        assert time.time() < end
+    assert "grow" in app.kinds(), "a new link must grow from its start"
+    app.shot("map-linked")
+    app.click_at(app.drawn()["l:1:WEB_URL"])
+    assert "panel WEB_URL | agent-1 uses web of agent-2" in app.drawn()["panel"]
+    app.do("click %d" % PANEL_UNLINK)
+    asked("DELETE", "/1/links/WEB_URL")
+    end = time.time() + 5
+    while "l:1:WEB_URL" in app.drawn():
+        assert time.time() < end
+    # Connect with the keyboard: the dialog, and the palette that offers it.
+    app.do("toolbar %d" % CONNECT)
+    app.see("Sheet: Connect")
+    app.shot("map-connect")
+    app.do("answer 0")
+    asked("POST", "/links")
+    app.do("menu %d" % PALETTE)
+    app.do("search connect")
+    app.see("* Connect…")
+    app.do("key return")
+    app.see("Sheet: Connect")
+    app.do("key escape")
+    app.see("Sheet: \n")
+    # The arrows walk the map, Return opens a card and Escape puts it away.
+    app.do("menu %d" % FIT)
+    app.do("key down")
+    app.do("key down")
+    app.do("key return")
+    assert app.drawn()["panel"]
+    app.do("key escape")
+    # An island stays where it is dragged, and takes the other's place.
+    drawn = app.drawn()
+    one, two = drawn["agent-1"], drawn["agent-2"]
+    app.motions()
+    app.do("drag %d %d %d %d" % (one[0] + one[2] / 2, one[1] + 20, two[0] + two[2] / 2, two[1] + 20))
+    end = time.time() + 5
+    while app.drawn()["agent-1"][:2] != two[:2]:
+        assert time.time() < end, "the island didn't stay: %s %s" % (app.drawn()["agent-1"], two)
+    assert app.drawn()["agent-2"][:2] == one[:2]
+    assert "move" in app.kinds()
+    said = app.tell("ax")
+    assert "AXList Map" in said and "AXButton Island agent-1, project notes" in said and "AXButton web, app of agent-1" in said, said
+    app.do("key escape")
+    W.say("the map answers the pointer and the keys: cards, focus, links made and taken away, islands moved")
+
+
+def link_story(app):
+    """With agent-1 ready: an island of a second project whose app is linked to its, on the real
+    daemon, until it really answers with what agent-1's app says."""
+    repo = os.path.join(W.HOME, "shop")
+    os.makedirs(repo)
+    with open(os.path.join(repo, "pulo.yaml"), "w") as f:
+        f.write("version: 1\nname: shop\napps:\n  web:\n    run: node server.js\n    health: /health\n")
+    with open(os.path.join(repo, "server.js"), "w") as f:
+        f.write("""const http = require('node:http')
+http.createServer(async (request, response) => {
+  if (request.url === '/health') return response.end('ok')
+  if (!process.env.WEB_URL) return response.end('not linked')
+  const peer = await fetch(process.env.WEB_URL)
+  response.end(await peer.text())
+}).listen(process.env.PORT)
+""")
+    subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True, timeout=10)
+    W.git("add", ".", cwd=repo)
+    W.git("commit", "-qm", "A shop front", cwd=repo)
+    app.do("menu %d" % ADD)
+    app.do("folder " + repo)
+    app.see("The commands of shop haven't been approved")
+    app.do("press %d" % TRUST)
+    app.see("No islands in shop yet.")
+    app.do("toolbar %d" % NEW)
+    app.do("type 1 front")
+    app.do("answer 0")
+    app.see("front  shop · Ready", seconds=60)
+    front = json.loads(W.pulo("show", "front", "--json", cwd=repo))
+    port = front["apps"][0]["port"]
+    assert W.get(port, "/peer")[1] == "not linked"
+
+    app.front()
+    app.do("menu %d" % MAP)
+    app.see("Map  2 islands")
+    time.sleep(1)
+    drawn = app.drawn()
+    ids = {name: int(key.split(":")[1]) for key, name in drawn["names"].items()}
+    app.shot("map")
+    resting(app, "Map")
+    began = time.time()
+    app.drag(drawn["c:%d:web" % ids["front"]], drawn["c:%d:web" % ids["agent-1"]])
+    end = time.time() + 30
+    while True:
+        status, body = 0, ""
+        try:
+            status, body = W.get(port, "/peer")
+        except OSError:
+            pass
+        if W.NOTES in body:
+            break
+        assert time.time() < end, "front never used agent-1: %s %s\n%s" % (status, body, app.tell("screen"))
+        time.sleep(0.2)
+    W.times.append(("a link dragged, until the app answers with the other's page", time.time() - began))
+    said = json.loads(W.pulo("show", "front", "--json", cwd=repo))["links"]
+    assert [(x["name"], x["island"], x["status"]) for x in said] == [("WEB_URL", "agent-1", "ready")], said
+    pill = "l:%d:WEB_URL" % ids["front"]
+    app.see("Map  2 islands")
+    end = time.time() + 10
+    while pill not in app.drawn():
+        assert time.time() < end, app.tell("map")
+    time.sleep(1)
+    app.shot("map-linked")
+    app.click_at(app.drawn()[pill])
+    assert "panel WEB_URL | front uses web of agent-1" in app.drawn()["panel"]
+    app.shot("map-link-card")
+    app.do("click %d" % PANEL_UNLINK)
+    end = time.time() + 30
+    while True:
+        try:
+            if W.get(port, "/peer")[1] == "not linked":
+                break
+        except OSError:
+            pass
+        assert time.time() < end, "front still uses agent-1"
+        time.sleep(0.2)
+    W.say("a link dragged on the map made one app really use another, and taking it away undid that")
+
+    app.do("row front")
+    app.see("front  shop · Ready")
+    app.do("menu %d" % REMOVE)
+    app.see("Sheet: Remove front?")
+    app.do("answer 0")
+    app.see("No islands in shop yet.", seconds=30)
+    app.do("row agent-1")
+    app.see("agent-1  notes · Ready")
 
 
 def motion_story(app):
@@ -324,7 +556,7 @@ def motion_story(app):
     assert ("dialog-out", 110, 0) in app.motions()
 
     time.sleep(2)
-    app.do("activate")
+    app.front()
     app.do("rest 12000")
     time.sleep(1)
     used, began = cpu_seconds(app.p.pid), time.time()
@@ -349,26 +581,27 @@ def pointer_story(app, url, path):
             assert time.time() < end, "%s said %r" % (command, got)
             time.sleep(0.05)
 
-    app.do("activate")
-    app.do("sideclick This Mac")
-    app.see("This Mac  Pulo uses")
-    app.do("sideclick agent-1")
-    app.see("agent-1  notes · Ready")
+    app.pointed("sideclick This Mac", "This Mac  Pulo uses")
+    app.pointed("sideclick agent-1", "agent-1  notes · Ready")
     app.do("click %d" % SIDEBAR)  # the sidebar's own button, then the header's
     app.do("click %d" % SIDEBAR)
     app.do("click %d" % NEW)
-    app.see("Sheet: New Workspace")
+    app.see("Sheet: New Island")
     app.do("click 1")  # Cancel
     app.see("Sheet: \n")
     app.do("click %d" % PALETTE)
     app.do("search this mac")
     app.see("* This Mac")
-    app.do("resultclick 0")
-    app.see("Sheet: \n", "This Mac  Pulo uses")
-    app.do("sideclick agent-1")
-    app.see("notes · Ready")
+    app.pointed("resultclick 0", "This Mac  Pulo uses")
+    app.see("Sheet: \n")
+    app.pointed("sideclick agent-1", "notes · Ready")
 
-    app.do("menuclick %d 2" % MORE)  # the second line: Copy Path
+    for _ in range(5):  # a menu only takes the keys while the app is in front
+        app.front()
+        app.do("menuclick %d 2" % MORE)  # the second line: Copy Path
+        time.sleep(0.5)
+        if app.tell("clipboard").strip() == path:
+            break
     assert said("clipboard", "/") == path
     app.do("click %d" % COPY_SERVICE)
     said("clipboard", "postgres://")
@@ -392,8 +625,7 @@ def pointer_story(app, url, path):
     said("following", "false")
     app.do("click %d" % JUMP)
     said("following", "true")
-    app.do("menuclick %d 1" % PICK_LOG)  # the first source after All
-    app.see("Log ", without=["Log all:"])
+    app.pointed("menuclick %d 1" % PICK_LOG, "Log ", without=["Log all:"])  # the first source after All
     app.do("log 0")
     app.do("click %d" % TAB_STATS)
     app.see("CPU, ")
@@ -422,10 +654,7 @@ def pointer_story(app, url, path):
     app.see("needs you.")
     app.do("click %d" % NEED_FIX)  # the fix, on Home
     app.see("Everything is running.", seconds=30)
-    app.do("activate")
-    time.sleep(0.3)
-    app.do("sideclick agent-1")
-    app.see("agent-1  notes · Ready")
+    app.pointed("sideclick agent-1", "agent-1  notes · Ready")
     W.say("every kind of button works under the pointer, as do tabs, rows, results and menus")
 
 
@@ -514,22 +743,22 @@ def story():
     app.shot("not-approved")
     app.cannot("toolbar %d" % NEW)
     app.do("click %d" % TRUST)
-    app.see("No workspaces in notes yet.", "Can: create")
+    app.see("No islands in notes yet.", "Can: create")
     if SHOTS:
-        app.do("activate")
+        app.front()
     app.shot("no-workspaces")
 
     app.do("toolbar %d" % NEW)
-    app.see("Sheet: New Workspace")
+    app.see("Sheet: New Island")
     app.shot("new")
     app.do("key escape")
-    app.see("Sheet: \n", "No workspaces in notes yet.")
+    app.see("Sheet: \n", "No islands in notes yet.")
     app.do("toolbar %d" % NEW)
-    app.see("Sheet: New Workspace")
+    app.see("Sheet: New Island")
     began = time.time()
     app.motions()
     app.do("answer 0")
-    app.see("Creating", "Copy the code", ">2   agent-1")
+    app.see("Creating", "Copy the code", ">3   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
@@ -558,7 +787,7 @@ def story():
     W.pulo("run", "agent-1", "--", "echo", "hello from an agent")
     app.see("run-", "hello from an agent")
     if SHOTS:  # The window's buttons only have their colours while it is in front.
-        app.do("activate")
+        app.front()
     app.shot("ready")
     app.do("menu %d" % SIDEBAR)
     app.shot("sidebar-hidden")
@@ -638,7 +867,7 @@ def story():
     app.see("  web  app  ", "  db  service  ", "% CPU", "CPU, ", "Memory, ")
     app.shot("stats")
     app.do("menu %d" % SETTINGS)
-    app.see("Memory for all workspaces: ", " GB", "Stop idle workspaces after: ")
+    app.see("Memory for all islands: ", " GB", "Stop idle islands after: ")
     app.shot("settings")
     app.do("row agent-1")
     app.see("agent-1  notes · Ready")
@@ -654,6 +883,7 @@ def story():
     app.do("row This Mac")
     app.see("This Mac  Pulo uses", "%d  node" % port, "notes  agent-1")
     app.shot("this-mac")
+    link_story(app)
     app.do("size 700 460")
     app.do("row agent-1")
     app.shot("small")
@@ -721,10 +951,8 @@ def story():
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     app.motions()
-    app.do("activate")  # a window behind takes the first click to come forward
-    time.sleep(0.5)
-    app.do("click 0")  # Remove, in red
-    app.see("No workspaces in notes yet.", ">1 notes")
+    app.pointed("click 0", "Sheet: \n")  # Remove, in red; a window behind takes the first click to come forward
+    app.see("No islands in notes yet.", ">2 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")

@@ -1,0 +1,276 @@
+/// What an island keeps for life, its colour and its place on the map, and what the map says of
+/// each island. No AppKit.
+namespace pulo_mac
+
+/// Teal, blue, pink, sand, lime and sky: apart from each other and from the colours of state.
+const HUES: [u64; 6] = [0x35C9B8, 0x5C9DFF, 0xF57BA8, 0xDDB67A, 0xC6D95B, 0x7FD4F0]
+
+/// An island's colour, by its number in `HUES`, and its cell of the map.
+@derive(Copy, Eq) pub struct Kept { pub id: i64, pub hue: u64, pub col: u64, pub row: u64 }
+
+/// An app, service or running program. `use_line` is what it uses now, or how it is doing.
+@derive(Eq) pub struct Part { pub name: str, pub kind: str, pub title: str, pub address: str, pub use_line: str, pub status: str }
+/// A variable of an island that leads to an app of another.
+@derive(Eq) pub struct Tie { pub name: str, pub to: i64, pub island: str, pub app: str, pub url: str, pub ready: bool, pub broken: bool, pub replaces: bool }
+/// An island as the map shows it. `progress` has a number for each step of its making: 0 to come,
+/// 1 done, 2 running, 3 failed.
+@derive(Eq) pub struct Isle {
+    pub id: i64
+    pub name: str
+    pub project: str
+    pub hue: u64
+    pub col: u64
+    pub row: u64
+    pub status: str
+    pub agents: i64
+    pub parts: Vec<Part>
+    /// Which part uses which, by their names.
+    pub uses: Vec<(str, str)>
+    pub ties: Vec<Tie>
+    pub progress: Vec<u64>
+    pub doing: str
+    pub fix: Option<Need>
+    /// Nothing is being done to it, and its project is approved: parts can be restarted.
+    pub can_change: bool
+}
+/// An app that can be linked to, and a link there is: for Connect and the palette, on any page.
+@derive(Eq) pub struct Target { pub id: i64, pub island: str, pub project: str, pub app: str }
+@derive(Eq) pub struct LinkRef { pub id: i64, pub island: str, pub name: str, pub to: str }
+
+/// What was kept of the islands, as `kept_text` wrote it.
+pub fn recall_islands(mut m: Model, text: str) {
+    m.kept = []
+    for one in text.split(";") {
+        let f = one.split(":")
+        if f.len() != 4 { continue }
+        let n: Vec<i64> = []
+        for part in f { n.push(std.num.parse_i64(part) catch { std.Malformed { .. } | std.Overflow { .. } => -1 }) }
+        if n[0] < 0 || n[1] < 0 || n[2] < 0 || n[3] < 0 || n[2] > 100 || n[3] > 100 { continue }
+        m.kept.push(Kept { id: n[0], hue: n[1].to_u64() % 6, col: n[2].to_u64(), row: n[3].to_u64() })
+    }
+}
+
+/// What to keep for the next launch.
+pub fn kept_text(m: Model) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in m.kept { out.push_str("${k.id}:${k.hue}:${k.col}:${k.row};") }
+    out.to_str() ?? ""
+}
+
+fn hue_of(m: Model, id: i64) -> u64 {
+    for k in m.kept { if k.id == id { return HUES[k.hue] } }
+    0
+}
+
+fn least_used(kept: Vec<Kept>) -> u64 {
+    let best: u64 = 0
+    let fewest: u64 = std.u64.MAX
+    for h in 0..6u64 {
+        let n: u64 = 0
+        for k in kept { if k.hue == h { n += 1 } }
+        if n < fewest { fewest = n; best = h }
+    }
+    best
+}
+
+fn taken(kept: Vec<Kept>, col: u64, row: u64) -> bool { (kept.any { k => k.col == col && k.row == row }) }
+
+/// How many columns islands are placed in, so that the map grows about as wide as high.
+fn columns_for(count: u64) -> u64 {
+    let n: u64 = 3
+    while n * n < count { n += 1 }
+    n
+}
+
+/// The first free cell, going out from the corner, in the first `columns` columns.
+fn free_cell(kept: Vec<Kept>, columns: u64) -> (u64, u64) {
+    for k in 0..1000u64 {
+        if k < columns { for r in 0..k { if !taken(kept, k, r) { return (k, r) } } }
+        for c in 0..=std.num.min(k, columns - 1) { if !taken(kept, c, k) { return (c, k) } }
+    }
+    (0, 0)
+}
+
+/// Beside the island it is linked with, where there is room: what uses it on its left, what it
+/// uses on its right, so that a chain reads from left to right, and goes down where the columns end.
+fn beside(kept: Vec<Kept>, at: Kept, uses: bool, columns: u64) -> Option<(u64, u64)> {
+    if uses {
+        if at.col > 0 {
+            for row in [at.row, at.row + 1] { if !taken(kept, at.col - 1, row) { return .Some((at.col - 1, row)) } }
+        }
+    } else if at.col + 1 < columns && !taken(kept, at.col + 1, at.row) {
+        return .Some((at.col + 1, at.row))
+    }
+    for (col, row) in [(at.col + 1, at.row), (at.col, at.row + 1)] { if col < columns && !taken(kept, col, row) { return .Some((col, row)) } }
+    if at.col > 0 && !taken(kept, at.col - 1, at.row) { return .Some((at.col - 1, at.row)) }
+    if at.row > 0 && !taken(kept, at.col, at.row - 1) { return .Some((at.col, at.row - 1)) }
+    .None
+}
+
+fn uses_island(a: client.Workspace, b: client.Workspace) -> bool { (a.links.any { l => l.to == b.id }) }
+
+fn linked(a: client.Workspace, b: client.Workspace) -> bool { uses_island(a, b) || uses_island(b, a) }
+
+/// Gives each island that has none a colour and a cell; those of islands that are gone come free.
+/// Nothing that has a place is moved.
+fn place(mut m: Model) {
+    let there: Vec<i64> = []
+    for w in m.workspaces { there.push(w.id) }
+    m.kept.retain { k => there.contains(k.id) }
+    // Those that none of the others uses come first: chains are then placed from their start.
+    let fresh: Vec<(bool, i64)> = []
+    for w in m.workspaces {
+        if (m.kept.any { k => k.id == w.id }) { continue }
+        let used = (m.workspaces.any { o => o.id != w.id && uses_island(o, w) && !uses_island(w, o) && !(m.kept.any { k => k.id == o.id }) })
+        fresh.push((used, w.id))
+    }
+    fresh.sort_by_key { f => f }
+    // Islands that are linked are placed one after another, so that they end up side by side. The
+    // largest groups go first, while there is a whole row for them.
+    let groups: Vec<Vec<i64>> = []
+    let order: Vec<i64> = []
+    for (_, id) in fresh {
+        if order.contains(id) { continue }
+        let at_start = order.len()
+        let i = at_start
+        order.push(id)
+        while i < order.len() {
+            if ws_at(m, order[i]) is .Some(a) {
+                for (_, other) in fresh {
+                    if order.contains(other) { continue }
+                    if ws_at(m, other) is .Some(b) && linked(m.workspaces[a], m.workspaces[b]) { order.push(other) }
+                }
+            }
+            i += 1
+        }
+        let group: Vec<i64> = []
+        for n in at_start..order.len() { group.push(order[n]) }
+        groups.push(move group)
+    }
+    groups.sort_by_key { g => -(g.len().to_i64()) }
+    let columns = columns_for(m.kept.len() + order.len())
+    order = []
+    for g in groups { for id in g { order.push(id) } }
+    for id in order {
+        let .Some(a) = ws_at(m, id) else { continue }
+        let spot: Option<(u64, u64)> = .None
+        for k in m.kept {
+            if ws_at(m, k.id) is .Some(b) && linked(m.workspaces[a], m.workspaces[b]) {
+                spot = beside(m.kept, k, uses_island(m.workspaces[a], m.workspaces[b]), columns)
+                if spot is .Some(_) { break }
+            }
+        }
+        let (col, row) = spot ?? free_cell(m.kept, columns)
+        m.kept.push(Kept { id: id, hue: least_used(m.kept), col: col, row: row })
+    }
+}
+
+fn port_of(address: str) -> str {
+    let parts = address.split(":")
+    ":${parts[parts.len() - 1]}"
+}
+
+/// How much memory a part may take, -1 when there is no limit or it can't be told.
+fn limit_of(m: Model, id: i64, part: str) -> i64 {
+    if !m.stats_known || m.history.is_empty() { return -1 }
+    for u in m.history[m.history.len() - 1].workspaces {
+        if u.id != id { continue }
+        for p in u.parts { if p.name == part && p.memory_limit > 0 { return p.memory_limit } }
+    }
+    -1
+}
+
+fn part_line(m: Model, id: i64, name: str, kind: str, status: str) -> str {
+    match status {
+        "ready" => {}
+        "running" => {}
+        "unhealthy" => return "Has errors"
+        "starting" => return "Starting…"
+        "stopped" => return "Stopped"
+        _ => return "Not running"
+    }
+    let memory = memory_now(m, id, name)
+    if kind != "service" { return "${cpu_text(m, id, name)} · $memory" }
+    let limit = limit_of(m, id, name)
+    if limit > 0 { "$memory of ${memory_text(limit)}" } else { memory }
+}
+
+fn part(m: Model, id: i64, name: str, kind: str, title: str, address: str, status: str) -> Part {
+    let said = client.clean(name, false)
+    Part {
+        name: said.clone(), kind: kind.clone(), title: client.clean(title, false), address: client.clean(address, false)
+        use_line: part_line(m, id, name, kind, status), status: client.clean(status, false)
+    }
+}
+
+fn isle(m: Model, w: client.Workspace, k: Kept) -> Isle {
+    let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
+    let parts: Vec<Part> = []
+    for a in w.apps { parts.push(part(m, w.id, a.name, "app", a.name, address(a.url), a.status)) }
+    for x in w.services { parts.push(part(m, w.id, x.name, "service", x.name, port_of(x.address), x.status)) }
+    for p in w.programs {
+        if p.status != "running" { continue }
+        parts.push(part(m, w.id, "run-${p.id}", "program", p.command, ":${p.port}", p.status))
+    }
+    let uses: Vec<(str, str)> = []
+    for u in w.uses { uses.push((client.clean(u.from, false), client.clean(u.to, false))) }
+    let ties: Vec<Tie> = []
+    for l in w.links {
+        let broken = false
+        if ws_at(m, l.to) is .Some(i) {
+            for a in m.workspaces[i].apps { if a.name == l.app && m.workspaces[i].status == "degraded" && a.status != "ready" { broken = true } }
+        }
+        ties.push(Tie { name: client.clean(l.name, false), to: l.to, island: client.clean(l.island, false), app: client.clean(l.app, false), url: address(client.clean(l.url, false)), ready: l.status == "ready", broken: broken, replaces: l.replaces })
+    }
+    let progress: Vec<u64> = []
+    let doing = ""
+    if w.status == "creating" && w.operation is .Some(op) && op.status == "running" {
+        for i in 0..op.steps.len() {
+            let s = op.steps[i].clone()
+            progress.push(match s.status { "done" => 1u64, "running" => 2u64, "failed" => 3u64, _ => 0u64 })
+            if s.status == "running" { doing = "step ${i + 1} of ${op.steps.len()} · ${client.clean(step_words(op.kind, s.name), false)}" }
+        }
+    }
+    Isle {
+        id: w.id, name: client.clean(w.name, false), project: project.clone(), hue: HUES[k.hue], col: k.col, row: k.row, status: w.status.clone(), agents: w.agents
+        parts: move parts, uses: move uses, ties: move ties, progress: move progress, doing: move doing, fix: need(m, w, project), can_change: m.link is .Up && !busy(m, w) && trusted(m, w.project) && (w.status == "ready" || w.status == "degraded")
+    }
+}
+
+/// All the islands, or only the one numbered `only`, in reading order.
+fn isles(m: Model, only: i64) -> Vec<Isle> {
+    let out: Vec<Isle> = []
+    for k in m.kept {
+        if only != 0 && k.id != only { continue }
+        if ws_at(m, k.id) is .Some(i) { out.push(isle(m, m.workspaces[i].clone(), k)) }
+    }
+    out.sort_by_key { x => (x.row, x.col) }
+    out
+}
+
+fn targets(m: Model) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for w in m.workspaces {
+        let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
+        for a in w.apps { out.push(Target { id: w.id, island: client.clean(w.name, false), project: project.clone(), app: client.clean(a.name, false) }) }
+    }
+    out
+}
+
+fn link_refs(m: Model) -> Vec<LinkRef> {
+    let out: Vec<LinkRef> = []
+    for w in m.workspaces {
+        for l in w.links { out.push(LinkRef { id: w.id, island: client.clean(w.name, false), name: client.clean(l.name, false), to: client.clean(l.island, false) }) }
+    }
+    out
+}
+
+/// The island stays in this cell from now on; one that was there takes its old one.
+fn stay_at(mut m: Model, id: i64, col: u64, row: u64) {
+    let .Some(mine) = m.kept.find_index { k => k.id == id } else { return }
+    let was = m.kept[mine]
+    if (m.kept.find_index { k => k.col == col && k.row == row }) is .Some(other) && other != mine {
+        m.kept[other] = Kept { id: m.kept[other].id, hue: m.kept[other].hue, col: was.col, row: was.row }
+    }
+    m.kept[mine] = Kept { id: was.id, hue: was.hue, col: col, row: row }
+}

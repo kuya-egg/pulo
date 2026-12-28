@@ -25,21 +25,21 @@ const HISTORY_MS: i64 = 300_000
 // What the screen is made of.
 
 /// What the right side shows.
-@derive(Copy, Eq) pub enum Page { Home, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
+@derive(Copy, Eq) pub enum Page { Home, Map, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
 /// A workspace's tabs.
 @derive(Copy, Eq) pub enum Tab { Overview, Logs, Stats }
 /// The daemon.
 @derive(Eq) pub enum Link { Starting, Up, Down { why: str } }
 /// One sidebar line; `symbol` is an SF Symbol name.
-@derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool, pub status: str = "" }
+@derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool, pub status: str = "", pub hue: u64 = 0 }
 /// An app, service or program. `id` is a program's number, 0 for the others.
 @derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "" }
 /// The one thing to do about something that needs the person.
 @derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look }
 /// What needs the person, on Home. `what` is the app or service to restart.
-@derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "" }
+@derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "", pub hue: u64 = 0 }
 /// A workspace's line on Home.
-@derive(Eq) pub struct HomeRow { pub id: i64, pub name: str, pub project: str, pub status: str, pub url: str, pub cpu: str, pub memory: str, pub open: bool }
+@derive(Eq) pub struct HomeRow { pub id: i64, pub name: str, pub project: str, pub status: str, pub url: str, pub cpu: str, pub memory: str, pub open: bool, pub hue: u64 = 0 }
 /// A line of the log. `at_ms` is 0 when its time isn't known.
 @derive(Eq) pub struct LogRow { pub seq: u64, pub source: str, pub at_ms: i64, pub text: str, pub error: bool }
 /// A line over the last few minutes, its present number beside it. `points` stand in thousandths
@@ -112,6 +112,8 @@ const HISTORY_MS: i64 = 300_000
     pub logs: bool = false
     pub stop_program: bool = false
     pub tabs: bool = false
+    /// There is an island with an app that another could use.
+    pub connect: bool = false
 }
 /// Everything the window shows.
 @derive(Eq) pub struct Screen {
@@ -148,6 +150,12 @@ const HISTORY_MS: i64 = 300_000
     pub measured: Option<Measured>
     pub prefs: Option<Prefs>
     pub room: Option<Room>
+    /// The island's colour on its own page, 0 elsewhere.
+    pub hue: u64
+    /// Those the map shows: all on the Map page, one on its own page.
+    pub isles: Vec<Isle>
+    pub targets: Vec<Target>
+    pub links: Vec<LinkRef>
     /// This Mac: what the table is narrowed to, and how many lines that leaves out.
     pub filter: str
     pub only_ours: bool
@@ -208,6 +216,16 @@ pub enum Ask {
     Trust { project: i64 }
     StopProgram { id: i64 }
     Retry
+    /// Island `from` uses `app` of island `to` through `name`, "" for the usual one.
+    Connect { from: i64, to: i64, app: str, name: str }
+    Disconnect { id: i64, name: str }
+    /// The island was dragged here.
+    Place { id: i64, col: u64, row: u64 }
+    /// One app of an island, by number.
+    OpenPart { id: i64, app: str }
+    /// The log of one part, "" for all.
+    ShowLogs { id: i64, source: str }
+    RestartPart { id: i64, name: str }
 }
 /// What must happen now.
 pub enum Do {
@@ -224,7 +242,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect }
 
 struct Flight {
     id: u64
@@ -259,6 +277,7 @@ pub struct Model {
     workspaces: Vec<client.Workspace> = []
     loaded: bool = false
     selected: Page = .Home
+    kept: Vec<Kept> = []
     tab: Tab = .Overview
     details: bool = false
     /// Nothing is measured while no one can see it.
@@ -351,6 +370,8 @@ fn changes_workspace(call: Call) -> bool {
         .Reset => true
         .Destroy => true
         .StopProgram => true
+        .Connect => true
+        .Disconnect => true
         _ => false
     }
 }
@@ -511,6 +532,7 @@ fn what_can(m: Model) -> Can {
             let running = w.status == "ready" || w.status == "degraded"
             Can {
                 create: can_create(m)
+                connect: can_connect(m)
                 open: (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
                 copy_path: w.path != "" && w.status != "creating" && w.status != "destroying"
                 copy_url: up && running && (w.services.any { s => s.address != "" })
@@ -525,8 +547,12 @@ fn what_can(m: Model) -> Can {
                 stop_program: idle && (w.programs.any { p => p.status == "running" })
             }
         }
-        _ => Can { create: can_create(m) }
+        _ => Can { create: can_create(m), connect: can_connect(m) }
     }
+}
+
+fn can_connect(m: Model) -> bool {
+    m.link is .Up && m.workspaces.len() > 1 && (m.workspaces.any { w => !w.apps.is_empty() })
 }
 
 /// Whether a workspace can be made of some project, wherever one is looking.
@@ -569,7 +595,7 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
     // Until the disk has been told once, ask as often as for the rest.
     let disk_every = if m.disk is .Some(_) { DISK_POLL_NS } else { PORTS_POLL_NS }
     if (m.selected is .Mac || m.selected is .Home) && due(m.asked_disk, disk_every, now_ns) && send(mut m, mut out, get(.Disk, "/v1/disk")) { m.asked_disk = .Some(now_ns) }
-    let measured = match m.selected { .Home => true, .Settings => true, .Workspace { .. } => m.tab != .Logs, _ => false }
+    let measured = match m.selected { .Home => true, .Map => true, .Settings => true, .Workspace { .. } => m.tab != .Logs, _ => false }
     if measured && m.visible && due(m.asked_stats, STATS_POLL_NS, now_ns) && send(mut m, mut out, get(.Stats, "/v1/stats")) { m.asked_stats = .Some(now_ns) }
     if m.selected is .Settings && due(m.asked_settings, SETTINGS_POLL_NS, now_ns) && send(mut m, mut out, get(.Settings, "/v1/settings")) { m.asked_settings = .Some(now_ns) }
     if m.tab == .Logs && current(m) is .Some(i) {
@@ -917,6 +943,42 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
                 let _ = send(mut m, mut out, action(m.workspaces[i].clone(), .StopProgram, "programs/$id/stop", ""))
             }
         }
+        .Connect { from, to, app, name } => {
+            let .Some(i) = ws_at(m, from) else { return out }
+            let w = m.workspaces[i].clone()
+            if m.link is .Up && !busy(m, w) && trusted(m, w.project) {
+                let body = std.json.encode(client.LinkOrder { to: to, app: app.clone(), name: name.clone() })
+                let _ = send(mut m, mut out, action(w, .Connect, "links", move body))
+            } else { not_now(mut out, "connect", w) }
+        }
+        .Disconnect { id, name } => {
+            let .Some(i) = ws_at(m, id) else { return out }
+            let w = m.workspaces[i].clone()
+            // The name goes into the address of the request.
+            if !plain_name(name) { return out }
+            if m.link is .Up && !busy(m, w) && trusted(m, w.project) {
+                let f = about(w, Flight { id: 0, call: .Disconnect, method: "DELETE", target: "/v1/workspaces/$id/links/$name", body: "" })
+                let _ = send(mut m, mut out, move f)
+            } else { not_now(mut out, "disconnect", w) }
+        }
+        .Place { id, col, row } => stay_at(mut m, id, col, row)
+        .OpenPart { id, app } => { if ws_at(m, id) is .Some(i) { open(mut out, m.workspaces[i].clone(), app) } }
+        .ShowLogs { id, source } => {
+            go(mut m, .Workspace { id: id })
+            set_tab(mut m, .Logs)
+            if current(m) is .Some(_) {
+                if m.log_ws != id { reset_log(mut m, id) }
+                pick_source(mut m, source)
+            }
+        }
+        .RestartPart { id, name } => {
+            if ws_at(m, id) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if m.link is .Up && !busy(m, w) && trusted(m, w.project) {
+                    let _ = send(mut m, mut out, action(w, .Restart, "restart", std.json.encode(client.RestartOrder { name: name.clone() })))
+                } else { not_now(mut out, "restart in", w) }
+            }
+        }
         .Retry => {
             m.link = .Starting
             m.failing_since = .None
@@ -966,6 +1028,8 @@ fn doing(f: Flight) -> str {
         .Reset => "reset $name"
         .Destroy => "remove $name"
         .StopProgram => "stop the program in $name"
+        .Connect => "connect $name"
+        .Disconnect => "disconnect $name"
         .Trust => "approve the commands of $name"
         .AddProject => "add the project"
         .Save => "save the setting"
@@ -989,7 +1053,7 @@ fn refused(mut out: Vec<Do>, f: Flight, status: u64, body: str) {
             if f.call is .Create && p.code == "branch_exists" {
                 out.push(.Confirm {
                     title: "Use the existing branch?"
-                    text: client.clean("${p.message}\nThe new workspace can continue on it.", true)
+                    text: client.clean("${p.message}\nThe new island can continue on it.", true)
                     button: "Use Branch"
                     then: .CreateOnBranch { project: f.project, name: f.name.clone(), from: f.from.clone() }
                 })
@@ -1129,6 +1193,10 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
                 else { refused(mut out, f, status, body) }
             } else {
                 if no_room(f.call) { m.refusal = .None }
+                // Nothing runs that would restart: what the daemon says of it is all there is to see.
+                if (f.call is .Connect || f.call is .Disconnect) && (try std.json.decode<client.Operation>(body)) is .Ok(op) && op.status != "running" && !op.notes.is_empty() {
+                    alert(mut out, "${if f.call is .Connect { "Connected" } else { "Disconnected" }} ${client.clean(f.name, false)}", std.text.join(op.notes.clone(), "\n"))
+                }
                 done(mut m, f, body)
             }
         }
@@ -1283,6 +1351,8 @@ fn apply(mut m: Model, mut out: Vec<Do>, move projects: Vec<client.Project>, mov
     m.started_ns = .None
     m.loaded = true
 
+    place(mut m)
+
     let left: Vec<(i64, i64)> = []
     for (ws, op) in m.removing.clone() {
         match ws_at(m, ws) {
@@ -1360,7 +1430,7 @@ fn neighbour(m: Model, before: Vec<Row>, page: Page) -> Page {
 /// What the daemon advises for the terminal, and what that is here. `*` stands for a name.
 const ADVICE: [(str, str); 27] = [
     ("Allow Pulo more with 'pulo settings set memory *', or lower vm.memory or the services' memory in pulo.yaml.", "Allow Pulo more memory in Settings, or ask for less in pulo.yaml."),
-    ("Free some space, such as by removing workspaces you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.", "Free some space, such as by removing workspaces you're done with, or keep less free in Settings."),
+    ("Free some space, such as by removing islands you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.", "Free some space, such as by removing islands you're done with, or keep less free in Settings."),
     ("Run 'pulo start *' to finish creating it.", "Press Start to finish creating it."),
     ("Run 'pulo start *' to continue it.", "Press Start to continue it."),
     ("Start it first: 'pulo start *'.", "Press Start first."),
@@ -1370,20 +1440,20 @@ const ADVICE: [(str, str); 27] = [
     ("Fix that, then run 'pulo start *'.", "Fix that, then press Start."),
     ("Run 'pulo trust' again.", "Read the commands again, then press Trust."),
     ("Read them and approve with 'pulo trust'.", "Open the project's page, read them and press Trust."),
-    ("Pick another name, or remove it with 'pulo rm *'.", "Pick another name, or remove that workspace."),
+    ("Pick another name, or remove it with 'pulo rm *'.", "Pick another name, or remove that island."),
     ("Remove it with 'pulo rm *' and create it again.", "Press Remove, then create it again."),
     ("Wait for it to be created, or remove it with 'pulo rm'.", "Wait for it to be created, or press Remove."),
     ("Look at *, move away what you want to keep, then run 'pulo rm * --force'.", "Look at {1}, move away what you want to keep, then press Remove."),
     ("Look at it first. Then 'pulo rm * --force' and 'pulo new * --reuse-branch' keep its commits.", "Look at it first. Then press Remove and create it again with the same name: its commits can be kept."),
-    ("Remove this workspace, then create it with --reuse-branch or another name.", "Press Remove, then create it again; you can keep the branch, or pick another name."),
+    ("Remove this island, then create it with --reuse-branch or another name.", "Press Remove, then create it again; you can keep the branch, or pick another name."),
     ("Use --reuse-branch to continue on it, or pick another name.", "Continue on it, or pick another name."),
     ("Stop some programs ('pulo ports'), then try again.", "Stop some programs (This Mac lists them), then try again."),
     ("Stop what uses it ('pulo ports'), then try again.", "Stop what uses it (This Mac shows what does), then try again."),
     ("See 'pulo ports', stop them, then try again.", "Find them on This Mac, stop them, then try again."),
-    ("'pulo show *' lists them. A program started with run is stopped and run again instead.", "The workspace's page lists what can be restarted. A program started with run is stopped and run again instead."),
+    ("'pulo show *' lists them. A program started with run is stopped and run again instead.", "The island's page lists what can be restarted. A program started with run is stopped and run again instead."),
     ("Check --from, or repo.base in pulo.yaml.", "Check the branch you started from, or repo.base in pulo.yaml."),
     ("Look at * first. Use --force to remove it anyway.", "Look at {1} first. Press Remove to remove it anyway."),
-    ("'pulo show *' lists its programs.", "The workspace's page lists its programs."),
+    ("'pulo show *' lists its programs.", "The island's page lists its programs."),
     ("It may have been removed; 'pulo ls' lists them.", "It may have been removed; the sidebar lists what there is."),
     ("*Commit or move it, or use --force to remove it anyway.", "{1}Commit or move it, or press Remove to remove it anyway."),
 ]
@@ -1523,6 +1593,7 @@ fn rows(m: Model) -> Vec<Row> {
     let out: Vec<Row> = []
     if !m.loaded { return out }
     out.push(Row { page: .Home, title: "Home", detail: "", symbol: "house", header: false })
+    out.push(Row { page: .Map, title: "Map", detail: "", symbol: "square.grid.3x2", header: false })
     for p in m.projects {
         out.push(Row {
             page: .Project { id: p.id }, title: client.clean(p.name, false), detail: if p.trusted { "" } else { "Not approved" }
@@ -1530,7 +1601,7 @@ fn rows(m: Model) -> Vec<Row> {
         })
         for w in m.workspaces {
             if w.project != p.id { continue }
-            out.push(Row { page: .Workspace { id: w.id }, title: client.clean(w.name, false), detail: status_word(w.status), symbol: status_symbol(w.status), header: false, status: w.status.clone() })
+            out.push(Row { page: .Workspace { id: w.id }, title: client.clean(w.name, false), detail: status_word(w.status), symbol: status_symbol(w.status), header: false, status: w.status.clone(), hue: hue_of(m, w.id) })
         }
     }
     out.push(Row { page: .Mac, title: "This Mac", detail: "", symbol: "desktopcomputer", header: false })
@@ -1541,7 +1612,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, isles: [], targets: [], links: [], filter: "", only_ours: false, hidden: 0, can: Can {}
     }
 }
 
@@ -1555,6 +1626,8 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     let name = client.clean(w.name, false)
     s.title = name.clone()
     s.status = w.status.clone()
+    s.hue = hue_of(m, w.id)
+    if m.tab == .Overview { s.isles = isles(m, w.id) }
     let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
     s.subtitle = "$project · ${status_word(w.status)}"
     s.facts.push(("Branch", client.clean(w.branch, false)))
@@ -1642,7 +1715,7 @@ fn project_screen(m: Model, mut s: Screen, i: u64) {
     if !p.trusted {
         tell(mut s, "The commands of $name haven't been approved.", "They run on your Mac. Read them, then press Trust.")
     } else if !(m.workspaces.any { w => w.project == p.id }) {
-        tell(mut s, "No workspaces in $name yet.", "Press New Workspace to make one.")
+        tell(mut s, "No islands in $name yet.", "Press New Island to make one.")
     }
 }
 
@@ -1867,7 +1940,7 @@ fn need(m: Model, w: client.Workspace, project: str) -> Option<Need> {
         }
         if why == "" { why = "Something in it isn't running." }
     }
-    .Some(Need { page: .Workspace { id: w.id }, name: client.clean(w.name, false), detail: "$project · $why", status: w.status.clone(), fix: fix, what: move what })
+    .Some(Need { page: .Workspace { id: w.id }, name: client.clean(w.name, false), detail: "$project · $why", status: w.status.clone(), fix: fix, what: move what, hue: hue_of(m, w.id) })
 }
 
 fn home_screen(m: Model, mut s: Screen) {
@@ -1889,7 +1962,7 @@ fn home_screen(m: Model, mut s: Screen) {
             home.rows.push(HomeRow {
                 id: w.id, name: client.clean(w.name, false), project: project.clone(), status: w.status.clone(), url: if stopped { "" } else { app_url(w, "") }
                 cpu: if stopped { "–" } else { cpu_text(m, w.id, "") }, memory: if stopped { "–" } else { memory_now(m, w.id, "") }
-                open: m.link is .Up && (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
+                open: m.link is .Up && (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" }), hue: hue_of(m, w.id)
             })
         }
     }
@@ -1897,11 +1970,11 @@ fn home_screen(m: Model, mut s: Screen) {
     home.headline = if home.needs.len() == 1 { "${home.needs[0].name} needs you." }
         else if !home.needs.is_empty() { "${home.needs.len()} things need you." }
         else if working.len() == 1 { "${working[0]} is being worked on." }
-        else if !working.is_empty() { "${working.len()} workspaces are being worked on." }
+        else if !working.is_empty() { "${working.len()} islands are being worked on." }
         else if running == 0 { "Nothing is running." }
         else if running == total { "Everything is running." }
-        else { "$running of $total workspaces are running." }
-    if total == 0 { home.hint = "Press New Workspace to give an agent its own copy." }
+        else { "$running of $total islands are running." }
+    if total == 0 { home.hint = "Press New Island to give an agent its own copy." }
     if m.stats_known && !m.history.is_empty() && m.history[m.history.len() - 1].limit.memory > 0 && m.history[m.history.len() - 1].limit.reserved >= 0 {
         let stats = m.history[m.history.len() - 1].clone()
         home.held = std.num.min(stats.limit.reserved * 1000 / stats.limit.memory, 1000)
@@ -1950,6 +2023,16 @@ fn settings_screen(m: Model, mut s: Screen) {
     })
 }
 
+fn map_screen(m: Model, mut s: Screen) {
+    s.title = "Map"
+    s.isles = isles(m, 0)
+    let n = s.isles.len()
+    let needing: u64 = 0
+    for x in s.isles { if x.fix is .Some(_) { needing += 1 } }
+    if n > 0 { s.subtitle = "${count_word(n.to_i64(), "island")}${if needing == 0 { "" } else if needing == 1 { " · 1 needs you" } else { " · $needing need you" }}" }
+    else if m.loaded { tell(mut s, "No islands yet.", "An island is an agent's own copy of a project. Press New Island to make one.") }
+}
+
 /// The card about a refused start.
 fn room(m: Model) -> Option<Room> {
     let .Some(r) = m.refusal else { return .None }
@@ -1968,9 +2051,12 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Project { id } => { if project_at(m, id) is .Some(i) { project_screen(m, mut s, i) } }
         .Mac => mac_screen(m, mut s)
         .Home => home_screen(m, mut s)
+        .Map => map_screen(m, mut s)
         .Settings => settings_screen(m, mut s)
         .Nothing => {}
     }
+    s.targets = targets(m)
+    s.links = link_refs(m)
     // Over a table there is no place for the card.
     if !(m.selected is .Mac) { s.room = room(m) }
     // The daemon's state comes before anything about the page.

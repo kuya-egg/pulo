@@ -1,0 +1,534 @@
+/// Where everything on the map stands. Islands stand in the cells of a grid with water between
+/// them; in an island apps are on top and what they use is below. A line stays in the gaps: between
+/// the rows and columns of an island's nodes, and in the water, so that it never crosses a node or a
+/// name.
+namespace pulo_mac
+
+const NODE_W: f64 = 196.0
+const NODE_H: f64 = 72.0
+const SMALL_H: f64 = 52.0
+/// Between nodes side by side, and from a row to the one below it.
+const BETWEEN: f64 = 22.0
+const TIER: f64 = 58.0
+const SMALL_TIER: f64 = 10.0
+const PAD: f64 = 24.0
+const NARROW: f64 = 244.0
+/// The water between columns and between rows, where the links run.
+const WATER_X: f64 = 150.0
+const WATER_Y: f64 = 72.0
+/// Between small islands there is less.
+const SMALL_WATER_X: f64 = 110.0
+const SMALL_WATER_Y: f64 = 56.0
+const MARGIN: f64 = 32.0
+const PER_ROW: u64 = 3
+const WHITE_LINE: u64 = 0xF7F8F8
+const AMBER_LINE: u64 = 0xE5A00D
+
+fn head() -> f64 { appkit.MAP_HEAD }
+
+/// What is being looked at: the island the others fade for, what has the ring around it, and an
+/// island being dragged, so far from its place.
+@derive(Copy) struct Look { focus: i64 = 0, lift: i64 = 0, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+/// The islands that stay bright: the one looked at and those linked with it.
+fn bright(isles: Vec<Isle>, focus: i64) -> Vec<i64> {
+    let out: Vec<i64> = [focus]
+    for x in isles {
+        for t in x.ties {
+            if x.id == focus { out.push(t.to) }
+            if t.to == focus { out.push(x.id) }
+        }
+    }
+    out
+}
+
+/// A node's place. `last`: nothing stands to its right.
+@derive(Copy) struct Spot { x: f64, y: f64, w: f64, h: f64, row: u64, first: bool, last: bool, gutter: f64 }
+
+/// An island with its place: `high` is what is drawn, `keeps` what its cell has room for.
+struct Placed { x: f64 = 0.0, y: f64 = 0.0, w: f64, high: f64, keeps: f64, rows: Vec<Vec<u64>>, spots: Vec<Spot> = [], nodes: Vec<u64> = [] }
+
+fn shown_status(x: Isle) -> str { x.status.clone() }
+
+fn part_at(x: Isle, name: str) -> Option<u64> { x.parts.find_index { p => p.name == name } }
+
+/// The rows of an island's nodes: each app under those that use it, services and programs below
+/// all apps. A circle of uses is cut where it closes.
+fn tiers(x: Isle, compact: bool) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if compact {
+        for i in 0..x.parts.len() { if x.parts[i].kind == "app" { out.push([i]) } }
+        return out
+    }
+    let level: Vec<u64> = []
+    let apps: Vec<u64> = []
+    for i in 0..x.parts.len() {
+        level.push(0)
+        if x.parts[i].kind == "app" { apps.push(i) }
+    }
+    // An edge goes down only to an app named later than the user, unless nothing leads back.
+    let edges: Vec<(u64, u64)> = []
+    for (from, to) in x.uses {
+        let .Some(a) = part_at(x, from) else { continue }
+        let .Some(b) = part_at(x, to) else { continue }
+        if a == b || x.parts[a].kind != "app" || x.parts[b].kind != "app" { continue }
+        if reaches(edges, b, a, x.parts.len()) { continue }
+        edges.push((a, b))
+    }
+    for _ in 0..apps.len() { for (a, b) in edges { if level[b] < level[a] + 1 { level[b] = level[a] + 1 } } }
+    let deepest: u64 = 0
+    for i in apps { deepest = std.num.max(deepest, level[i]) }
+    let below = if apps.is_empty() { 0 } else { deepest + 1 }
+    for i in 0..x.parts.len() { if x.parts[i].kind != "app" { level[i] = below } }
+    for l in 0..=below {
+        let row: Vec<u64> = []
+        for i in 0..x.parts.len() {
+            if level[i] != l { continue }
+            row.push(i)
+            if row.len() == PER_ROW { out.push(move row); row = [] }
+        }
+        if !row.is_empty() { out.push(move row) }
+    }
+    out
+}
+
+fn reaches(edges: Vec<(u64, u64)>, from: u64, to: u64, limit: u64) -> bool {
+    let seen: Vec<u64> = [from]
+    let i: u64 = 0
+    while i < seen.len() {
+        for (a, b) in edges { if a == seen[i] && !seen.contains(b) && seen.len() <= limit { seen.push(b) } }
+        i += 1
+    }
+    seen.contains(to)
+}
+
+fn stack(rows: u64, node: f64, gap: f64) -> f64 {
+    let n = std.num.max(rows, 1)
+    n.to_f64() * node + (n - 1).to_f64() * gap
+}
+
+fn measure(x: Isle, compact: bool) -> Placed {
+    let rows = tiers(x, compact)
+    let across: u64 = 1
+    for r in rows { across = std.num.max(across, r.len()) }
+    // A small island with a fix is wider, so that its name stays whole beside the button.
+    let w = if compact { NARROW + (if x.fix is .Some(_) { 44.0 } else { 0.0 }) } else { std.num.max(NARROW, 2.0 * PAD + across.to_f64() * (NODE_W + BETWEEN) - BETWEEN) }
+    let full = if compact { head() + 12.0 + stack(rows.len(), SMALL_H, SMALL_TIER) + 14.0 } else { head() + PAD + stack(rows.len(), NODE_H, TIER) + PAD }
+    let making = if compact { head() + 50.0 + stack(rows.len(), SMALL_H, SMALL_TIER) + 14.0 } else { head() + 60.0 + stack(rows.len(), NODE_H, 16.0) + PAD }
+    let keeps = std.num.max(full, making)
+    let high = if x.status == "stopped" { head() } else if x.status == "creating" { keeps } else { full }
+    Placed { w: w, high: high, keeps: keeps, rows: move rows }
+}
+
+/// Puts the nodes of an island that stands at its place.
+fn spots(x: Isle, mut p: Placed, compact: bool) {
+    let making = x.status == "creating"
+    let node = if compact { SMALL_H } else { NODE_H }
+    let gap = if compact { SMALL_TIER } else if making { 16.0 } else { TIER }
+    let top = p.y + head() + (if making { if compact { 50.0 } else { 60.0 } } else if compact { 12.0 } else { PAD })
+    for r in 0..p.rows.len() {
+        for c in 0..p.rows[r].len() {
+            let y = top + r.to_f64() * (node + gap)
+            let under = if r + 1 < p.rows.len() { gap / 2.0 } else { 12.0 }
+            p.spots.push(Spot { x: p.x + PAD + c.to_f64() * (NODE_W + BETWEEN), y: y, w: if compact { p.w - 2.0 * PAD } else { NODE_W }, h: node, row: r, first: c == 0, last: c + 1 == p.rows[r].len(), gutter: y + node + under })
+            p.nodes.push(p.rows[r][c])
+        }
+    }
+}
+
+fn spot_of(x: Isle, p: Placed, name: str) -> Option<u64> {
+    let .Some(i) = part_at(x, name) else { return .None }
+    p.nodes.find_index { n => n == i }
+}
+
+fn pt(x: f64, y: f64) -> appkit.MapPoint { appkit.MapPoint { x: x, y: y } }
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.5 && b - a < 0.5 }
+
+/// The same line without points that don't turn it.
+fn straightened(points: Vec<appkit.MapPoint>) -> Vec<appkit.MapPoint> {
+    let out: Vec<appkit.MapPoint> = []
+    for q in points {
+        if !out.is_empty() && near(out[out.len() - 1].x, q.x) && near(out[out.len() - 1].y, q.y) { continue }
+        if out.len() > 1 {
+            let a = out[out.len() - 2]
+            let b = out[out.len() - 1]
+            if (near(a.x, b.x) && near(b.x, q.x)) || (near(a.y, b.y) && near(b.y, q.y)) { out[out.len() - 1] = q; continue }
+        }
+        out.push(q)
+    }
+    out
+}
+
+fn broken_part(x: Isle, name: str) -> bool {
+    let .Some(i) = part_at(x, name) else { return false }
+    let s = x.parts[i].status.clone()
+    s != "ready" && s != "running" && s != "starting"
+}
+
+/// The lines from an island's parts to what they use.
+fn uses_lines(x: Isle, p: Placed, faded: bool, mut out: Vec<appkit.MapLine>) {
+    if x.status == "stopped" || x.status == "creating" { return }
+    for (from, to) in x.uses {
+        let .Some(a) = spot_of(x, p, from) else { continue }
+        let .Some(b) = spot_of(x, p, to) else { continue }
+        if a == b { continue }
+        let s = p.spots[a]
+        let t = p.spots[b]
+        let (ax, ay) = (s.x + s.w / 2.0, s.y + s.h)
+        let (bx, by) = (t.x + t.w / 2.0, t.y)
+        // Amber says that what the line leads to is broken.
+        let color = if broken_part(x, to) { AMBER_LINE } else { x.hue }
+        if t.row == s.row + 1 {
+            out.push(appkit.MapLine { points: [pt(ax, ay), pt(ax, ay + 30.0), pt(bx, by - 30.0), pt(bx, by)], color: color, curved: true, faded: faded })
+            continue
+        }
+        // Past rows between, it goes down the gap beside its own column.
+        let side = if t.x > s.x { s.x + s.w + BETWEEN / 2.0 } else { s.x - BETWEEN / 2.0 }
+        out.push(appkit.MapLine { points: straightened([pt(ax, ay), pt(ax, ay + 14.0), pt(side, ay + 14.0), pt(side, by - 14.0), pt(bx, by - 14.0), pt(bx, by)]), color: color, faded: faded })
+    }
+}
+
+/// Where a link meets an island: a node by its place among the drawn ones, or -1 for the head.
+@derive(Copy) struct End { isle: u64, spot: i64, right: bool }
+
+/// The app a link of an island starts at: `web`, else the first that nothing uses.
+fn user_of(x: Isle, p: Placed) -> i64 {
+    if x.status == "stopped" || p.spots.is_empty() { return -1 }
+    for i in 0..p.nodes.len() { if x.parts[p.nodes[i]].name == "web" { return i.to_i64() } }
+    0
+}
+
+fn used_app(x: Isle, p: Placed, app: str) -> i64 {
+    if x.status == "stopped" { return -1 }
+    if spot_of(x, p, app) is .Some(i) { i.to_i64() } else { -1 }
+}
+
+/// The height at which the `k`th of `n` links at one side of a node leaves it.
+fn port_y(p: Placed, e: End, k: u64, n: u64) -> f64 {
+    let (mid, h) = if e.spot < 0 { (p.y + head() / 2.0, head()) } else {
+        let s = p.spots[e.spot.to_u64()]
+        (s.y + s.h / 2.0, s.h)
+    }
+    if n < 2 { return mid }
+    let apart = std.num.min(24.0, (h - 20.0) / (n - 1).to_f64())
+    mid + (k.to_f64() - (n - 1).to_f64() / 2.0) * apart
+}
+
+/// Whether a line may leave a node at this height.
+fn within(p: Placed, e: End, y: f64) -> bool {
+    if e.spot < 0 { return false }
+    let s = p.spots[e.spot.to_u64()]
+    y >= s.y + 10.0 && y <= s.y + s.h - 10.0
+}
+
+/// From a node's side to the water at `water`: straight out where nothing stands in the way,
+/// else down the gap beside it and along the gap under its row.
+fn way_out(p: Placed, e: End, y: f64, water: f64, lane: f64) -> Vec<appkit.MapPoint> {
+    if e.spot < 0 {
+        return [pt(if e.right { p.x + p.w } else { p.x }, y), pt(water, y)]
+    }
+    let s = p.spots[e.spot.to_u64()]
+    let edge = if e.right { s.x + s.w } else { s.x }
+    if (e.right && s.last) || (!e.right && s.first) { return [pt(edge, y), pt(water, y)] }
+    let side = if e.right { edge + BETWEEN / 2.0 } else { edge - BETWEEN / 2.0 }
+    let under = s.gutter + lane / 2.0
+    [pt(edge, y), pt(side, y), pt(side, under), pt(water, under)]
+}
+
+struct Grid { left: Vec<f64>, wide: Vec<f64>, top: Vec<f64>, high: Vec<f64>, water_x: f64, water_y: f64 }
+
+/// A pill's words, no longer than the water has room for.
+fn short(text: str, most: u64) -> str {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    if n <= most { return text.clone() }
+    let cut = text.floor_char_boundary(std.num.min(most, text.len()) - 1)
+    "${text[0..cut]}…"
+}
+
+fn pill_width(text: str) -> f64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n.to_f64() * 6.7 + 22.0
+}
+
+/// Moves a pill down off the others.
+fn clear_of(pills: Vec<appkit.MapPill>, x: f64, y: f64, w: f64) -> f64 {
+    let at = y
+    for _ in 0..40 {
+        let hit = (pills.any { q => q.x - x < (q.w + w) / 2.0 + 4.0 && x - q.x < (q.w + w) / 2.0 + 4.0 && q.y - at < 30.0 && at - q.y < 30.0 })
+        if !hit { break }
+        at = at + 32.0
+    }
+    at
+}
+
+fn tie_spoken(x: Isle, t: Tie) -> str {
+    "Link ${t.name}: ${x.name} uses ${t.app} of ${t.island}${if !t.ready { ", waiting" } else if t.broken { ", broken" } else { "" }}"
+}
+
+/// The middle of the water at an end's side of its column, `lane` off it.
+fn water_x(x: Isle, e: End, g: Grid, lane: f64) -> f64 {
+    let c = x.col
+    if e.right { g.left[c] + g.wide[c] + g.water_x / 2.0 + lane } else { g.left[c] - g.water_x / 2.0 + lane }
+}
+
+fn link_lines(isles: Vec<Isle>, placed: Vec<Placed>, g: Grid, look: Look, mut lines: Vec<appkit.MapLine>, mut pills: Vec<appkit.MapPill>) {
+    // (low id, high id, name, from, tie): both ends of a pair then order their links alike.
+    let order: Vec<(i64, i64, str, u64, u64)> = []
+    for i in 0..isles.len() {
+        for t in 0..isles[i].ties.len() {
+            let tie = isles[i].ties[t].clone()
+            if !(isles.any { o => o.id == tie.to }) { continue }
+            // The links of an island in the hand are drawn again where it is put down.
+            if look.lift != 0 && (isles[i].id == look.lift || tie.to == look.lift) { continue }
+            order.push((std.num.min(isles[i].id, tie.to), std.num.max(isles[i].id, tie.to), tie.name.clone(), i, t))
+        }
+    }
+    order.sort_by_key { o => (o.0, o.1, o.2.clone()) }
+    let ends: Vec<End> = []
+    for (_, _, _, i, t) in order {
+        let tie = isles[i].ties[t].clone()
+        let j = isles.find_index { o => o.id == tie.to } ?? 0
+        let (a, b) = (isles[i].col, isles[j].col)
+        ends.push(End { isle: i, spot: user_of(isles[i], placed[i]), right: b >= a })
+        ends.push(End { isle: j, spot: used_app(isles[j], placed[j], tie.app), right: a >= b })
+    }
+    let at: Vec<(u64, u64)> = []
+    for e in ends {
+        let k: u64 = 0
+        let n: u64 = 0
+        for o in 0..ends.len() {
+            let f = ends[o]
+            if f.isle != e.isle || f.spot != e.spot || f.right != e.right { continue }
+            if o < at.len() { k += 1 }
+            n += 1
+        }
+        at.push((k, n))
+    }
+    for r in 0..order.len() {
+        let (_, _, _, i, t) = order[r].clone()
+        let tie = isles[i].ties[t].clone()
+        let a = ends[2 * r]
+        let b = ends[2 * r + 1]
+        // Each link has its own lane in the water.
+        let lane = ((r % 5).to_i64() - 2).to_f64() * 12.0
+        let (wa, wb) = (water_x(isles[a.isle], a, g, lane), water_x(isles[b.isle], b, g, lane))
+        let ya = port_y(placed[a.isle], a, at[2 * r].0, at[2 * r].1)
+        let yb = port_y(placed[b.isle], b, at[2 * r + 1].0, at[2 * r + 1].1)
+        // A port that is alone at its side moves to the other end's height, where the line is then straight.
+        if at[2 * r].1 == 1 && within(placed[a.isle], a, yb) { ya = yb }
+        else if at[2 * r + 1].1 == 1 && within(placed[b.isle], b, ya) { yb = ya }
+        let points = way_out(placed[a.isle], a, ya, wa, lane)
+        let back = way_out(placed[b.isle], b, yb, wb, lane)
+        let (ea, eb) = (points[points.len() - 1].y, back[back.len() - 1].y)
+        let (label_x, label_y) = if near(wa, wb) { (wa, (ea + eb) / 2.0) } else {
+            let (from, to) = (isles[a.isle].row, isles[b.isle].row)
+            let across = if to < from { g.top[from] - g.water_y / 2.0 } else { g.top[from] + g.high[from] + g.water_y / 2.0 } + lane * 0.75
+            points.push(pt(wa, across))
+            points.push(pt(wb, across))
+            ((wa + wb) / 2.0, across)
+        }
+        let i2 = back.len()
+        while i2 > 0 { i2 -= 1; points.push(back[i2]) }
+        let color = if tie.broken { AMBER_LINE } else { WHITE_LINE }
+        let key = "l:${isles[i].id}:${tie.name}"
+        let faded = look.focus != 0 && isles[i].id != look.focus && tie.to != look.focus
+        lines.push(appkit.MapLine { points: straightened(points), color: color, dashed: !tie.ready, key: key.clone(), faded: faded })
+        let text = if tie.ready { short(tie.name, 18) } else if g.water_x < WATER_X { "waiting" } else { "connects when ready" }
+        let w = pill_width(text)
+        pills.push(appkit.MapPill { x: label_x, y: clear_of(pills, label_x, label_y, w), w: w, text: text, color: color, spoken: tie_spoken(isles[i], tie), key: move key, faded: faded })
+    }
+}
+
+fn count_word(n: i64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+fn icon_of(p: Part) -> str {
+    match p.kind {
+        "app" => "macwindow"
+        "program" => "terminal"
+        _ => {
+            let low = std.text.ascii_lower_str(p.name.clone())
+            if low.contains("db") || low.contains("postgres") || low.contains("mysql") || low.contains("sql") { "cylinder" } else { "diamond" }
+        }
+    }
+}
+
+/// An island's frame and its cards. `fixable` puts its fix on it, for the island at `at`.
+fn island(x: Isle, p: Placed, compact: bool, at: u64, fixable: bool, faded: bool, mut d: appkit.MapDrawing) {
+    let making = x.status == "creating"
+    let stopped = x.status == "stopped"
+    let (symbol, word) = if x.status == "ready" || making { ("", "") } else { (mark_of(x.status), status_word(x.status)) }
+    let fixed = fixable && x.fix is .Some(_)
+    let note = if fixed || compact || x.agents == 0 { "" } else { count_word(x.agents, "agent") }
+    let spoken = "Island ${x.name}, project ${x.project}, ${status_word(x.status)}${if x.agents > 0 { ", ${count_word(x.agents, "agent")}" } else { "" }}"
+    let box = appkit.MapIsle {
+        key: "${x.id}", x: p.x, y: p.y, w: p.w, h: p.high, hue: x.hue, name: x.name.clone(), about: x.project.clone(), note: move note
+        symbol: move symbol, tint: status_tint(x.status), word: if fixed { "" } else { move word }, dashed: making
+        doing: if making { "Creating" } else { "" }, step: x.doing.clone(), progress: x.progress.clone(), spoken: move spoken, faded: faded
+    }
+    if fixed && x.fix is .Some(n) {
+        let title = fix_words(n)
+        box.taken = pill_width(title) + 6.0
+        d.buttons.push(appkit.MapButton { x: p.x + p.w - 12.0, y: p.y + 9.0, id: MAP_FIX + at.to_i64(), title: title })
+    }
+    d.isles.push(move box)
+    if stopped { return }
+    for i in 0..p.spots.len() {
+        let s = p.spots[i]
+        let part = x.parts[p.nodes[i]].clone()
+        let well = part.status == "ready" || part.status == "running"
+        let (symbol, tint) = item_sign(part.status)
+        // A sign of its own for each: a part that runs well has the tick.
+        let sign = if part.status == "running" { "checkmark.circle" } else { symbol }
+        let edge: u64 = if making || well { 0 } else if tint == .Bad { 0xF2555A } else if tint == .Warning || part.status == "exited" { AMBER_LINE } else { 0 }
+        let uses: Vec<str> = []
+        for (from, to) in x.uses { if from == part.name { uses.push(to.clone()) } }
+        let state = if making { "being made" } else if well { part.use_line.clone() } else { "${capital(part.status)}" }
+        let said = "${part.title}, ${part.kind} of ${x.name}, ${part.address}, $state${if uses.is_empty() { "" } else { ", uses ${std.text.join(uses, " and ")}" }}"
+        d.cards.push(appkit.MapCard {
+            x: s.x, y: s.y, w: s.w, h: s.h, hue: x.hue, icon: icon_of(part), name: part.title.clone()
+            address: if making { "" } else { part.address.clone() }
+            line: if making { "" } else if compact && well { "Ready" } else { part.use_line.clone() }
+            line_tint: if well || part.status == "starting" || part.status == "stopped" { .Plain } else if tint == .Bad { .Bad } else { .Warning }
+            symbol: if making { "" } else { move sign }, tint: tint, edge: edge, ghost: making, small: compact, spoken: move said
+            key: "c:${x.id}:${part.name}", isle: "${x.id}", faded: faded
+        })
+    }
+}
+
+/// The islands measured and their grid: each column as wide as its widest and each row as high, so
+/// that small islands leave no wide gaps.
+fn grid_of(isles: Vec<Isle>, compact: bool, mut placed: Vec<Placed>) -> Grid {
+    let columns: u64 = 0
+    let rows: u64 = 0
+    for x in isles {
+        placed.push(measure(x, compact))
+        columns = std.num.max(columns, x.col + 1)
+        rows = std.num.max(rows, x.row + 1)
+    }
+    let g = Grid { left: [], wide: [], top: [], high: [], water_x: if compact { SMALL_WATER_X } else { WATER_X }, water_y: if compact { SMALL_WATER_Y } else { WATER_Y } }
+    let at = MARGIN
+    for c in 0..columns {
+        let wide = NARROW
+        for i in 0..isles.len() { if isles[i].col == c { wide = std.num.max(wide, placed[i].w) } }
+        g.left.push(at)
+        g.wide.push(wide)
+        at = at + wide + g.water_x
+    }
+    let down = MARGIN
+    for r in 0..rows {
+        // A row or column left empty keeps the room of one small island.
+        let high = ROOM
+        for i in 0..isles.len() { if isles[i].row == r { high = std.num.max(high, placed[i].keeps) } }
+        g.top.push(down)
+        g.high.push(high)
+        down = down + high + g.water_y
+    }
+    g
+}
+
+/// The height of a small island with one app.
+const ROOM: f64 = 162.0
+
+/// The start and size of the cell at `n` of a row or column of them, also past the last.
+fn span_at(starts: Vec<f64>, sizes: Vec<f64>, n: u64, usual: f64, water: f64) -> (f64, f64) {
+    if n < starts.len() { return (starts[n], sizes[n]) }
+    let len = starts.len()
+    let from = if len == 0 { MARGIN } else { starts[len - 1] + sizes[len - 1] + water }
+    (from + (n - len).to_f64() * (usual + water), usual)
+}
+
+/// The cell whose start is nearest to `at`, also one past the last.
+fn nearest(starts: Vec<f64>, sizes: Vec<f64>, at: f64, usual: f64, water: f64) -> u64 {
+    let best: u64 = 0
+    let off = 1.0e12
+    for n in 0..starts.len() + 2 {
+        let (from, _) = span_at(starts, sizes, n, usual, water)
+        let d = if from > at { from - at } else { at - from }
+        if d < off { off = d; best = n }
+    }
+    best
+}
+
+/// The cell an island dragged so far would stay in, and where that is.
+fn drop_cell(isles: Vec<Isle>, compact: bool, id: i64, dx: f64, dy: f64) -> (u64, u64, appkit.MapIsle) {
+    let placed: Vec<Placed> = []
+    let g = grid_of(isles, compact, mut placed)
+    let at = isles.find_index { x => x.id == id } ?? 0
+    let col = nearest(g.left, g.wide, g.left[isles[at].col] + dx, NARROW, g.water_x)
+    let row = nearest(g.top, g.high, g.top[isles[at].row] + dy, ROOM, g.water_y)
+    let (x, _) = span_at(g.left, g.wide, col, NARROW, g.water_x)
+    let (y, _) = span_at(g.top, g.high, row, ROOM, g.water_y)
+    let outline = appkit.MapIsle { key: "", x: x, y: y, w: placed[at].w, h: placed[at].high, hue: isles[at].hue, name: "", dashed: true, spoken: "Where it would stay" }
+    (col, row, move outline)
+}
+
+/// The whole map. `compact` shows many islands small: names, states and apps only.
+fn drawing(isles: Vec<Isle>, compact: bool, look: Look) -> appkit.MapDrawing {
+    let d = appkit.MapDrawing {}
+    if isles.is_empty() { return d }
+    let placed: Vec<Placed> = []
+    let g = grid_of(isles, compact, mut placed)
+    for i in 0..isles.len() {
+        let lifted = isles[i].id == look.lift
+        placed[i].x = g.left[isles[i].col] + (if lifted { look.dx } else { 0.0 })
+        placed[i].y = g.top[isles[i].row] + (if lifted { look.dy } else { 0.0 })
+        spots(isles[i], mut placed[i], compact)
+    }
+    let kept = if look.focus == 0 { [] } else { bright(isles, look.focus) }
+    for i in 0..isles.len() {
+        let faded = !kept.is_empty() && !kept.contains(isles[i].id)
+        island(isles[i], placed[i], compact, i, true, faded, mut d)
+        if !compact { uses_lines(isles[i], placed[i], faded, mut d.lines) }
+    }
+    link_lines(isles, placed, g, look, mut d.lines, mut d.pills)
+    measure_all(mut d)
+    d
+}
+
+/// The drawing is as large as what it shows, with room for the legend under it.
+fn measure_all(mut d: appkit.MapDrawing) {
+    let right = 0.0
+    let bottom = 0.0
+    for x in d.isles { right = std.num.max(right, x.x + x.w); bottom = std.num.max(bottom, x.y + x.h) }
+    for l in d.lines { for q in l.points { right = std.num.max(right, q.x); bottom = std.num.max(bottom, q.y) } }
+    for q in d.pills { right = std.num.max(right, q.x + q.w / 2.0); bottom = std.num.max(bottom, q.y + 11.0) }
+    d.width = right + MARGIN
+    d.height = bottom + MARGIN + 40.0
+}
+
+/// The picture of one island for its own page: where its links lead stands at its side.
+fn portrait(x: Isle) -> appkit.MapDrawing {
+    let d = appkit.MapDrawing {}
+    let p = measure(x, false)
+    p.x = 1.0
+    p.y = 1.0
+    spots(x, mut p, false)
+    // The page has the fix already.
+    island(x, p, false, 0, false, false, mut d)
+    uses_lines(x, p, false, mut d.lines)
+    d.width = p.x + p.w + 1.0
+    d.height = p.y + p.high + 1.0
+    let n = x.ties.len()
+    let spot = user_of(x, p)
+    let e = End { isle: 0, spot: spot, right: true }
+    for k in 0..n {
+        let tie = x.ties[k].clone()
+        let text = short("${tie.name} → ${tie.island}", 30)
+        let w = pill_width(text)
+        let water = p.x + p.w + 14.0 + (k % 3).to_f64() * 6.0
+        let points = way_out(p, e, port_y(p, e, k, n), water, (k % 3).to_f64() * 6.0)
+        let left = p.x + p.w + 40.0
+        let y = clear_of(d.pills, left + w / 2.0, points[points.len() - 1].y, w)
+        points.push(pt(water, y))
+        points.push(pt(left, y))
+        let color = if tie.broken { AMBER_LINE } else { WHITE_LINE }
+        d.lines.push(appkit.MapLine { points: straightened(points), color: color, dashed: !tie.ready })
+        d.pills.push(appkit.MapPill { x: left + w / 2.0, y: y, w: w, text: text, color: color, spoken: tie_spoken(x, tie) })
+        d.width = std.num.max(d.width, left + w + 2.0)
+        d.height = std.num.max(d.height, y + 13.0)
+    }
+    d
+}

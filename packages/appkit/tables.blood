@@ -22,6 +22,9 @@ pub struct SideRow {
     /// What stays the same while the row's texts change, so the selection stays on it.
     /// The title when empty.
     key: str = "",
+    /// The colour of what the row is, 0 for none: a square of it stands for the row, and `symbol`
+    /// says how it is doing, before `detail`.
+    hue: u64 = 0,
 }
 
 @derive(Copy)
@@ -319,7 +322,7 @@ add(mut signature, r.detail)
             add(mut signature, r.spoken)
             add(mut signature, "${r.bottom}")
             add(mut signature, r.key)
-            add(mut signature, "${r.header} ${r.level}")
+            add(mut signature, "${r.header} ${r.level} ${r.hue}")
             menu_signature(mut signature, r.menu.view_of())
         }
         let whole = signature.to_str() ?? ""
@@ -344,7 +347,7 @@ add(mut signature, r.detail)
         for i in 0..rows.len() {
             let key = if rows[i].key.is_empty() { rows[i].title.clone() } else { rows[i].key.clone() }
             if !rows[i].header && key == chosen && found.is_empty() { found.push(i) }
-            let values = text_list([rows[i].symbol.clone(), rows[i].title.clone(), rows[i].detail.clone(), if rows[i].header { "h" } else { "" }, key, "${std.num.min(rows[i].level, 1)}", tint_word(rows[i].tint), rows[i].spoken.clone(), if rows[i].bottom { "b" } else { "" }])
+            let values = text_list([rows[i].symbol.clone(), rows[i].title.clone(), rows[i].detail.clone(), if rows[i].header { "h" } else { "" }, key, "${std.num.min(rows[i].level, 1)}", tint_word(rows[i].tint), rows[i].spoken.clone(), if rows[i].bottom { "b" } else { "" }, if rows[i].hue == 0 { "" } else { "${rows[i].hue}" }])
             Cocoa.push(list, values)
             if i < Cocoa.count(old) && text_at(Cocoa.at(old, i), 3) != text_at(values, 3) { restart = true }
         }
@@ -407,7 +410,7 @@ fn move_rows(table: Obj, old: Obj, list: Obj, before: Obj) needs { Raw } {
         let ghosts = hung(table, c"ghosts") ?? new_dict()
         hang(table, c"ghosts", ghosts)
         let ghost = if Cocoa.lookup(ghosts, ns(kind)) is .Some(v) { v } else {
-            let v = new_side_cell(ns(kind), false, if kind == "child" { 1.0 } else { 0.0 }, ROW)
+            let v = new_side_cell(ns(kind), false, if kind.ends_with("child") { 1.0 } else { 0.0 }, ROW, kind.starts_with("hued-"))
             Cocoa.put(ghosts, v, ns(kind))
             v
         }
@@ -700,6 +703,7 @@ fn fill_cell(cell: Obj, text: str) needs { Raw } {
 
 /// No button of a caller's has it.
 const DETAIL_TAG: i64 = 999_998
+const STATE_TAG: i64 = 999_997
 
 fn tint_word(t: Tint) -> str {
     match t { .Plain => "", .Bright => "bright", .Good => "good", .Warning => "warning", .Bad => "bad", .Quiet => "quiet" }
@@ -707,7 +711,8 @@ fn tint_word(t: Tint) -> str {
 
 /// Cells of one kind can show each other's rows.
 fn side_kind(values: Obj) -> str needs { Raw } {
-    if text_at(values, 3) == "h" { "header" } else if text_at(values, 5) == "1" { "child" } else { "row" }
+    let kind = if text_at(values, 3) == "h" { "header" } else if text_at(values, 5) == "1" { "child" } else { "row" }
+    if text_at(values, 9).is_empty() { kind } else { "hued-$kind" }
 }
 
 /// A header row, or symbol, title and secondary text on one line.
@@ -717,7 +722,7 @@ fn side_cell(table: Obj, row: i64) -> Obj needs { Raw } {
     let header = text_at(values, 3) == "h"
     let level = if text_at(values, 5) == "1" { 1.0 } else { 0.0 }
     let kind = ns(side_kind(values))
-    let cell = if Cocoa.reuse_view(table, kind, .None) is .Some(v) { v } else { new_side_cell(kind, header, level, row_high(table)) }
+    let cell = if Cocoa.reuse_view(table, kind, .None) is .Some(v) { v } else { new_side_cell(kind, header, level, row_high(table), !text_at(values, 9).is_empty()) }
     fill_side(cell, values)
     cell
 }
@@ -729,16 +734,27 @@ fn fill_side(cell: Obj, values: Obj) needs { Raw } {
     if text_at(values, 3) == "h" { return }
     let name = text_at(values, 0)
     let busy = name == BUSY
-    let picture = Cocoa.cell_image(cell)
+    let hue = number(text_at(values, 9)).to_u64()
     let spoken = text_at(values, 7)
-    Cocoa.set_hidden(picture, busy)
+    // With a colour of its own the state has a place of its own, by the words.
+    let picture = if hue == 0 { Cocoa.cell_image(cell) } else { Cocoa.view_with_tag(cell, STATE_TAG) ?? Cocoa.cell_image(cell) }
+    Cocoa.set_hidden(picture, busy || name.is_empty())
     let holder = hung(cell, c"holder")
     if holder is .Some(h) { Cocoa.set_hidden(h, !busy) }
-    if !busy { Cocoa.set_image(picture, symbol(name, spoken)) }
+    if !busy && !name.is_empty() { Cocoa.set_image(picture, symbol(name, spoken)) }
     let shade = text_at(values, 6)
-    tint(picture, if shade == "good" { .Good } else if shade == "warning" { .Warning } else if shade == "bad" { .Bad } else if shade == "bright" { .Bright } else if shade == "quiet" { .Quiet } else { .Plain })
+    let is: Tint = if shade == "good" { .Good } else if shade == "warning" { .Warning } else if shade == "bad" { .Bad } else if shade == "bright" { .Bright } else if shade == "quiet" { .Quiet } else { .Plain }
+    tint(picture, is)
+    if hue != 0 {
+        let square = Cocoa.cell_image(cell)
+        Cocoa.set_image(square, symbol("square.fill", ""))
+        Cocoa.set_tint(square, .Some(solid(hue)))
+    }
     let detail = text_at(values, 2)
-    if Cocoa.view_with_tag(cell, DETAIL_TAG) is .Some(d) { put_text(d, detail) }
+    if Cocoa.view_with_tag(cell, DETAIL_TAG) is .Some(d) {
+        put_text(d, detail)
+        Cocoa.set_text_color(d, solid(if hue != 0 && (is == .Warning || is == .Bad) { tint_hex(is) } else { SECONDARY }))
+    }
     Cocoa.set_tooltip(cell, ns(if spoken.is_empty() { title } else { "$title, $spoken" }))
     // The same row in another state, not the cell taken for another row.
     let (key, state) = (text_at(values, 4), "$name $spoken")
@@ -749,10 +765,10 @@ fn fill_side(cell: Obj, values: Obj) needs { Raw } {
     let shape = if busy { holder ?? picture } else { picture }
     crossfade(shape, 0.15, "status")
     if Cocoa.view_with_tag(cell, DETAIL_TAG) is .Some(d) { crossfade(d, 0.15, "status") }
-    if !busy { pulse(shape) }
+    if !busy && !name.is_empty() { pulse(shape) }
 }
 
-fn new_side_cell(kind: Obj, header: bool, level: f64, high: f64) -> Obj needs { Raw } {
+fn new_side_cell(kind: Obj, header: bool, level: f64, high: f64, hued: bool) -> Obj needs { Raw } {
     let cell = make(Cocoa.cell_class())
     Cocoa.set_identifier(cell, kind)
     let title = caption("", if header || level == 0.0 { .Medium } else { .Regular }, if header { 12.0 } else { 13.0 }, if header { SECONDARY } else { TEXT })
@@ -784,9 +800,6 @@ fn new_side_cell(kind: Obj, header: bool, level: f64, high: f64) -> Obj needs { 
     cover(wheel, holder)
     hang(holder, c"wheel", wheel)
     hang(cell, c"holder", holder)
-    pin(Cocoa.center_x(holder), Cocoa.center_x(image), 0.0)
-    pin(Cocoa.center_y(holder), Cocoa.center_y(image), 0.0)
-
     let detail = caption("", .Regular, 12.0, SECONDARY)
     Cocoa.set_tag(detail, DETAIL_TAG)
     manual(detail)
@@ -795,6 +808,20 @@ fn new_side_cell(kind: Obj, header: bool, level: f64, high: f64) -> Obj needs { 
     Cocoa.set_resistance(detail, 240.0, 0)
     pin(Cocoa.center_y(detail), Cocoa.bottom(cell), middle)
     pin(Cocoa.trailing(detail), Cocoa.trailing(cell), -16.0)
-    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(title), Cocoa.leading(detail), -8.0), true)
+    let state = if hued {
+        let v = glyph("circle", 11.0, 0.23)
+        Cocoa.set_tag(v, STATE_TAG)
+        manual(v)
+        Cocoa.add_subview(cell, v)
+        pin(Cocoa.center_y(v), Cocoa.bottom(cell), middle)
+        pin(Cocoa.trailing(v), Cocoa.leading(detail), -4.0)
+        pin_size(Cocoa.width(v), 16.0)
+        v
+    } else {
+        image
+    }
+    pin(Cocoa.center_x(holder), Cocoa.center_x(state), 0.0)
+    pin(Cocoa.center_y(holder), Cocoa.center_y(state), 0.0)
+    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(title), if hued { Cocoa.leading(state) } else { Cocoa.leading(detail) }, -8.0), true)
     cell
 }

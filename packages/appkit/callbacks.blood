@@ -25,6 +25,9 @@ fn columns_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitColumns", 
 fn row_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitRow", Cocoa.row_view_class()) }
 fn scroller_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitScroller", Cocoa.plain_scroller_class()) }
 
+fn pass_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitPass", Cocoa.view_class()) }
+fn canvas_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitCanvas", Cocoa.view_class()) }
+fn item_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitItem", Cocoa.view_class()) }
 fn fit_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitFit", Cocoa.view_class()) }
 fn hover_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitHover", Cocoa.view_class()) }
 fn chart_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitChart", Cocoa.view_class()) }
@@ -131,6 +134,26 @@ fn register() needs { Raw } {
     if Cocoa.new_class(Cocoa.view_class(), c"AppKitFit", 0) is .Some(c) {
         method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
         method(c, c"layout", Cocoa.fit_callback(), c"v@:")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitCanvas", 0) is .Some(c) {
+        for name in [c"isFlipped", c"acceptsFirstResponder", c"acceptsFirstMouse:"] { method(c, name, Cocoa.flipped_callback(), c"B@:") }
+        method(c, c"mouseDown:", Cocoa.map_down_callback(), c"v@:@")
+        method(c, c"mouseDragged:", Cocoa.map_drag_callback(), c"v@:@")
+        method(c, c"mouseUp:", Cocoa.map_up_callback(), c"v@:@")
+        method(c, c"keyDown:", Cocoa.map_key_callback(), c"v@:@")
+        method(c, c"hitTest:", Cocoa.canvas_hit_callback(), c"@@:{CGPoint=dd}")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitItem", 0) is .Some(c) {
+        method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
+        method(c, c"accessibilityPerformPress", Cocoa.item_press_callback(), c"B@:")
+        method(c, c"accessibilityChildren", Cocoa.item_children_callback(), c"@@:")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitPass", 0) is .Some(c) {
+        method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
+        method(c, c"hitTest:", Cocoa.pass_callback(), c"@@:{CGPoint=dd}")
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.view_class(), c"AppKitFlipped", 0) is .Some(c) {
@@ -405,6 +428,71 @@ fn register() needs { Raw } {
         if hung(shade, c"gone") is .Some(_) { return .None }
         let receiver: Vec<u64> = [shade.raw, Cocoa.class_named(ns("NSView")).raw]
         Cocoa.send_super_at(receiver, sel(c"hitTest:"), objc.CgPoint.new(at.x, at.y))
+    }
+}
+
+/// The pointer on the map, in the drawing's own points: `phase` 0 down, 1 dragged, 2 up.
+fn pointed_at(canvas: Obj, event: Obj, phase: i64) needs { Raw } {
+    let .Some(me) = hung(canvas, c"me") else { return }
+    let at = Cocoa.convert_point(canvas, Cocoa.event_location(event), .None)
+    emit(me, "pointer", at.x.to_i64(), at.y.to_i64(), ["$phase"])
+}
+
+@c_fn("appkit_map_down") pub fn on_map_down(v: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        if hung(v, c"me") is .Some(_) { let _ = Cocoa.make_first_responder(Cocoa.window_of(v), v) }
+        pointed_at(v, event, 0)
+    }
+}
+
+@c_fn("appkit_map_drag") pub fn on_map_drag(v: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } { pointed_at(v, event, 1) }
+}
+
+@c_fn("appkit_map_up") pub fn on_map_up(v: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } { pointed_at(v, event, 2) }
+}
+
+/// The arrows walk the map, Return opens, Escape closes.
+@c_fn("appkit_map_key") pub fn on_map_key(v: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let code: i64 = match Cocoa.key_code(event) { 126 => 0, 125 => 1, 123 => 2, 124 => 3, 36 => 4, 49 => 4, 53 => 5, _ => -1 }
+        if code >= 0 && hung(v, c"me") is .Some(me) { emit(me, "mapkey", code, 0, []) }
+        else { call_super(v, "NSView", c"keyDown:", event.raw) }
+    }
+}
+
+/// The map takes the pointer for all it shows but its buttons.
+@c_fn("appkit_canvas_hit") pub fn on_canvas_hit(v: Obj, _cmd: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        let receiver: Vec<u64> = [v.raw, Cocoa.class_named(ns("NSView")).raw]
+        let found = Cocoa.send_super_at(receiver, sel(c"hitTest:"), objc.CgPoint.new(at.x, at.y))
+        if hung(v, c"me") is .Some(_) && found is .Some(f) && !Cocoa.is_a(f, Cocoa.button_class()) { return .Some(v) }
+        found
+    }
+}
+
+/// VoiceOver presses a frame, a card or a link's words.
+@c_fn("appkit_item_press") pub fn on_item_press(v: Obj, _cmd: objc.ObjcSel) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        let .Some(me) = hung(v, c"me") else { return false }
+        emit(me, "pressed", 0, 0, [hung_str(v, c"key")])
+        true
+    }
+}
+
+/// What it shows is all in its own words: VoiceOver goes no further in.
+@c_fn("appkit_item_children") pub fn on_item_children(_v: Obj, _cmd: objc.ObjcSel) -> Obj {
+    provide { Cocoa, objc.Runtime } { new_list() }
+}
+
+/// A view that only holds others: a click between them is not its own.
+@c_fn("appkit_pass") pub fn on_pass(v: Obj, _cmd: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        let receiver: Vec<u64> = [v.raw, Cocoa.class_named(ns("NSView")).raw]
+        let found = Cocoa.send_super_at(receiver, sel(c"hitTest:"), objc.CgPoint.new(at.x, at.y))
+        if found is .Some(f) && same(f, v) { return .None }
+        found
     }
 }
 

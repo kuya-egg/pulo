@@ -328,6 +328,9 @@ pub extern service Cocoa {
     @objc("addSublayer:") fn add_sublayer(layer: Obj, child: Obj)
     fn ellipse_path(move r: objc.CgRect, transform: u64) -> Obj = "CGPathCreateWithEllipseInRect"
     fn release_path(path: Obj) = "CGPathRelease"
+    fn rounded_path(move r: objc.CgRect, x: f64, y: f64, transform: u64) -> Obj = "CGPathCreateWithRoundedRect"
+    fn curve_to(path: Obj, transform: u64, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) = "CGPathAddCurveToPoint"
+    fn arc_to(path: Obj, transform: u64, ax: f64, ay: f64, bx: f64, by: f64, radius: f64) = "CGPathAddArcToPoint"
     fn fill_rect(move r: objc.CgRect) = "NSRectFill"
     @objc("animationWithKeyPath:") fn basic_animation(c: objc.ObjcClass, path: Obj) -> Obj
     @objc("setFromValue:") fn set_from(animation: Obj, value: Obj)
@@ -403,6 +406,32 @@ pub extern service Cocoa {
     @objc("setUsesSingleLineMode:") fn set_single_line(cell: Obj, yes: bool)
     @objc("currentEditor") fn current_editor(field: Obj) -> Option<Obj>
     @objc("setAccessibilityHidden:") fn set_accessibility_hidden(v: Obj, yes: bool)
+
+    @c_symbol("appkit_pass") fn pass_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgPoint) -> Option<Obj>>
+
+    // The map: it pinches, and its layers are set at once.
+    @objc("setAllowsMagnification:") fn set_allows_magnification(scroll: Obj, yes: bool)
+    @objc("setMinMagnification:") fn set_min_magnification(scroll: Obj, value: f64)
+    @objc("setMaxMagnification:") fn set_max_magnification(scroll: Obj, value: f64)
+    @objc("setMagnification:") fn set_magnification(scroll: Obj, value: f64)
+    @objc("magnification") fn magnification(scroll: Obj) -> f64
+    @objc("setBoundsSize:") fn set_bounds_size(v: Obj, move size: objc.CgSize)
+    @objc("begin") fn begin_transaction(c: objc.ObjcClass)
+    @objc("commit") fn commit_transaction(c: objc.ObjcClass)
+    @objc("setDisableActions:") fn set_no_actions(c: objc.ObjcClass, yes: bool)
+    @objc("scrollRectToVisible:") fn reveal_rect(v: Obj, move r: objc.CgRect) -> bool
+    @objc("setOpacity:") fn set_opacity(layer: Obj, value: f32)
+    @objc("accessibilityChildren") fn accessibility_children(o: Obj) -> Option<Obj>
+    @objc("accessibilityRole") fn role(o: Obj) -> Option<Obj>
+    @objc("accessibilityLabel") fn spoken_label(o: Obj) -> Option<Obj>
+    fn unignored(list: Obj) -> Obj = "NSAccessibilityUnignoredChildren"
+    @c_symbol("appkit_map_down") fn map_down_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_map_drag") fn map_drag_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_map_up") fn map_up_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_map_key") fn map_key_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_canvas_hit") fn canvas_hit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgPoint) -> Option<Obj>>
+    @c_symbol("appkit_item_press") fn item_press_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>
+    @c_symbol("appkit_item_children") fn item_children_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Obj>
 
     @c_symbol("appkit_height") fn height_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> f64>
     @c_symbol("appkit_row_view") fn row_view_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> Option<Obj>>
@@ -534,6 +563,7 @@ pub extern service Cocoa {
     @objc("standardUserDefaults") fn defaults(c: objc.ObjcClass) -> Obj
     @objc("boolForKey:") fn default_on(d: Obj, key: Obj) -> bool
     @objc("setBool:forKey:") fn set_default(d: Obj, value: bool, key: Obj)
+    @objc("stringForKey:") fn default_text(d: Obj, key: Obj) -> Option<Obj>
 
     @c_symbol("appkit_fit") fn fit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
     @c_symbol("appkit_resized") fn resized_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>

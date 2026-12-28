@@ -46,6 +46,34 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         }
         "search" => { ui.palette.type_text(rest); true }
         "result" => { ui.palette.click(number(rest).to_u64()); true }
+        // What the map shows and where: frames, cards, lines, the words on them and the buttons.
+        // The pointer at a point of the drawing, and from one to another.
+        "point" => { let w = rest.split(" "); ui.map.point(number(w[0]).to_f64(), number(w[1]).to_f64(), number(w[0]).to_f64(), number(w[1]).to_f64()) }
+        "drag" => { let w = rest.split(" "); ui.map.point(number(w[0]).to_f64(), number(w[1]).to_f64(), number(w[2]).to_f64(), number(w[3]).to_f64()) }
+        "scroll" => { let w = rest.split(" "); ui.map.scroll_by(number(w[0]).to_f64(), number(w[1]).to_f64()); true }
+        "ax" => { say(ui.map.read_out())?; true }
+        "map" => {
+            let d = ui.drawing.clone()
+            say("size ${d.width} ${d.height} zoom ${(ui.map.zoom() * 100.0).to_i64()}${if ui.small { " small" } else { "" }}\n")?
+            say("focus ${ui.focus} ring ${ui.ring} card ${ui.card}\n")?
+            if !ui.card.is_empty() && panel_of(ui.shown.isles, ui.card, ui.shown.can.connect) is .Some(c) {
+                say("panel ${c.title} | ${c.about} | ${c.address} | ${c.text.replace("\n", "; ")} |")?
+                for b in c.buttons { say(" ${b.title}")? }
+                say("\n")?
+            }
+            for x in d.isles { say("isle ${x.x} ${x.y} ${x.w} ${x.h} ${x.hue} ${x.name} i:${x.key} ${x.faded}\n")? }
+            for x in d.cards { say("card ${x.x} ${x.y} ${x.w} ${x.h} ${x.name} ${x.key} ${x.faded}\n")? }
+            for x in d.lines {
+                say("line ${x.color} ${x.dashed} ${x.curved}")?
+                for p in x.points { say(" ${p.x},${p.y}")? }
+                say("\n")?
+            }
+            for x in d.pills { say("pill ${x.x} ${x.y} ${x.w} ${x.key} ${x.text}\n")? }
+            true
+        }
+        "fit" => { ui.map.fit(); true }
+        "zoom" => { ui.map.set_zoom(number(rest).to_f64() / 100.0); true }
+        "mappress" => ui.map.press(number(rest))
         // The buttons that frame the page: the header's, and the sidebar's top ones.
         "toolbar" => ui.header.press(number(rest)) || ui.brand.press(number(rest))
         "menu" => ui.app.choose_menu(number(rest))

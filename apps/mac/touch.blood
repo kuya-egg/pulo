@@ -1,0 +1,185 @@
+/// What the pointer and the keys do on the map, and what is said of what was clicked. Keys name
+/// what is there: `i:ID` an island, `c:ID:part` a node, `l:ID:NAME` a link's words. No AppKit
+/// calls.
+namespace pulo_mac
+
+/// How far the pointer goes before a press is a drag.
+const SLACK: f64 = 5.0
+
+/// A press that is still down. `doing` is "" until it moves, then "link", "lift" or "none".
+struct Press { key: str, x: f64, y: f64, doing: str = "", to_x: f64 = 0.0, to_y: f64 = 0.0 }
+
+fn island_of(key: str) -> i64 {
+    let f = key.split(":")
+    if f.len() < 2 { return 0 }
+    std.num.parse_i64(f[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// The part or link of a key.
+fn named_by(key: str) -> str {
+    let f = key.split(":")
+    if f.len() < 3 { "" } else { f[2].clone() }
+}
+
+fn isle_by(isles: Vec<Isle>, id: i64) -> Option<u64> { isles.find_index { x => x.id == id } }
+
+fn part_by(x: Isle, name: str) -> Option<u64> { x.parts.find_index { p => p.name == name } }
+
+/// Whether the key names an app that can be linked from or to.
+fn app_at(isles: Vec<Isle>, key: str) -> bool {
+    if !key.starts_with("c:") { return false }
+    let .Some(i) = isle_by(isles, island_of(key)) else { return false }
+    let .Some(p) = part_by(isles[i], named_by(key)) else { return false }
+    isles[i].parts[p].kind == "app"
+}
+
+fn inside(x: f64, y: f64, left: f64, top: f64, w: f64, h: f64) -> bool { x >= left && x < left + w && y >= top && y < top + h }
+
+/// What is under the point: words on a line lie over the rest, nodes over their island.
+fn under(d: appkit.MapDrawing, x: f64, y: f64) -> str {
+    for p in d.pills { if inside(x, y, p.x - p.w / 2.0, p.y - 11.0, p.w, 22.0) { return p.key.clone() } }
+    for c in d.cards { if inside(x, y, c.x, c.y, c.w, c.h) { return c.key.clone() } }
+    for i in d.isles { if !i.key.is_empty() && inside(x, y, i.x, i.y, i.w, i.h) { return "i:${i.key}" } }
+    ""
+}
+
+/// The app of another island under the pointer while a link is dragged, "" for none.
+fn link_target(d: appkit.MapDrawing, isles: Vec<Isle>, from: str, x: f64, y: f64) -> str {
+    let at = under(d, x, y)
+    if app_at(isles, at) && island_of(at) != island_of(from) { at } else { "" }
+}
+
+/// What a drag from `key` does.
+fn drag_of(isles: Vec<Isle>, key: str) -> str {
+    if app_at(isles, key) { "link" }
+    else if key.starts_with("c:") || key.starts_with("i:") { "lift" }
+    else { "none" }
+}
+
+fn card_of(d: appkit.MapDrawing, key: str) -> Option<u64> { d.cards.find_index { c => c.key == key } }
+
+/// The line that follows the pointer from a node, and the node it would join.
+fn band(mut d: appkit.MapDrawing, isles: Vec<Isle>, p: Press) {
+    let .Some(from) = card_of(d, p.key) else { return }
+    let a = d.cards[from].clone()
+    let target = link_target(d, isles, p.key, p.to_x, p.to_y)
+    let (x, y) = if card_of(d, target) is .Some(to) {
+        let b = d.cards[to].clone()
+        d.cards[to].picked = true
+        (if b.x > a.x { b.x } else { b.x + b.w }, b.y + b.h / 2.0)
+    } else { (p.to_x, p.to_y) }
+    let start = if x >= a.x + a.w / 2.0 { a.x + a.w } else { a.x }
+    let bend = std.num.max((x - start) / 2.0, start - x)
+    d.lines.push(appkit.MapLine { points: [pt(start, a.y + a.h / 2.0), pt(start + bend / 2.0, a.y + a.h / 2.0), pt(x - bend / 2.0, y), pt(x, y)], color: 0xF7F8F8, curved: true, dashed: target.is_empty() })
+}
+
+/// Puts the ring around what the keys or the pointer are on.
+fn ring(mut d: appkit.MapDrawing, key: str) {
+    if key.is_empty() { return }
+    for i in 0..d.isles.len() { if "i:${d.isles[i].key}" == key { d.isles[i].picked = true } }
+    for i in 0..d.cards.len() { if d.cards[i].key == key { d.cards[i].picked = true } }
+    for i in 0..d.pills.len() { if d.pills[i].key == key { d.pills[i].picked = true } }
+}
+
+/// Every island, node and link there is to go to, with its middle.
+fn places(d: appkit.MapDrawing) -> Vec<(str, f64, f64)> {
+    let out: Vec<(str, f64, f64)> = []
+    for i in d.isles { if !i.key.is_empty() { out.push(("i:${i.key}", i.x + i.w / 2.0, i.y + appkit.MAP_HEAD / 2.0)) } }
+    for c in d.cards { out.push((c.key.clone(), c.x + c.w / 2.0, c.y + c.h / 2.0)) }
+    for p in d.pills { out.push((p.key.clone(), p.x, p.y)) }
+    out
+}
+
+/// What an arrow goes to from `from`: 0 up, 1 down, 2 left, 3 right. The nearest that way, one
+/// straight ahead before one to the side. From nowhere, the first island.
+fn walk(d: appkit.MapDrawing, from: str, way: i64) -> str {
+    let all = places(d)
+    if all.is_empty() { return "" }
+    let at = all.find_index { p => p.0 == from } ?? all.len()
+    if at == all.len() { return all[0].0.clone() }
+    let (x, y) = (all[at].1, all[at].2)
+    let best = from.clone()
+    let score = 1.0e12
+    for (key, px, py) in all {
+        let (ahead, side) = match way {
+            0 => (y - py, px - x)
+            1 => (py - y, px - x)
+            2 => (x - px, py - y)
+            _ => (px - x, py - y)
+        }
+        if ahead < 1.0 { continue }
+        let cost = ahead + 2.0 * (if side < 0.0 { -side } else { side })
+        if cost < score { score = cost; best = key.clone() }
+    }
+    best
+}
+
+/// The last thing a key can still stand for after the map changed.
+fn still_there(d: appkit.MapDrawing, key: str) -> bool { (places(d).any { p => p.0 == key }) }
+
+fn status_words(x: Isle) -> str { status_word(x.status) }
+
+fn part_panel(x: Isle, p: Part, can_link: bool) -> appkit.MapPanel {
+    let used: Vec<str> = []
+    let users: Vec<str> = []
+    for (from, to) in x.uses {
+        if from == p.name { used.push(to.clone()) }
+        if to == p.name { users.push(from.clone()) }
+    }
+    let lines: Vec<str> = []
+    if x.status != "stopped" && x.status != "creating" { lines.push(p.use_line.clone()) }
+    if !used.is_empty() { lines.push("Uses ${std.text.join(used, ", ")}") }
+    if !users.is_empty() { lines.push("Used by ${std.text.join(users, ", ")}") }
+    let buttons: Vec<appkit.Button> = []
+    let app = p.kind == "app"
+    if app { buttons.push(appkit.Button { id: PANEL_OPEN, title: "Open", label: "Open ${p.title}", enabled: p.status == "ready" || p.status == "unhealthy", primary: true }) }
+    buttons.push(appkit.Button { id: PANEL_LOGS, title: "Logs", label: "Logs of ${p.title}" })
+    if p.kind != "program" { buttons.push(appkit.Button { id: PANEL_RESTART, title: "Restart", label: "Restart ${p.title}", enabled: x.can_change }) }
+    if app { buttons.push(appkit.Button { id: PANEL_CONNECT, title: "Connect…", enabled: can_link }) }
+    buttons.push(appkit.Button { id: PANEL_CLOSE, title: "Close" })
+    appkit.MapPanel {
+        title: p.title.clone(), about: "${capital(p.kind)} of ${x.name}", address: p.address.clone()
+        text: std.text.join(lines, "\n"), buttons: move buttons
+    }
+}
+
+fn island_panel(x: Isle, can_link: bool) -> appkit.MapPanel {
+    let lines: Vec<str> = []
+    if x.agents > 0 { lines.push(count_word(x.agents, "agent")) }
+    for t in x.ties { lines.push("${t.name}: ${t.app} of ${t.island}${if t.ready { "" } else { ", waiting" }}") }
+    let buttons: Vec<appkit.Button> = []
+    if x.fix is .Some(n) { buttons.push(appkit.Button { id: PANEL_FIX, title: fix_words(n), primary: true }) }
+    buttons.push(appkit.Button { id: PANEL_GO, title: "Page", label: "Open the page of ${x.name}", primary: x.fix is .None })
+    let open = (x.parts.any { p => p.kind == "app" && (p.status == "ready" || p.status == "unhealthy") })
+    if open { buttons.push(appkit.Button { id: PANEL_OPEN, title: "Open App" }) }
+    buttons.push(appkit.Button { id: PANEL_LOGS, title: "Logs", label: "Logs of ${x.name}" })
+    if (x.parts.any { p => p.kind == "app" }) { buttons.push(appkit.Button { id: PANEL_CONNECT, title: "Connect…", enabled: can_link }) }
+    buttons.push(appkit.Button { id: PANEL_CLOSE, title: "Close" })
+    appkit.MapPanel { title: x.name.clone(), about: "${x.project} · ${status_words(x)}", text: std.text.join(lines, "\n"), buttons: move buttons }
+}
+
+fn link_panel(x: Isle, t: Tie) -> appkit.MapPanel {
+    let state = if !t.ready { "Waiting: ${t.island} isn't ready." } else if t.broken { "${t.app} of ${t.island} says something is wrong." } else { "Ready." }
+    let replaces = if t.replaces { "\nReplaces the ${t.name} of pulo.yaml." } else { "" }
+    appkit.MapPanel {
+        title: t.name.clone(), about: "${x.name} uses ${t.app} of ${t.island}", address: t.url.clone(), text: "$state$replaces"
+        buttons: [
+            appkit.Button { id: PANEL_UNLINK, title: "Disconnect", label: "Disconnect ${t.name} from ${x.name}", enabled: x.can_change || x.status == "stopped" }
+            appkit.Button { id: PANEL_CLOSE, title: "Close" }
+        ]
+    }
+}
+
+/// What to say of the thing a key names, when it is still there.
+fn panel_of(isles: Vec<Isle>, key: str, can_link: bool) -> Option<appkit.MapPanel> {
+    let .Some(i) = isle_by(isles, island_of(key)) else { return .None }
+    let x = isles[i].clone()
+    if key.starts_with("i:") { return .Some(island_panel(x, can_link)) }
+    let name = named_by(key)
+    if key.starts_with("c:") {
+        let .Some(p) = part_by(x, name) else { return .None }
+        return .Some(part_panel(x, x.parts[p], can_link))
+    }
+    let .Some(t) = x.ties.find_index { t => t.name == name } else { return .None }
+    .Some(link_panel(x, x.ties[t]))
+}

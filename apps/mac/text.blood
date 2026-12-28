@@ -53,8 +53,8 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         say("Memory: ${h.memory}\nUsed: ${h.used}\nDisk: ${h.disk}\n")?
     }
     if s.prefs is .Some(x) {
-        say("Memory for all workspaces: ${memory_text(x.memory * MIB)}\nCores for each workspace: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?
-        say("Stop idle workspaces after: ${if x.idle == 0 { "Never" } else { "${x.idle} minutes" }}\n")?
+        say("Memory for all islands: ${memory_text(x.memory * MIB)}\nCores for each island: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?
+        say("Stop idle islands after: ${if x.idle == 0 { "Never" } else { "${x.idle} minutes" }}\n")?
         if x.saved != "" { say("Saved ${x.saved}\n")? }
         for n in x.over { say("Over the limit: ${n.name}\n")? }
     }

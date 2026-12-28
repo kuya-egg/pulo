@@ -1,0 +1,164 @@
+namespace pulo_mac
+
+/// `ws` with a second app that the first uses, and links to the islands in `to`.
+fn linked_ws(id: i64, to: Vec<i64>) -> client.Workspace {
+    let w = ws(id, 1, "island-$id", "ready")
+    w.apps.push(client.AppInfo { name: "api", status: "ready", url: "http://localhost:1", port: 1 })
+    w.uses = [client.Use { from: "web", to: "api" }, client.Use { from: "web", to: "db" }, client.Use { from: "api", to: "db" }]
+    for t in to { w.links.push(client.Link { name: "API_$t", to: t, island: "island-$t", app: "api", url: "http://localhost:1", status: "ready" }) }
+    w
+}
+
+fn mapped(move all: Vec<client.Workspace>) -> Model {
+    let m = new()
+    let _ = look(mut m, [project(1, "notes")], move all, S)
+    let _ = asked(mut m, .Go { page: .Map }, S)
+    m
+}
+
+fn cell_of(s: Screen, id: i64) -> (u64, u64) {
+    for x in s.isles { if x.id == id { return (x.col, x.row) } }
+    (99, 99)
+}
+
+test "an island keeps its colour and place; a new one takes what is free and least used" {
+    let all: Vec<client.Workspace> = []
+    for i in [1i64, 2, 3, 4] { all.push(ws(i, 1, "w$i", "ready")) }
+    let m = mapped(move all)
+    let before = screen(m, S)
+    assert before.isles.len() == 4 && before.subtitle == "4 islands"
+    let _ = look(mut m, [project(1, "notes")], [ws(1, 1, "w1", "ready"), ws(3, 1, "w3", "ready"), ws(4, 1, "w4", "ready"), ws(7, 1, "w7", "ready")], 3 * S)
+    let after = screen(m, S)
+    for x in before.isles {
+        if x.id != 2 { assert cell_of(after, x.id) == (x.col, x.row) }
+    }
+    // The one removed leaves its cell and its colour.
+    for x in before.isles { if x.id == 2 { assert cell_of(after, 7) == (x.col, x.row) && (after.isles.any { y => y.id == 7 && y.hue == x.hue }) } }
+    let again = new()
+    recall_islands(mut again, kept_text(m))
+    assert kept_text(again) == kept_text(m)
+}
+
+test "islands linked one to the next stand side by side" {
+    let m = mapped([ws(1, 1, "a", "ready"), linked_ws(2, [3]), linked_ws(3, [4]), linked_ws(4, []), ws(5, 1, "e", "ready")])
+    let s = screen(m, S)
+    let (two, three, four) = (cell_of(s, 2), cell_of(s, 3), cell_of(s, 4))
+    assert two.1 == three.1 && three.1 == four.1 && three.0 == two.0 + 1 && four.0 == three.0 + 1
+}
+
+/// Whether the piece from `a` to `b` goes through the inside of the box.
+fn enters(a: appkit.MapPoint, b: appkit.MapPoint, x: f64, y: f64, w: f64, h: f64) -> bool {
+    for i in 1..200u64 {
+        let t = i.to_f64() / 200.0
+        let px = a.x + (b.x - a.x) * t
+        let py = a.y + (b.y - a.y) * t
+        if px > x + 0.5 && px < x + w - 0.5 && py > y + 0.5 && py < y + h - 0.5 { return true }
+    }
+    false
+}
+
+fn drawn_points(l: appkit.MapLine) -> Vec<appkit.MapPoint> {
+    if !l.curved { return l.points.clone() }
+    let out: Vec<appkit.MapPoint> = []
+    let p = l.points.clone()
+    for i in 0..=40u64 {
+        let t = i.to_f64() / 40.0
+        let u = 1.0 - t
+        out.push(appkit.MapPoint {
+            x: u * u * u * p[0].x + 3.0 * u * u * t * p[1].x + 3.0 * u * t * t * p[2].x + t * t * t * p[3].x
+            y: u * u * u * p[0].y + 3.0 * u * u * t * p[1].y + 3.0 * u * t * t * p[2].y + t * t * t * p[3].y
+        })
+    }
+    out
+}
+
+/// How often a line goes through a card or a frame's head, or a pill lies on a card.
+fn crossings(d: appkit.MapDrawing) -> u64 {
+    let n: u64 = 0
+    for l in d.lines {
+        let p = drawn_points(l)
+        for i in 1..p.len() {
+            for c in d.cards { if enters(p[i - 1], p[i], c.x, c.y, c.w, c.h) { n += 1 } }
+            for x in d.isles { if enters(p[i - 1], p[i], x.x, x.y, x.w, appkit.MAP_HEAD) { n += 1 } }
+        }
+    }
+    for i in 0..d.pills.len() {
+        let q = d.pills[i]
+        for j in i + 1..d.pills.len() {
+            let r = d.pills[j]
+            if q.x - q.w / 2.0 < r.x + r.w / 2.0 && r.x - r.w / 2.0 < q.x + q.w / 2.0 && q.y - 14.0 < r.y + 14.0 && r.y - 14.0 < q.y + 14.0 { n += 1 }
+        }
+        for c in d.cards { if q.x - q.w / 2.0 < c.x + c.w && c.x < q.x + q.w / 2.0 && q.y - 11.0 < c.y + c.h && c.y < q.y + 11.0 { n += 1 } }
+    }
+    n
+}
+
+test "no line goes through a node or a name, also with many islands linked every way" {
+    for count in [1i64, 4, 14] {
+        let all: Vec<client.Workspace> = []
+        for i in 1..=count {
+            let to: Vec<i64> = []
+            // One after another, both ways, and far across.
+            if i < count && i % 3 != 0 { to.push(i + 1) }
+            if i == 2 { to.push(1) }
+            if i + 5 <= count { to.push(i + 5) }
+            if i == count && count > 2 { to.push(1) }
+            all.push(linked_ws(i, to))
+        }
+        if count > 3 { all[3].status = "stopped"; all[1].apps[1].status = "unhealthy"; all[1].status = "degraded" }
+        let s = screen(mapped(move all), S)
+        for compact in [false, true] {
+            let d = drawing(s.isles, compact, Look {})
+            assert d.isles.len().to_i64() == count
+            assert crossings(d) == 0
+        }
+        for x in s.isles { assert crossings(portrait(x)) == 0 }
+    }
+}
+
+fn middle(d: appkit.MapDrawing, key: str) -> (f64, f64) {
+    for c in d.cards { if c.key == key { return (c.x + c.w / 2.0, c.y + c.h / 2.0) } }
+    (-1.0, -1.0)
+}
+
+test "the pointer finds what is under it, a link is dragged to another island's app, the keys walk" {
+    let m = mapped([linked_ws(1, []), linked_ws(2, [1])])
+    let s = screen(m, S)
+    let d = drawing(s.isles, false, Look {})
+    let (x, y) = middle(d, "c:1:web")
+    assert under(d, x, y) == "c:1:web"
+    assert drag_of(s.isles, "c:1:web") == "link" && drag_of(s.isles, "c:1:db") == "lift" && drag_of(s.isles, "i:1") == "lift"
+    let (tx, ty) = middle(d, "c:2:api")
+    assert link_target(d, s.isles, "c:1:web", tx, ty) == "c:2:api"
+    // Not to itself, and not to a database.
+    let (ax, ay) = middle(d, "c:1:api")
+    assert link_target(d, s.isles, "c:1:web", ax, ay) == ""
+    let (bx, by) = middle(d, "c:2:db")
+    assert link_target(d, s.isles, "c:1:web", bx, by) == ""
+    // Island 2 uses island 1, so it stands first.
+    assert walk(d, "", 1) == "i:2" && walk(d, "i:2", 1) == "c:2:web"
+    assert walk(d, "c:1:web", 1) != "c:1:web" && walk(d, "c:1:web", 2) != "c:1:web" && still_there(d, "l:2:API_1")
+}
+
+test "an island stays where it is dragged; the one that stood there takes its cell" {
+    let m = mapped([ws(1, 1, "a", "ready"), ws(2, 1, "b", "ready")])
+    let s = screen(m, S)
+    let (one, two) = (cell_of(s, 1), cell_of(s, 2))
+    let d = drawing(s.isles, false, Look {})
+    let (col, row, _) = drop_cell(s.isles, false, 1, d.isles[1].x - d.isles[0].x, 0.0)
+    assert (col, row) == two
+    let _ = asked(mut m, .Place { id: 1, col: col, row: row }, S)
+    let after = screen(m, S)
+    assert cell_of(after, 1) == two && cell_of(after, 2) == one
+    let _ = asked(mut m, .Place { id: 1, col: 3, row: 2 }, S)
+    assert cell_of(screen(m, S), 1) == (3, 2)
+}
+
+test "connecting and disconnecting ask the daemon" {
+    let m = mapped([ws(1, 1, "a", "ready"), ws(2, 1, "b", "ready")])
+    let todo = asked(mut m, .Connect { from: 1, to: 2, app: "web", name: "" }, 2 * S)
+    assert todo[0] is .Send { method, target, body, .. } && method == "POST" && target == "/v1/workspaces/1/links" && body == r#"{"to":2,"app":"web","name":""}"#
+    let _ = answered(mut m, the(todo, "/v1/workspaces/1/links"), 202, std.json.encode(op(1, 1, "restart", "done")), 2 * S)
+    let todo = asked(mut m, .Disconnect { id: 1, name: "WEB_URL" }, 3 * S)
+    assert todo[0] is .Send { method, target, .. } && method == "DELETE" && target == "/v1/workspaces/1/links/WEB_URL"
+}

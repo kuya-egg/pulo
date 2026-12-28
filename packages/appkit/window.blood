@@ -287,6 +287,8 @@ pub fn Window.press_key(w: Window, name: str) needs { Ui } {
             "command-," => (",", 43, 1048576)
             "up" => ("\u{f700}", 126, 0)
             "down" => ("\u{f701}", 125, 0)
+            "left" => ("\u{f702}", 123, 0)
+            "right" => ("\u{f703}", 124, 0)
             _ => ("\u{1b}", 53, 0)
         }
         let event = Cocoa.key_event(Cocoa.event_class(), 10, objc.CgPoint.zero(), held, 0.0, Cocoa.window_number(w.win), .None, ns(text), ns(text), false, code)
@@ -340,6 +342,8 @@ pub fn Window.click(w: Window, id: i64) -> bool needs { Ui } {
             return id >= 0 && id.to_u64() < Cocoa.count(buttons) && point_at_middle(Cocoa.at(buttons, id.to_u64()))
         }
         let .Some(button) = shown_with_tag(root, id) else { return false }
+        // As a person scrolls down to what they want to click.
+        let _ = Cocoa.reveal_rect(button, Cocoa.bounds(button))
         point_at_middle(button)
     }
 }

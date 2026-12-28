@@ -36,7 +36,7 @@ test "the palette offers what the menus would let one do" {
     s.can = Can { create: true, stop: true, logs: true, tabs: true }
     let found = entries(s, true)
     let names = titles(found)
-    assert names.contains("Stop") && names.contains("Logs") && names.contains("New Workspace…") && names.contains("Open web")
+    assert names.contains("Stop") && names.contains("Logs") && names.contains("New Island…") && names.contains("Open web")
     assert !names.contains("Start") && !names.contains("Remove…") && !names.contains("Restart web")
     assert (found.any { e => e.title == "agent-1" && e.detail == "notes" && e.page == (Page.Workspace { id: 2 }) })
     for e in found {

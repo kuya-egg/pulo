@@ -1,0 +1,982 @@
+/// A drawing of framed groups, cards in them and lines between them, on a dotted ground that
+/// scrolls and pinches. The caller says where everything is; the views and layers are used again.
+namespace appkit
+
+@derive(Copy) pub struct MapPoint { pub x: f64, pub y: f64 }
+
+/// A frame with its head. Colours are 0xRRGGBB.
+pub struct MapIsle {
+    pub key: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub hue: u64
+    pub name: str
+    pub about: str = ""
+    /// At the right of the head.
+    pub note: str = ""
+    pub symbol: str = ""
+    pub tint: Tint = .Plain
+    pub word: str = ""
+    pub dashed: bool = false
+    /// Room at the right of the head that a button stands on.
+    pub taken: f64 = 0.0
+    /// Over the bars of what is being made: what, and how far.
+    pub doing: str = ""
+    pub step: str = ""
+    /// A bar for each step: 0 to come, 1 done, 2 running, 3 failed.
+    pub progress: Vec<u64> = []
+    pub spoken: str
+    pub faded: bool = false
+    /// The keyboard or the pointer is on it.
+    pub picked: bool = false
+}
+
+/// A card: an icon on a tile, a name, an address and a line about its use. `small` has no address.
+pub struct MapCard {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub hue: u64
+    pub icon: str
+    pub name: str
+    pub address: str = ""
+    pub line: str = ""
+    pub line_tint: Tint = .Plain
+    pub symbol: str = ""
+    pub tint: Tint = .Plain
+    /// The border's colour, 0 for the plain one.
+    pub edge: u64 = 0
+    pub ghost: bool = false
+    pub small: bool = false
+    pub spoken: str
+    /// Who it is, and the frame it stands in: they move together.
+    pub key: str = ""
+    pub isle: str = ""
+    pub faded: bool = false
+    pub picked: bool = false
+}
+
+/// A line through `points` with rounded corners; `curved` takes four as one bend. A dot at each end.
+pub struct MapLine {
+    pub points: Vec<MapPoint>
+    pub color: u64
+    pub dashed: bool = false
+    pub curved: bool = false
+    /// One that is new grows from its start.
+    pub key: str = ""
+    pub faded: bool = false
+}
+/// Words on a line, centred on `x`, `y`.
+pub struct MapPill { pub x: f64, pub y: f64, pub w: f64, pub text: str, pub color: u64, pub spoken: str, pub key: str = "", pub faded: bool = false, pub picked: bool = false }
+/// A button whose right edge is at `x`.
+pub struct MapButton { pub x: f64, pub y: f64, pub id: i64, pub title: str }
+
+/// What is said of what was clicked, with what can be done about it.
+pub struct MapPanel {
+    pub title: str
+    pub about: str = ""
+    pub address: str = ""
+    pub text: str = ""
+    pub buttons: Vec<Button> = []
+}
+
+pub struct MapDrawing {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub isles: Vec<MapIsle> = []
+    pub cards: Vec<MapCard> = []
+    pub lines: Vec<MapLine> = []
+    pub pills: Vec<MapPill> = []
+    pub buttons: Vec<MapButton> = []
+}
+
+/// How high a frame's head is.
+pub const MAP_HEAD: f64 = 46.0
+const NODE_BACK: u64 = 0x0F1115
+const MAP_LEAST: f64 = 0.35
+const MAP_MOST: f64 = 2.0
+const DOTS: f64 = 32.0
+const PANEL: f64 = 280.0
+/// How much of what one is not looking at is left to see.
+const FADED: f64 = 0.25
+
+fn mixed(over: u64, ink: u64, part: f64) -> u64 {
+    let out: u64 = 0
+    for shift in [65536u64, 256, 1] {
+        let a = (over / shift % 256).to_f64()
+        let b = (ink / shift % 256).to_f64()
+        out += (a + (b - a) * part).to_u64() * shift
+    }
+    out
+}
+
+/// Layers move by themselves when set; these set at once.
+fn at_once_begin() needs { Raw } {
+    let t = Cocoa.transaction_class()
+    Cocoa.begin_transaction(t)
+    Cocoa.set_no_actions(t, true)
+}
+
+fn at_once_end() needs { Raw } { Cocoa.commit_transaction(Cocoa.transaction_class()) }
+
+fn flipped_view() -> Obj needs { Raw } {
+    let v = make(flipped_class())
+    let _ = layer(v)
+    v
+}
+
+/// A full-size view that only holds others: clicks between them go on through.
+fn holder(canvas: Obj, key: std.ffi.CStr) needs { Raw } {
+    let v = make(pass_class())
+    let _ = layer(v)
+    Cocoa.add_subview(canvas, v)
+    hang(canvas, key, v)
+}
+
+fn shape_layer(on: Obj) -> Obj needs { Raw } {
+    let l = make(Cocoa.shape_class())
+    Cocoa.set_fill(l, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_line_width(l, 1.0)
+    Cocoa.set_scale(l, 4.0)
+    Cocoa.add_sublayer(layer(on), l)
+    l
+}
+
+fn dash_list(on: f64, off: f64) -> Obj needs { Raw } {
+    let list = new_list()
+    for n in [on, off] { Cocoa.push(list, Cocoa.number(Cocoa.number_class(), n)) }
+    list
+}
+
+fn no_dashes() -> Obj needs { Raw } { new_list() }
+
+/// A rounded box drawn by a layer, so that its border can be dashed.
+fn box_path(back: Obj, w: f64, h: f64, radius: f64) needs { Raw } {
+    let path = Cocoa.rounded_path(objc.CgRect.new(0.5, 0.5, w - 1.0, h - 1.0), radius, radius, 0)
+    Cocoa.set_path(back, path)
+    Cocoa.release_path(path)
+}
+
+fn new_canvas() -> Obj needs { Raw } {
+    let canvas = make(canvas_class())
+    let _ = layer(canvas)
+    let dots = shape_layer(canvas)
+    Cocoa.set_fill(dots, Cocoa.cg(color(WHITE, 0.07)))
+    hang(canvas, c"dots", dots)
+    for key in [c"frames", c"lines", c"cards", c"pills"] { holder(canvas, key) }
+    for key in [c"isle_views", c"line_layers", c"card_views", c"pill_views", c"button_views"] { hang(canvas, key, new_list()) }
+    Cocoa.set_accessibility_role(canvas, ns("AXList"))
+    Cocoa.set_accessibility(canvas, ns("Map"))
+    canvas
+}
+
+fn word_label(on: Obj, key: std.ffi.CStr, face: Font, size: f64, ink: u64) needs { Raw } {
+    let field = caption("", face, size, ink)
+    Cocoa.add_subview(on, field)
+    hang(on, key, field)
+}
+
+/// Puts `text` at `x`, `y`, at most `room` wide, and says how wide it is.
+fn set_word(on: Obj, key: std.ffi.CStr, text: str, x: f64, y: f64, room: f64) -> f64 needs { Raw } {
+    let .Some(field) = hung(on, key) else { return 0.0 }
+    Cocoa.set_hidden(field, text.is_empty() || room < 8.0)
+    put_text(field, text)
+    let size = Cocoa.cell_size(Cocoa.cell_of(field))
+    let wide = std.num.max(std.num.min(size.width + 1.0, room), 0.0)
+    Cocoa.set_frame(field, objc.CgRect.new(x, y, wide, size.height))
+    wide
+}
+
+fn word_width(on: Obj, key: std.ffi.CStr, text: str) -> f64 needs { Raw } {
+    let .Some(field) = hung(on, key) else { return 0.0 }
+    put_text(field, text)
+    if text.is_empty() { 0.0 } else { Cocoa.cell_size(Cocoa.cell_of(field)).width + 1.0 }
+}
+
+fn image_at(on: Obj, key: std.ffi.CStr, name: str, ink: u64, at: objc.CgRect) needs { Raw } {
+    let .Some(view) = hung(on, key) else { return }
+    Cocoa.set_hidden(view, name.is_empty())
+    if name.is_empty() { return }
+    if symbol(name, "") is .Some(image) { Cocoa.set_image(view, .Some(image)) }
+    Cocoa.set_tint(view, .Some(solid(ink)))
+    Cocoa.set_frame(view, at)
+}
+
+fn tint_hex(t: Tint) -> u64 {
+    match t { .Plain => SECONDARY, .Bright => TEXT, .Good => GOOD, .Warning => WARNING, .Bad => BAD, .Quiet => FAINT }
+}
+
+/// A view that VoiceOver can press.
+fn item_view() -> Obj needs { Raw } {
+    let v = make(item_class())
+    let _ = layer(v)
+    v
+}
+
+/// Whether what it shows is as it was: then nothing of it is set again.
+fn unchanged(v: Obj, shows: str) -> bool needs { Raw } {
+    if hung(v, c"shows") is .Some(_) && hung_str(v, c"shows") == shows { return true }
+    hang_str(v, c"shows", shows)
+    false
+}
+
+/// Fades a view out of the way, or back.
+fn set_faded(v: Obj, faded: bool) needs { Raw } {
+    let to = if faded { FADED } else { 1.0 }
+    let was = if hung_str(v, c"faded") == "1" { FADED } else { 1.0 }
+    if to == was { return }
+    hang_str(v, c"faded", if faded { "1" } else { "" })
+    Cocoa.set_alpha(v, to)
+    fade(v, was, to, 0.15, 0.0, "focus")
+}
+
+fn new_isle_view() -> Obj needs { Raw } {
+    let v = item_view()
+    hang(v, c"back", shape_layer(v))
+    hang(v, c"rule", shape_layer(v))
+    let square = plain_view()
+    Cocoa.add_subview(v, square)
+    hang(v, c"square", square)
+    word_label(v, c"name", .Semibold, 15.0, TEXT)
+    word_label(v, c"about", .Regular, 12.0, SECONDARY)
+    word_label(v, c"note", .Regular, 12.0, TEXT)
+    let mark = glyph("circle", 12.0, 0.23)
+    Cocoa.add_subview(v, mark)
+    hang(v, c"mark", mark)
+    word_label(v, c"doing", .Semibold, 12.0, TEXT)
+    word_label(v, c"step", .Regular, 12.0, SECONDARY)
+    let bars = new_list()
+    for _ in 0..12 {
+        let bar = plain_view()
+        Cocoa.add_subview(v, bar)
+        Cocoa.push(bars, bar)
+    }
+    hang(v, c"bars", bars)
+    Cocoa.set_accessibility_element(v, true)
+    Cocoa.set_accessibility_role(v, ns("AXButton"))
+    v
+}
+
+fn fill_isle(v: Obj, x: MapIsle) needs { Raw } {
+    set_faded(v, x.faded)
+    let shows = std.bytes.Bytes.new()
+    sign_isle(mut shows, x)
+    if unchanged(v, shows.to_str() ?? "") { return }
+    Cocoa.set_frame(v, objc.CgRect.new(x.x, x.y, x.w, x.h))
+    hang_str(v, c"key", x.key)
+    Cocoa.set_accessibility(v, ns(x.spoken))
+    if hung(v, c"back") is .Some(back) {
+        box_path(back, x.w, x.h, 14.0)
+        Cocoa.set_fill(back, Cocoa.cg(solid(mixed(WINDOW, x.hue, 0.13))))
+        Cocoa.set_stroke(back, Cocoa.cg(if x.picked { solid(TEXT) } else { color(x.hue, 0.6) }))
+        Cocoa.set_line_width(back, if x.picked { 2.0 } else { 1.0 })
+        Cocoa.set_dashes(back, if x.dashed { dash_list(5.0, 4.0) } else { no_dashes() })
+    }
+    if hung(v, c"rule") is .Some(rule) {
+        let path = Cocoa.new_path()
+        if x.h > MAP_HEAD + 1.0 {
+            Cocoa.move_to(path, 0, 1.0, MAP_HEAD)
+            Cocoa.line_to(path, 0, x.w - 1.0, MAP_HEAD)
+        }
+        Cocoa.set_path(rule, path)
+        Cocoa.release_path(path)
+        Cocoa.set_stroke(rule, Cocoa.cg(color(x.hue, 0.22)))
+    }
+    if hung(v, c"square") is .Some(square) {
+        Cocoa.set_frame(square, objc.CgRect.new(18.0, 16.0, 14.0, 14.0))
+        surface(square, solid(x.hue), 4.0)
+    }
+    // The head's right end first: the name and project take what it leaves.
+    let right = x.w - 18.0 - x.taken
+    let end_word = if x.word.is_empty() { x.note.clone() } else { x.word.clone() }
+    let end_wide = std.num.min(word_width(v, c"note", end_word), x.w / 2.0 - 8.0)
+    let _ = set_word(v, c"note", end_word, right - end_wide, 15.0, end_wide)
+    let marked = !x.symbol.is_empty()
+    image_at(v, c"mark", if marked { x.symbol.clone() } else { "" }, tint_hex(x.tint), objc.CgRect.new(right - end_wide - 18.0, 16.0, 14.0, 14.0))
+    let used = end_wide + (if marked { 18.0 } else { 0.0 })
+    let room = right - used - 10.0 - 42.0
+    let named = set_word(v, c"name", x.name, 42.0, 14.0, room)
+    let _ = set_word(v, c"about", x.about, 42.0 + named + 6.0, 15.0, room - named - 6.0)
+    let doing = set_word(v, c"doing", x.doing, 24.0, 62.0, x.w - 48.0)
+    let _ = set_word(v, c"step", x.step, 24.0 + doing + 8.0, 62.0, x.w - 56.0 - doing)
+    let .Some(bars) = hung(v, c"bars") else { return }
+    let n = std.num.min(x.progress.len(), 12)
+    let wide = if n == 0 { 0.0 } else { (x.w - 48.0 - (n - 1).to_f64() * 6.0) / n.to_f64() }
+    for i in 0..12u64 {
+        let bar = Cocoa.at(bars, i)
+        Cocoa.set_hidden(bar, i >= n)
+        if i >= n { continue }
+        Cocoa.set_frame(bar, objc.CgRect.new(24.0 + i.to_f64() * (wide + 6.0), 84.0, wide, 5.0))
+        let state = x.progress[i]
+        surface(bar, if state == 1 { solid(x.hue) } else if state == 2 { color(x.hue, 0.55) } else if state == 3 { solid(BAD) } else { color(WHITE, 0.08) }, 2.5)
+    }
+}
+
+fn new_card_view() -> Obj needs { Raw } {
+    let v = item_view()
+    hang(v, c"back", shape_layer(v))
+    let tile = plain_view()
+    Cocoa.add_subview(v, tile)
+    hang(v, c"tile", tile)
+    let icon = glyph("circle", 16.0, 0.23)
+    Cocoa.add_subview(v, icon)
+    hang(v, c"icon", icon)
+    word_label(v, c"name", .Semibold, 14.0, TEXT)
+    word_label(v, c"address", .Mono, 12.0, SECONDARY)
+    word_label(v, c"line", .Regular, 12.0, SECONDARY)
+    let mark = glyph("circle", 12.0, 0.23)
+    Cocoa.add_subview(v, mark)
+    hang(v, c"mark", mark)
+    Cocoa.set_accessibility_element(v, true)
+    Cocoa.set_accessibility_role(v, ns("AXButton"))
+    v
+}
+
+fn fill_card(v: Obj, x: MapCard) needs { Raw } {
+    set_faded(v, x.faded)
+    let shows = std.bytes.Bytes.new()
+    sign_card(mut shows, x)
+    if unchanged(v, shows.to_str() ?? "") { return }
+    hang_str(v, c"key", x.key)
+    Cocoa.set_frame(v, objc.CgRect.new(x.x, x.y, x.w, x.h))
+    Cocoa.set_accessibility(v, ns(x.spoken))
+    if hung(v, c"back") is .Some(back) {
+        box_path(back, x.w, x.h, 10.0)
+        Cocoa.set_fill(back, Cocoa.cg(if x.ghost { color(WHITE, 0.0) } else { solid(NODE_BACK) }))
+        Cocoa.set_stroke(back, Cocoa.cg(if x.picked { solid(TEXT) } else if x.edge != 0 { solid(x.edge) } else { color(WHITE, 0.1) }))
+        Cocoa.set_line_width(back, if x.picked { 2.0 } else { 1.0 })
+        Cocoa.set_dashes(back, if x.ghost { dash_list(4.0, 4.0) } else { no_dashes() })
+    }
+    let side = if x.small { 32.0 } else { 40.0 }
+    let left = if x.small { 10.0 } else { 12.0 }
+    let top = (x.h - side) / 2.0
+    if hung(v, c"tile") is .Some(tile) {
+        Cocoa.set_frame(tile, objc.CgRect.new(left, top, side, side))
+        surface(tile, if x.ghost { color(WHITE, 0.05) } else { solid(x.hue) }, 8.0)
+    }
+    image_at(v, c"icon", x.icon, if x.ghost { x.hue } else { WINDOW }, objc.CgRect.new(left + side / 2.0 - 11.0, top + side / 2.0 - 11.0, 22.0, 22.0))
+    let at = left + side + 10.0
+    let room = x.w - at - 30.0
+    let ghost_y = (x.h - 17.0) / 2.0
+    // A small card is read from further away.
+    if hung(v, c"name") is .Some(field) { Cocoa.set_font(field, font(.Semibold, if x.small { 15.0 } else { 14.0 })) }
+    let _ = set_word(v, c"name", x.name, at, if x.ghost { ghost_y } else if x.small { 7.0 } else { 8.0 }, room)
+    let _ = set_word(v, c"address", if x.small { "" } else { x.address.clone() }, at, 28.0, x.w - at - 8.0)
+    if hung(v, c"line") is .Some(field) { Cocoa.set_text_color(field, solid(tint_hex(x.line_tint))) }
+    let _ = set_word(v, c"line", x.line, at, if x.small { 28.0 } else { 47.0 }, x.w - at - 8.0)
+    image_at(v, c"mark", x.symbol, tint_hex(x.tint), objc.CgRect.new(x.w - 26.0, 10.0, 16.0, 16.0))
+}
+
+fn new_pill_view() -> Obj needs { Raw } {
+    let v = item_view()
+    word_label(v, c"words", .Mono, 11.0, TEXT)
+    Cocoa.set_accessibility_element(v, true)
+    Cocoa.set_accessibility_role(v, ns("AXButton"))
+    v
+}
+
+fn fill_pill(v: Obj, x: MapPill) needs { Raw } {
+    set_faded(v, x.faded)
+    if unchanged(v, "${x.x} ${x.y} ${x.w} ${x.color} ${x.picked} ${x.text} ${x.spoken}") { return }
+    hang_str(v, c"key", x.key)
+    Cocoa.set_frame(v, objc.CgRect.new(x.x - x.w / 2.0, x.y - 11.0, x.w, 22.0))
+    surface(v, solid(RAISED), 11.0)
+    edge(v, if x.picked { solid(TEXT) } else { color(x.color, 0.55) })
+    let wide = std.num.min(word_width(v, c"words", x.text), x.w - 12.0)
+    let _ = set_word(v, c"words", x.text, (x.w - wide) / 2.0, 4.0, wide)
+    Cocoa.set_accessibility(v, ns(x.spoken))
+}
+
+fn path_of(x: MapLine) -> Obj needs { Raw } {
+    let path = Cocoa.new_path()
+    let p = x.points.clone()
+    let n = p.len()
+    if n < 2 { return path }
+    Cocoa.move_to(path, 0, p[0].x, p[0].y)
+    if x.curved && n == 4 {
+        Cocoa.curve_to(path, 0, p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y)
+        return path
+    }
+    for i in 1..n - 1 {
+        // A corner no rounder than the shorter of its two sides lets it be.
+        let radius = std.num.min(8.0, std.num.min(far(p[i - 1], p[i]), far(p[i], p[i + 1])) / 2.0)
+        Cocoa.arc_to(path, 0, p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, radius)
+    }
+    Cocoa.line_to(path, 0, p[n - 1].x, p[n - 1].y)
+    path
+}
+
+/// The length of a side that runs across or down.
+fn far(a: MapPoint, b: MapPoint) -> f64 {
+    let x = if a.x > b.x { a.x - b.x } else { b.x - a.x }
+    let y = if a.y > b.y { a.y - b.y } else { b.y - a.y }
+    x + y
+}
+
+fn fill_line_layer(pair: Obj, x: MapLine) needs { Raw } {
+    let line = Cocoa.at(pair, 0)
+    let ends = Cocoa.at(pair, 1)
+    for l in [line, ends] { Cocoa.set_opacity(l, if x.faded { 0.2 } else { 1.0 }) }
+    let path = path_of(x)
+    Cocoa.set_path(line, path)
+    Cocoa.release_path(path)
+    let ink = Cocoa.cg(if x.dashed { color(SECONDARY, 0.8) } else { solid(x.color) })
+    Cocoa.set_stroke(line, ink)
+    Cocoa.set_line_width(line, 1.5)
+    Cocoa.set_dashes(line, if x.dashed { dash_list(4.0, 4.0) } else { no_dashes() })
+    let dots = Cocoa.new_path()
+    let n = x.points.len()
+    if n > 1 {
+        for p in [x.points[0], x.points[n - 1]] { Cocoa.add_ellipse(dots, 0, objc.CgRect.new(p.x - 3.5, p.y - 3.5, 7.0, 7.0)) }
+    }
+    Cocoa.set_path(ends, dots)
+    Cocoa.release_path(dots)
+    Cocoa.set_fill(ends, Cocoa.cg(solid(WINDOW)))
+    Cocoa.set_stroke(ends, ink)
+    Cocoa.set_line_width(ends, 1.5)
+}
+
+/// The view at `i` of a list, when there is one: shown again.
+fn pooled(canvas: Obj, list_key: std.ffi.CStr, i: u64) -> Option<Obj> needs { Raw } {
+    let list = hung(canvas, list_key) ?? new_list()
+    if i >= Cocoa.count(list) { return .None }
+    let v = Cocoa.at(list, i)
+    Cocoa.set_hidden(v, false)
+    .Some(v)
+}
+
+/// Puts a new view of a list on its holder.
+fn joined(canvas: Obj, list_key: std.ffi.CStr, box_key: std.ffi.CStr, v: Obj) -> Obj needs { Raw } {
+    if hung(canvas, box_key) is .Some(on) { Cocoa.add_subview(on, v) }
+    if hung(canvas, list_key) is .Some(list) { Cocoa.push(list, v) }
+    v
+}
+
+fn hide_rest(canvas: Obj, list_key: std.ffi.CStr, from: u64) needs { Raw } {
+    let .Some(list) = hung(canvas, list_key) else { return }
+    for i in from..Cocoa.count(list) { Cocoa.set_hidden(Cocoa.at(list, i), true) }
+}
+
+/// Shows `d`. With `moving`, what was drawn elsewhere glides to its place, a new frame fades and
+/// grows in, and a new line grows from its start; with Reduce Motion both only fade.
+fn draw_map(me: Obj, canvas: Obj, d: MapDrawing, moving: bool) needs { Raw } {
+    // Held: the new positions take its place on the canvas, and it is still looked at after that.
+    let was = auto(keep(hung(canvas, c"was") ?? new_dict()))
+    let now = new_dict()
+    at_once_begin()
+    for i in 0..d.isles.len() {
+        let v = pooled(canvas, c"isle_views", i) ?? joined(canvas, c"isle_views", c"frames", new_isle_view())
+        hang(v, c"me", me)
+        fill_isle(v, d.isles[i])
+        Cocoa.put(now, ns("${d.isles[i].x} ${d.isles[i].y}"), ns("i ${d.isles[i].key}"))
+    }
+    hide_rest(canvas, c"isle_views", d.isles.len())
+    for i in 0..d.cards.len() {
+        let v = pooled(canvas, c"card_views", i) ?? joined(canvas, c"card_views", c"cards", new_card_view())
+        hang(v, c"me", me)
+        fill_card(v, d.cards[i])
+    }
+    hide_rest(canvas, c"card_views", d.cards.len())
+    for i in 0..d.pills.len() {
+        let v = pooled(canvas, c"pill_views", i) ?? joined(canvas, c"pill_views", c"pills", new_pill_view())
+        hang(v, c"me", me)
+        fill_pill(v, d.pills[i])
+    }
+    hide_rest(canvas, c"pill_views", d.pills.len())
+
+    // Buttons go above all the rest, so that they can be pressed.
+    let buttons = hung(canvas, c"button_views") ?? new_list()
+    for i in 0..d.buttons.len() {
+        let x = d.buttons[i].clone()
+        let button = if i < Cocoa.count(buttons) { Cocoa.at(buttons, i) } else {
+            let b = new_button(me, "primary")
+            Cocoa.set_autoresizing(b, true)
+            if hung(canvas, c"pills") is .Some(on) { Cocoa.add_subview(on, b) }
+            Cocoa.push(buttons, b)
+            b
+        }
+        Cocoa.set_hidden(button, false)
+        Cocoa.set_tag(button, x.id)
+        label_button(button, x.title, "", x.title)
+        let wide = if hung(button, c"wide") is .Some(c) { Cocoa.constant(c) } else { 90.0 }
+        Cocoa.set_frame(button, objc.CgRect.new(x.x - wide, x.y, wide, BUTTON))
+    }
+    hide_rest(canvas, c"button_views", d.buttons.len())
+
+    let layers = hung(canvas, c"line_layers") ?? new_list()
+    let .Some(on) = hung(canvas, c"lines") else { at_once_end(); return }
+    for i in 0..d.lines.len() {
+        let pair = if i < Cocoa.count(layers) { Cocoa.at(layers, i) } else {
+            let p = new_list()
+            Cocoa.push(p, shape_layer(on))
+            Cocoa.push(p, shape_layer(on))
+            Cocoa.push(layers, p)
+            p
+        }
+        fill_line_layer(pair, d.lines[i])
+        if !d.lines[i].key.is_empty() { Cocoa.put(now, ns("1"), ns("l ${d.lines[i].key}")) }
+    }
+    for i in d.lines.len()..Cocoa.count(layers) {
+        for j in 0..2u64 {
+            let path = Cocoa.new_path()
+            Cocoa.set_path(Cocoa.at(Cocoa.at(layers, i), j), path)
+            Cocoa.release_path(path)
+        }
+    }
+    at_once_end()
+    hang(canvas, c"was", now)
+    if moving { move_map(canvas, d, was) }
+}
+
+fn move_map(canvas: Obj, d: MapDrawing, was: Obj) needs { Raw } {
+    let still = reduced()
+    let moved = false
+    for i in 0..d.isles.len() {
+        let x = d.isles[i].clone()
+        if x.key.is_empty() { continue }
+        let v = Cocoa.at(hung(canvas, c"isle_views") ?? new_list(), i)
+        let before = entry(was, "i ${x.key}")
+        if before == "${x.x} ${x.y}" { continue }
+        let parts: Vec<Obj> = [v]
+        if hung(canvas, c"card_views") is .Some(cards) {
+            for j in 0..d.cards.len() { if d.cards[j].isle == x.key { parts.push(Cocoa.at(cards, j)) } }
+        }
+        if before.is_empty() {
+            for part in parts {
+                fade(part, 0.0, if x.faded { FADED } else { 1.0 }, 0.18, 0.0, "island-in")
+                scale(part, 0.96, 1.0, 0.25, "island-in", false)
+            }
+            continue
+        }
+        moved = true
+        let at = before.split(" ")
+        let dx = (std.num.parse_f64(at[0]) catch { std.Malformed { .. } => 0.0 }) - x.x
+        let dy = (std.num.parse_f64(at[1]) catch { std.Malformed { .. } => 0.0 }) - x.y
+        for part in parts {
+            if still { fade(part, 0.0, if x.faded { FADED } else { 1.0 }, 0.18, 0.0, "move") }
+            else {
+                spring(layer(part), "transform.translation.x", "shift-x", dx, 0.0, 0.25)
+                spring(layer(part), "transform.translation.y", "shift-y", dy, 0.0, 0.25)
+                note("move", 0.25, 0.0)
+            }
+        }
+    }
+    let .Some(layers) = hung(canvas, c"line_layers") else { return }
+    for i in 0..d.lines.len() {
+        let x = d.lines[i].clone()
+        let fresh = !x.key.is_empty() && entry(was, "l ${x.key}").is_empty()
+        if !fresh && !moved { continue }
+        let pair = Cocoa.at(layers, i)
+        let line = Cocoa.at(pair, 0)
+        if fresh && !still {
+            ease(line, "strokeEnd", "stroke", 0.0, 1.0, 0.35, 0.0)
+            ease(Cocoa.at(pair, 1), "opacity", "opacity", 0.0, 1.0, 0.35, 0.0)
+            note("grow", 0.35, 0.0)
+        } else {
+            for j in 0..2u64 { ease(Cocoa.at(pair, j), "opacity", "opacity", 0.0, if x.faded { 0.2 } else { 1.0 }, 0.25, 0.0) }
+        }
+    }
+}
+
+/// The canvas and what lies on it take this size, the dots as well.
+fn size_canvas(canvas: Obj, w: f64, h: f64, dotted: bool) needs { Raw } {
+    let size = "${w.to_i64()} ${h.to_i64()}"
+    // Asked for often: nothing is set that is as it was.
+    if hung_str(canvas, c"sized") == size { return }
+    hang_str(canvas, c"sized", size)
+    Cocoa.set_frame(canvas, objc.CgRect.new(0.0, 0.0, w, h))
+    for key in [c"frames", c"lines", c"cards", c"pills"] { if hung(canvas, key) is .Some(v) { Cocoa.set_frame(v, objc.CgRect.new(0.0, 0.0, w, h)) } }
+    if !dotted { return }
+    let .Some(dots) = hung(canvas, c"dots") else { return }
+    at_once_begin()
+    let path = Cocoa.new_path()
+    let across = (w / DOTS).to_u64() + 1
+    let down = (h / DOTS).to_u64() + 1
+    for i in 0..across {
+        for j in 0..down { Cocoa.add_ellipse(path, 0, objc.CgRect.new(i.to_f64() * DOTS + 16.0, j.to_f64() * DOTS + 16.0, 1.5, 1.5)) }
+    }
+    Cocoa.set_path(dots, path)
+    Cocoa.release_path(path)
+    at_once_end()
+}
+
+/// The page with the map: it scrolls both ways and pinches.
+@derive(Copy)
+pub struct Map {
+    priv me: Obj,
+    priv box: Obj,
+    priv scroll: Obj,
+    priv canvas: Obj,
+    priv panel: Obj,
+}
+
+/// `legend` names each of white, the hue and amber lines; `hint` follows.
+pub fn App.map(a: App, white: str, hued: str, amber: str, hint: str) -> Map needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(auto(Cocoa.init_frame(Cocoa.alloc(fit_class()), zero_rect())))
+        let scroll = keep(make(Cocoa.scroll_class()))
+        quiet_scroll(scroll)
+        slim_scrollers(scroll, true)
+        Cocoa.set_allows_magnification(scroll, true)
+        Cocoa.set_min_magnification(scroll, MAP_LEAST)
+        Cocoa.set_max_magnification(scroll, MAP_MOST)
+        let canvas = keep(new_canvas())
+        Cocoa.set_document(scroll, canvas)
+        manual(scroll)
+        Cocoa.add_subview(box, scroll)
+        cover(scroll, box)
+
+        let legend = row_of(8.0)
+        for (ink, words) in [(TEXT, white.clone()), (0x35C9B8u64, hued.clone()), (WARNING, amber.clone())] {
+            let stroke = plain_view()
+            manual(stroke)
+            surface(stroke, solid(ink), 1.0)
+            pin_size(Cocoa.width(stroke), 22.0)
+            pin_size(Cocoa.height(stroke), 2.0)
+            Cocoa.add_arranged(legend, stroke)
+            let word = caption(words, .Regular, 12.0, SECONDARY)
+            Cocoa.add_arranged(legend, word)
+            Cocoa.set_spacing_after(legend, 18.0, word)
+        }
+        let how = caption(hint, .Regular, 12.0, FAINT)
+        // In a narrow window the hint is cut, not the names of the lines.
+        Cocoa.set_resistance(how, 200.0, 0)
+        Cocoa.add_arranged(legend, how)
+        Cocoa.set_insets(legend, objc.CgRect.new(8.0, 14.0, 8.0, 14.0))
+        surface(legend, color(SIDEBAR, 0.96), 8.0)
+        edge(legend, color(WHITE, LINE))
+        Cocoa.add_subview(box, legend)
+        pin(Cocoa.leading(legend), Cocoa.leading(box), 20.0)
+        Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(legend), Cocoa.trailing(box), -20.0), true)
+        pin(Cocoa.bottom(legend), Cocoa.bottom(box), -14.0)
+
+        hang(canvas, c"me", a.me)
+        let panel = new_panel(a.me)
+        Cocoa.add_subview(box, panel)
+        pin(Cocoa.trailing(panel), Cocoa.trailing(box), -16.0)
+        pin(Cocoa.top(panel), Cocoa.top(box), 16.0)
+        pin_size(Cocoa.width(panel), PANEL)
+        let shown = Map { me: a.me, box, scroll, canvas, panel: keep(panel) }
+        hang(box, c"map_scroll", scroll)
+        hang(box, c"map_canvas", canvas)
+        shown
+    }
+}
+
+pub fn Map.view(m: Map) -> View { View { o: m.box } }
+
+/// What one sees of the canvas, in the canvas's own points.
+fn seen_of(scroll: Obj) -> objc.CgRect needs { Raw } { Cocoa.visible_rect(scroll) }
+
+/// The canvas fills what is seen and holds all of the drawing.
+fn fill_map(box: Obj) needs { Raw } {
+    let .Some(scroll) = hung(box, c"map_scroll") else { return }
+    let .Some(canvas) = hung(box, c"map_canvas") else { return }
+    let all = Cocoa.bounds(box).size
+    if all.width <= 0.0 || all.height <= 0.0 { return }
+    let w = number(hung_str(canvas, c"wide")).to_f64()
+    let h = number(hung_str(canvas, c"high")).to_f64()
+    // A drawing not yet seen is shown whole where it is too big.
+    if hung_str(canvas, c"fresh") == "1" && w > 0.0 {
+        hang_str(canvas, c"fresh", "")
+        Cocoa.set_magnification(scroll, fit_of(all.width, all.height, w, h))
+    }
+    let zoom = Cocoa.magnification(scroll)
+    // Rounded down: a hair more than is seen would bring the scrollers.
+    size_canvas(canvas, std.num.max(w, (all.width / zoom).floor()), std.num.max(h, (all.height / zoom).floor()), true)
+}
+
+fn fit_of(room_w: f64, room_h: f64, w: f64, h: f64) -> f64 {
+    let zoom = std.num.min(1.25, std.num.min(room_w / w, room_h / h))
+    std.num.max(zoom, MAP_LEAST)
+}
+
+/// Call now and then while it shows: after a pinch the ground still covers what is seen. Says how
+/// far it is zoomed.
+pub fn Map.tend(m: Map) -> f64 needs { Ui } {
+    objc.with_autorelease_pool() {
+        fill_map(m.box)
+        Cocoa.magnification(m.scroll)
+    }
+}
+
+/// Shows `d`. With `hold`, the frame nearest the middle stays where it is on the screen, so that
+/// what one looks at does not jump.
+pub fn Map.set(m: Map, d: MapDrawing, moving: bool, hold: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let seen = seen_of(m.scroll)
+        let middle = MapPoint { x: seen.origin.x + seen.size.width / 2.0, y: seen.origin.y + seen.size.height / 2.0 }
+        let kept = ""
+        let was = MapPoint { x: 0.0, y: 0.0 }
+        let near = 1.0e12
+        if hung(m.canvas, c"isle_views") is .Some(views) {
+            for i in 0..Cocoa.count(views) {
+                let v = Cocoa.at(views, i)
+                if Cocoa.is_hidden(v) { continue }
+                let at = Cocoa.layer_frame(v)
+                let dx = at.origin.x + at.size.width / 2.0 - middle.x
+                let dy = at.origin.y + at.size.height / 2.0 - middle.y
+                if dx * dx + dy * dy < near {
+                    near = dx * dx + dy * dy
+                    kept = hung_str(v, c"key")
+                    was = MapPoint { x: at.origin.x, y: at.origin.y }
+                }
+            }
+        }
+        let first = hung_str(m.canvas, c"wide").is_empty()
+        if first { hang_str(m.canvas, c"fresh", "1") }
+        hang_str(m.canvas, c"wide", "${d.width.to_i64()}")
+        hang_str(m.canvas, c"high", "${d.height.to_i64()}")
+        draw_map(m.me, m.canvas, d, moving && !first)
+        fill_map(m.box)
+        if !hold { return }
+        for x in d.isles {
+            if x.key != kept { continue }
+            if x.x == was.x && x.y == was.y { break }
+            // At the start there is nothing to hold on to but the top.
+            scroll_back(m.scroll, objc.CgPoint.new(std.num.max(seen.origin.x + x.x - was.x, 0.0), std.num.max(seen.origin.y + x.y - was.y, 0.0)))
+            break
+        }
+    }
+}
+
+pub fn Map.zoom(m: Map) -> f64 needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.magnification(m.scroll) }
+}
+
+/// The same as pinching to `zoom`, about the middle.
+pub fn Map.set_zoom(m: Map, zoom: f64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let seen = seen_of(m.scroll)
+        let (x, y) = (seen.origin.x + seen.size.width / 2.0, seen.origin.y + seen.size.height / 2.0)
+        Cocoa.set_magnification(m.scroll, std.num.max(std.num.min(zoom, MAP_MOST), MAP_LEAST))
+        fill_map(m.box)
+        let now = seen_of(m.scroll).size
+        scroll_back(m.scroll, objc.CgPoint.new(std.num.max(x - now.width / 2.0, 0.0), std.num.max(y - now.height / 2.0, 0.0)))
+    }
+}
+
+/// All of the drawing, as large as fits and at most a quarter larger than it is.
+pub fn Map.fit(m: Map) needs { Ui } {
+    objc.with_autorelease_pool() {
+        hang_str(m.canvas, c"fresh", "1")
+        fill_map(m.box)
+        scroll_back(m.scroll, objc.CgPoint.zero())
+    }
+}
+
+/// What VoiceOver finds in the map, one a line: the role and what is said. For tests.
+pub fn Map.read_out(m: Map) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        let said = std.bytes.Bytes.new()
+        said_of(m.canvas, mut said)
+        said.to_str() ?? ""
+    }
+}
+
+fn said_of(o: Obj, mut said: std.bytes.Bytes) needs { Raw } {
+    said.push_str("${if Cocoa.role(o) is .Some(r) { read(r) } else { "" }} ${if Cocoa.spoken_label(o) is .Some(l) { read(l) } else { "" }}\n")
+    let .Some(children) = Cocoa.accessibility_children(o) else { return }
+    let shown = Cocoa.unignored(children)
+    for i in 0..Cocoa.count(shown) { said_of(Cocoa.at(shown, i), mut said) }
+}
+
+/// The same as clicking the button on the map with this id. For tests.
+pub fn Map.press(m: Map, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { press(m.box, id) }
+}
+
+/// Zooms to at least `zoom` with the frame `key` in the middle.
+pub fn Map.show_isle(m: Map, key: str, zoom: f64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_magnification(m.scroll, std.num.max(Cocoa.magnification(m.scroll), zoom))
+        fill_map(m.box)
+        let .Some(views) = hung(m.canvas, c"isle_views") else { return }
+        for i in 0..Cocoa.count(views) {
+            let v = Cocoa.at(views, i)
+            if Cocoa.is_hidden(v) || hung_str(v, c"key") != key { continue }
+            let at = Cocoa.layer_frame(v)
+            let seen = seen_of(m.scroll).size
+            scroll_back(m.scroll, objc.CgPoint.new(std.num.max(at.origin.x + (at.size.width - seen.width) / 2.0, 0.0), std.num.max(at.origin.y + (at.size.height - seen.height) / 2.0, 0.0)))
+        }
+    }
+}
+
+/// Moves what is seen, as two fingers on the trackpad do. For tests.
+pub fn Map.scroll_by(m: Map, x: f64, y: f64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let at = scroll_origin(m.scroll)
+        scroll_back(m.scroll, objc.CgPoint.new(std.num.max(at.x + x, 0.0), std.num.max(at.y + y, 0.0)))
+    }
+}
+
+/// The keyboard goes to the map: the arrows walk it.
+pub fn Window.focus_map(w: Window, m: Map) needs { Ui } {
+    objc.with_autorelease_pool() { let _ = Cocoa.make_first_responder(w.win, m.canvas) }
+}
+
+/// A press of the pointer at `x0`, `y0` of the drawing, a drag to `x1`, `y1` where that is another
+/// place, and a release there, as real events. False when something else is over the press. For
+/// tests.
+pub fn Map.point(m: Map, x0: f64, y0: f64, x1: f64, y1: f64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let win = Cocoa.window_of(m.canvas)
+        let number = Cocoa.window_number(win)
+        let from = Cocoa.convert_to(m.canvas, objc.CgPoint.new(x0, y0), .None)
+        let frame = Cocoa.superview(Cocoa.content_view(win))
+        if !(Cocoa.hit(frame, objc.CgPoint.new(from.x, from.y)) is .Some(got) && same(got, m.canvas)) { return false }
+        let c = Cocoa.event_class()
+        let to = Cocoa.convert_to(m.canvas, objc.CgPoint.new(x1, y1), .None)
+        Cocoa.send_window_event(win, Cocoa.mouse_event(c, 1, objc.CgPoint.new(from.x, from.y), 0, 0.0, number, .None, 0, 1, 1.0))
+        if x0 != x1 || y0 != y1 {
+            for part in [0.25f64, 0.5, 0.75, 1.0] {
+                let at = objc.CgPoint.new(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)
+                Cocoa.send_window_event(win, Cocoa.mouse_event(c, 6, at, 0, 0.0, number, .None, 0, 1, 1.0))
+            }
+        }
+        Cocoa.send_window_event(win, Cocoa.mouse_event(c, 2, objc.CgPoint.new(to.x, to.y), 0, 0.0, number, .None, 0, 1, 0.0))
+        true
+    }
+}
+
+fn new_panel(me: Obj) -> Obj needs { Raw } {
+    let panel = plain_view()
+    manual(panel)
+    surface(panel, solid(RAISED), 12.0)
+    edge(panel, color(WHITE, LINE_STRONG))
+    let column = column_stack(8.0)
+    manual(column)
+    Cocoa.add_subview(panel, column)
+    pin(Cocoa.leading(column), Cocoa.leading(panel), 16.0)
+    pin(Cocoa.trailing(column), Cocoa.trailing(panel), -16.0)
+    pin(Cocoa.top(column), Cocoa.top(panel), 14.0)
+    pin(Cocoa.bottom(column), Cocoa.bottom(panel), -14.0)
+    let title = paragraph("", .Semibold, 15.0, TEXT)
+    let about = paragraph("", .Regular, 12.0, SECONDARY)
+    let address = paragraph("", .Mono, 12.0, TEXT)
+    let text = paragraph("", .Regular, 12.0, SECONDARY)
+    let words = [title, about, address, text]
+    for i in 0..4u64 {
+        Cocoa.add_arranged(column, words[i])
+        pin(Cocoa.width(words[i]), Cocoa.width(column), 0.0)
+        hang(panel, [c"title", c"about", c"address", c"text"][i], words[i])
+    }
+    Cocoa.set_spacing_after(column, 2.0, title)
+    let buttons = new_list()
+    let rows = new_list()
+    for r in 0..2u64 {
+        let row = row_stack(10)
+        Cocoa.set_spacing(row, 8.0)
+        for _ in 0..3 {
+            let button = new_button(me, "secondary")
+            Cocoa.add_arranged(row, button)
+            Cocoa.push(buttons, button)
+        }
+        Cocoa.add_arranged(row, slack())
+        Cocoa.add_arranged(column, row)
+        pin(Cocoa.width(row), Cocoa.width(column), 0.0)
+        Cocoa.push(rows, row)
+    }
+    hang(panel, c"buttons", buttons)
+    hang(panel, c"rows", rows)
+    Cocoa.set_hidden(panel, true)
+    panel
+}
+
+/// Shows what was clicked over the map's upper right corner, or takes that away.
+pub fn Map.set_panel(m: Map, to: Option<MapPanel>) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let panel = m.panel
+        let .Some(x) = to else {
+            Cocoa.set_hidden(panel, true)
+            unhang(panel, c"shows")
+            return
+        }
+        let shows = std.bytes.Bytes.new()
+        for part in [x.title.clone(), x.about.clone(), x.address.clone(), x.text.clone()] { add(mut shows, part) }
+        for b in x.buttons { add(mut shows, "${b.id} ${b.title} ${b.enabled} ${b.primary}") }
+        if unchanged(panel, shows.to_str() ?? "") { return }
+        let fresh = Cocoa.is_hidden(panel)
+        let words = [x.title.clone(), x.about.clone(), x.address.clone(), x.text.clone()]
+        for i in 0..4u64 {
+            if hung(panel, [c"title", c"about", c"address", c"text"][i]) is .Some(f) { show_text(f, words[i]) }
+        }
+        let buttons = hung(panel, c"buttons") ?? new_list()
+        for i in 0..Cocoa.count(buttons) {
+            let button = Cocoa.at(buttons, i)
+            Cocoa.set_hidden(button, i >= x.buttons.len())
+            if i >= x.buttons.len() { continue }
+            let b = x.buttons[i].clone()
+            hang_str(button, c"look", if b.primary { "primary" } else { "secondary" })
+            Cocoa.set_tag(button, b.id)
+            Cocoa.set_enabled(button, b.enabled)
+            label_button(button, b.title, "", if b.label.is_empty() { b.title.clone() } else { b.label.clone() })
+        }
+        if hung(panel, c"rows") is .Some(rows) { Cocoa.set_hidden(Cocoa.at(rows, 1), x.buttons.len() <= 3) }
+        Cocoa.set_hidden(panel, false)
+        Cocoa.set_accessibility(panel, ns(x.title))
+        if fresh { fade(panel, 0.0, 1.0, 0.15, 0.0, "panel-in") }
+    }
+}
+
+fn sign_isle(mut s: std.bytes.Bytes, x: MapIsle) {
+    add(mut s, "${x.x} ${x.y} ${x.w} ${x.h} ${x.hue} ${x.dashed} ${x.taken} ${x.picked} ${tint_number(x.tint)}")
+    for part in [x.name.clone(), x.about.clone(), x.note.clone(), x.symbol.clone(), x.word.clone(), x.doing.clone(), x.step.clone(), x.spoken.clone()] { add(mut s, part) }
+    for n in x.progress { add(mut s, "$n") }
+}
+
+fn sign_card(mut s: std.bytes.Bytes, x: MapCard) {
+    add(mut s, "${x.x} ${x.y} ${x.w} ${x.h} ${x.hue} ${x.edge} ${x.ghost} ${x.small} ${x.picked} ${tint_number(x.tint)} ${tint_number(x.line_tint)}")
+    for part in [x.key.clone(), x.icon.clone(), x.name.clone(), x.address.clone(), x.line.clone(), x.symbol.clone(), x.spoken.clone()] { add(mut s, part) }
+}
+
+/// Everything a drawing shows, to tell whether it changed.
+fn sign_map(mut s: std.bytes.Bytes, d: MapDrawing) {
+    add(mut s, "${d.width} ${d.height}")
+    for x in d.isles { sign_isle(mut s, x) }
+    for x in d.cards { sign_card(mut s, x) }
+    for x in d.lines {
+        add(mut s, "${x.color} ${x.dashed}")
+        for p in x.points { s.push_str("${p.x}:${p.y} ") }
+    }
+    for x in d.pills { add(mut s, "${x.x} ${x.y} ${x.color}"); add(mut s, x.text) }
+    for x in d.buttons { add(mut s, "${x.x} ${x.y} ${x.id}"); add(mut s, x.title) }
+}
+
+// The same drawing as part of a form, as wide as the page lets it be.
+
+fn map_row() -> Obj needs { Raw } {
+    let v = auto(Cocoa.init_frame(Cocoa.alloc(fit_class()), zero_rect()))
+    let high = Cocoa.fixed(Cocoa.height(v), 80.0)
+    Cocoa.set_active(high, true)
+    hang(v, c"high", high)
+    let canvas = new_canvas()
+    Cocoa.add_subview(v, canvas)
+    hang(v, c"picture", canvas)
+    v
+}
+
+fn fill_map_row(me: Obj, row: Obj, d: MapDrawing) needs { Raw } {
+    let .Some(canvas) = hung(row, c"picture") else { return }
+    hang_str(row, c"wide", "${d.width.to_i64()}")
+    hang_str(row, c"tall", "${d.height.to_i64()}")
+    draw_map(me, canvas, d, false)
+    fit_map_row(row)
+}
+
+/// Makes the picture smaller where the page is narrower than it, and the row as high as it then is.
+fn fit_map_row(v: Obj) needs { Raw } {
+    let .Some(canvas) = hung(v, c"picture") else { return }
+    let w = number(hung_str(v, c"wide")).to_f64()
+    let h = number(hung_str(v, c"tall")).to_f64()
+    let room = Cocoa.bounds(v).size.width
+    if w <= 0.0 || room <= 0.0 { return }
+    let scale = std.num.min(1.0, room / w)
+    size_canvas(canvas, w, h, false)
+    Cocoa.set_frame(canvas, objc.CgRect.new(0.0, 0.0, w * scale, h * scale))
+    Cocoa.set_bounds_size(canvas, objc.CgSize.new(w, h))
+    if hung(v, c"high") is .Some(c) && Cocoa.constant(c) != h * scale { Cocoa.set_constant(c, h * scale) }
+}

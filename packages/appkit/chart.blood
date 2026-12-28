@@ -25,6 +25,8 @@ pub struct Chart {
     limit_word: str = "",
     /// What VoiceOver says for the whole chart.
     spoken: str,
+    /// The line's colour, 0 for white.
+    hue: u64 = 0,
 }
 
 const CHART: f64 = 96.0
@@ -157,6 +159,13 @@ fn set_words(v: Obj, grid: Vec<str>, from: str) needs { Raw } {
     put_text(Cocoa.at(words, 3), from)
     put_text(Cocoa.at(words, 4), "now")
     draw_line(v)
+}
+
+/// Gives the line, what is under it and its dot their colour.
+fn ink_line(v: Obj, hue: u64) needs { Raw } {
+    if hung(v, c"line") is .Some(l) { Cocoa.set_stroke(l, Cocoa.cg(solid(hue))) }
+    if hung(v, c"area") is .Some(l) { Cocoa.set_fill(l, Cocoa.cg(color(hue, 0.12))) }
+    if hung(v, c"dot") is .Some(l) { Cocoa.set_fill(l, Cocoa.cg(solid(hue))) }
 }
 
 /// Where the plot is in the view: left, top, width and height. The view counts downwards.
@@ -317,6 +326,7 @@ fn fill_chart(parts: Obj, x: Chart) needs { Raw } {
     put_text(Cocoa.at(parts, 1), x.value)
     let v = Cocoa.at(parts, 2)
     set_line(v, x.points.clone(), x.tips.clone(), x.top, x.limit, x.spoken)
+    ink_line(v, if x.hue == 0 { TEXT } else { x.hue })
     set_words(v, x.grid.clone(), x.from)
     show_text(Cocoa.at(parts, 3), x.limit_word)
 }

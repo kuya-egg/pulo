@@ -45,6 +45,8 @@ pub struct Line {
     buttons: Vec<Button> = [],
     /// The id of the button that a click anywhere on the row presses.
     opens: i64 = 0,
+    /// The colour of what the row is about, 0 for none, as a small square before its symbol.
+    hue: u64 = 0,
 }
 
 /// A column of a row of columns.
@@ -66,6 +68,8 @@ pub struct Cell {
     fill: bool = false,
     /// A column's name, over the columns.
     head: bool = false,
+    /// A small chart's colour, 0 for white.
+    hue: u64 = 0,
 }
 
 /// A number chosen by sliding, in whole steps of `step` from `low` to `high`.
@@ -115,6 +119,7 @@ pub struct Listing {
     buttons: Vec<Button> = [],
     /// As a `Line`'s.
     opens: i64 = 0,
+    hue: u64 = 0,
 }
 
 /// A bar that says how much of something is taken, with words around it.
@@ -160,6 +165,8 @@ pub enum FormItem {
     Meter(Meter),
     Chart(Chart),
     Setting(Setting),
+    /// A map drawn to the page's width.
+    Map(MapDrawing),
     /// A quiet button that opens or closes what follows it.
     Toggle { id: i64, title: str, open: bool },
 }
@@ -244,7 +251,7 @@ fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
             if same_kinds && hung_str(rows[i], c"shape") != shape_of(items[i]) { same_kinds = false }
         }
         if same_kinds {
-            for i in 0..items.len() { update(rows[i], items[i]) }
+            for i in 0..items.len() { update(f.me, rows[i], items[i]) }
         } else {
             let spare = hung(f.stack, c"spare") ?? new_dict()
             hang(f.stack, c"spare", spare)
@@ -265,7 +272,7 @@ fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
                     hang_str(row, c"shape", shape)
                     row
                 }
-                update(row, item)
+                update(f.me, row, item)
                 Cocoa.add_arranged(f.stack, row)
                 pin(Cocoa.width(row), Cocoa.width(f.stack), 0.0)
             }
@@ -414,12 +421,14 @@ fn shape_of(item: FormItem) -> str needs { Raw } {
             for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono} ${c.line} ${c.right} ${c.fill} ${c.head}") }
             for b in x.buttons { s.push(style_of(b)) }
             if x.opens != 0 { s.push("o") }
+            if x.hue != 0 { s.push("q") }
             s
         }
         .Meter(_) => "m",
         .Chart(_) => "k",
         .Setting(x) => "S${x.slider is .Some(_)}${x.typed is .Some(_)}${x.choices.len()}",
         .Toggle { .. } => "g",
+        .Map(_) => "M",
         .Row(line) => line_shape("r", line),
         .Empty(line) => line_shape("e", line),
         .Card(rows) => {
@@ -439,6 +448,7 @@ fn line_shape(kind: str, line: Line) -> str needs { Raw } {
     if line.inline { s.push("i") }
     if line.strong { s.push("s") }
     if line.opens != 0 { s.push("o") }
+    if line.hue != 0 { s.push("q") }
     for _ in line.figures { s.push("f") }
     if line.mono_title { s.push("m") }
     if line.mono_detail { s.push("n") }
@@ -475,6 +485,7 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
         .Setting(x) => setting_row(me, parts, x),
         .Toggle { .. } => toggle_row(me, parts),
         .Card(rows) => card(me, parts, rows),
+        .Map(_) => map_row(),
         .Empty(line) => empty_page(me, parts, line),
     }
     hang(row, c"parts", parts)
@@ -562,7 +573,7 @@ fn show_text(field: Obj, text: str) needs { Raw } {
     Cocoa.set_hidden(field, text.is_empty())
 }
 
-fn update(row: Obj, item: FormItem) needs { Raw } {
+fn update(me: Obj, row: Obj, item: FormItem) needs { Raw } {
     let .Some(parts) = hung(row, c"parts") else { return }
     match item {
         .Title { text, detail } => {
@@ -599,7 +610,8 @@ fn update(row: Obj, item: FormItem) needs { Raw } {
             if hung(button, c"wide") is .Some(c) { Cocoa.set_constant(c, Cocoa.intrinsic(button).width + 16.0) }
         }
         .Empty(line) => fill_line(parts, line),
-        .Card(rows) => { for i in 0..rows.len() { update(Cocoa.at(parts, i), rows[i]) } }
+        .Card(rows) => { for i in 0..rows.len() { update(me, Cocoa.at(parts, i), rows[i]) } }
+        .Map(x) => fill_map_row(me, row, x),
     }
 }
 
@@ -632,6 +644,7 @@ fn fill_line(parts: Obj, line: Line) needs { Raw } {
         dress_button(Cocoa.at(parts, next), b, line.title)
         next += 1
     }
+    if line.hue != 0 { surface(Cocoa.at(parts, next), solid(line.hue), 3.0) }
 }
 
 fn dress_button(button: Obj, b: Button, row_title: str) needs { Raw } {
@@ -667,16 +680,16 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
             .Row(line) => { add(mut s, "r"); sign_line(mut s, line) }
             .Cells(x) => {
                 let shade: u64 = tint_number(x.tint)
-                add(mut s, "c $shade ${x.opens} ${x.symbol}"); add(mut s, x.spoken)
+                add(mut s, "c $shade ${x.opens} ${x.hue} ${x.symbol}"); add(mut s, x.spoken)
                 for c in x.cells {
-                    add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono} ${c.top}")
+                    add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono} ${c.top} ${c.hue}")
                     for p in c.points { s.push_str("${p.x}:${p.y} ") }
                 }
                 for b in x.buttons { add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label) }
             }
             .Meter(x) => { add(mut s, "m ${x.part}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.detail); add(mut s, x.button.title) }
             .Chart(x) => {
-                add(mut s, "k ${x.top} ${x.limit}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.limit_word); add(mut s, x.from)
+                add(mut s, "k ${x.top} ${x.limit} ${x.hue}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.limit_word); add(mut s, x.from)
                 for p in x.points { s.push_str("${p.x}:${p.y} ") }
                 for g in x.grid { add(mut s, g) }
             }
@@ -689,6 +702,7 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
             .Toggle { id, title, open } => { add(mut s, "g $id $open"); add(mut s, title) }
             .Empty(line) => { add(mut s, "e"); sign_line(mut s, line) }
             .Card(rows) => { add(mut s, "["); sign(mut s, rows.view_of()); add(mut s, "]") }
+            .Map(x) => { add(mut s, "M"); sign_map(mut s, x) }
         }
     }
 }
@@ -697,7 +711,7 @@ fn tint_number(t: Tint) -> u64 { match t { .Plain => 0, .Bright => 1, .Good => 2
 
 fn sign_line(mut s: std.bytes.Bytes, line: Line) {
     let shade = tint_number(line.tint)
-    add(mut s, "${line.opens}")
+    add(mut s, "${line.opens} ${line.hue}")
     for f in line.figures { add(mut s, f) }
     add(mut s, "$shade ${line.strong} ${line.mono_title} ${line.mono_detail} ${line.inline}")
     for part in [line.symbol.clone(), line.spoken.clone(), line.title.clone(), line.detail.clone(), line.trailing.clone()] { add(mut s, part) }
@@ -868,8 +882,19 @@ fn fill_step(parts: Obj, step: Step) needs { Raw } {
     show_text(Cocoa.at(parts, 6), step.took)
 }
 
+/// The small square of a row's colour, first in the row.
+fn square_of(row: Obj) -> Obj needs { Raw } {
+    let v = plain_view()
+    manual(v)
+    pin_size(Cocoa.width(v), 10.0)
+    pin_size(Cocoa.height(v), 10.0)
+    Cocoa.add_arranged(row, v)
+    v
+}
+
 fn line_row(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
     let row = row_stack(10)
+    let square: Option<Obj> = if line.hue != 0 { .Some(square_of(row)) } else { .None }
     if line_picture(line, if line.strong { 16.0 } else { 13.0 }) is .Some(picture) {
         Cocoa.add_arranged(row, picture)
         if line.symbol != BUSY { pin_size(Cocoa.width(picture), 18.0) }
@@ -920,6 +945,7 @@ fn line_row(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
         Cocoa.add_arranged(row, column)
     }
     add_buttons(me, parts, row, line.buttons.clone(), if line.strong { "secondary" } else { "ghost" })
+    if square is .Some(v) { Cocoa.push(parts, v) }
     row
 }
 
@@ -939,6 +965,7 @@ fn opens(row: Obj, id: i64) needs { Raw } { hang_str(row, c"opens", "$id") }
 
 fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
     let row = row_stack(10)
+    let square: Option<Obj> = if x.hue != 0 { .Some(square_of(row)) } else { .None }
     // With no symbol, its room is still there, so that columns line up with those under it.
     let picture = if x.symbol == BUSY { spinner() } else { glyph("circle", 13.0, 0.0) }
     if x.symbol.is_empty() { Cocoa.set_image(picture, .None) }
@@ -988,6 +1015,7 @@ fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
     if !filled_out { Cocoa.add_arranged(row, slack()) }
     Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(picture), 12.0), true)
     add_buttons(me, parts, row, x.buttons.clone(), "ghost")
+    if square is .Some(v) { Cocoa.push(parts, v) }
     row
 }
 
@@ -1006,6 +1034,7 @@ fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
         if name.is_empty() { name = c.text.clone() }
         if c.line {
             set_line(Cocoa.at(parts, next), c.points.clone(), [], c.top, -1, c.text)
+            if c.hue != 0 { ink_line(Cocoa.at(parts, next), c.hue) }
             next += 1
             continue
         }
@@ -1022,6 +1051,7 @@ fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
         dress_button(Cocoa.at(parts, next), b, name)
         next += 1
     }
+    if x.hue != 0 { surface(Cocoa.at(parts, next), solid(x.hue), 3.0) }
 }
 
 /// Parts: name, note, detail, then the slider, the field and its unit, the choices, and last the
@@ -1188,6 +1218,8 @@ fn put_words(texts: Obj, field: Obj, inline: bool, key: std.ffi.CStr) needs { Ra
 }
 
 fn fit(v: Obj) needs { Raw } {
+    if hung(v, c"picture") is .Some(_) { fit_map_row(v); return }
+    if hung(v, c"map_scroll") is .Some(_) { fill_map(v); return }
     // A meter's bar is filled from the left.
     if hung(v, c"filling") is .Some(filling) {
         let size = Cocoa.bounds(v).size

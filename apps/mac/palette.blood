@@ -5,13 +5,14 @@ namespace pulo_mac
 /// One thing the palette can do: a command, or, with `page`, a place to go.
 @derive(Eq) struct Entry {
     title: str
-    /// The project of a workspace, or the thing a command is about.
+    /// The project of an island, or the thing a command is about.
     detail: str = ""
     symbol: str
     shortcut: str = ""
     id: i64 = 0
     page: Page = .Nothing
     status: str = ""
+    hue: u64 = 0
 }
 
 /// Whether a menu's command works now.
@@ -36,6 +37,7 @@ fn command_can(can: Can, id: i64) -> bool {
         FIND_NEXT => can.tabs
         FIND_BACK => can.tabs
         TRUST => can.trust
+        CONNECT => can.connect
         _ => true
     }
 }
@@ -64,7 +66,14 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
         out.push(Entry { id: LOG_COPY, title: "Copy Logs", symbol: "doc.on.doc" })
         out.push(Entry { id: LOG_REVEAL, title: "Show Log in Finder", symbol: "folder" })
     }
-    offer(mut out, can, NEW, "New Workspace…", "plus", "⌘N")
+    offer(mut out, can, NEW, "New Island…", "plus", "⌘N")
+    offer(mut out, can, CONNECT, "Connect…", "point.3.connected.trianglepath.dotted", "⌘J")
+    if can.connect || !s.links.is_empty() {
+        for i in 0..s.links.len() {
+            let l = s.links[i].clone()
+            out.push(Entry { id: UNLINK + i.to_i64(), title: "Disconnect ${l.name}", detail: "${l.island} from ${l.to}", symbol: "xmark.circle" })
+        }
+    }
     offer(mut out, can, REVEAL, "Show in Finder", "folder", "")
     offer(mut out, can, COPY_PATH, "Copy Path", "doc.on.doc", "")
     offer(mut out, can, COPY_URL, "Copy Connection String", "link", "")
@@ -89,8 +98,8 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
     for r in s.rows {
         if r.page is .Project { project = r.title.clone() }
         let detail = if r.page is .Workspace { project.clone() } else if r.page is .Project { "Project" } else { "" }
-        let shortcut = if r.page == .Home { "⌘1" } else if r.page == .Settings { "⌘," } else { "" }
-        out.push(Entry { page: r.page, title: r.title.clone(), detail: move detail, symbol: r.symbol.clone(), status: r.status.clone(), shortcut: move shortcut })
+        let shortcut = if r.page == .Home { "⌘1" } else if r.page == .Map { "⌘2" } else if r.page == .Settings { "⌘," } else { "" }
+        out.push(Entry { page: r.page, title: r.title.clone(), detail: move detail, symbol: r.symbol.clone(), status: r.status.clone(), shortcut: move shortcut, hue: r.hue })
     }
     out.push(Entry { id: ADD, title: "Add Project…", symbol: "folder.badge.plus", shortcut: "⌘O" })
     out.push(Entry { id: SIDEBAR, title: if sidebar { "Hide Sidebar" } else { "Show Sidebar" }, symbol: "sidebar.left", shortcut: "⌃⌘S" })

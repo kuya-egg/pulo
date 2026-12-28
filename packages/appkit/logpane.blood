@@ -167,7 +167,14 @@ pub fn LogPane.type_search(p: LogPane, text: str) needs { Ui } {
 // The lines.
 
 /// One line of a log. `time` is "" when it isn't known.
-pub struct LogLine { time: str, source: str, text: str, error: bool = false }
+pub struct LogLine {
+    time: str,
+    source: str,
+    text: str,
+    error: bool = false,
+    /// The source's colour, 0 for the dim one.
+    hue: u64 = 0,
+}
 
 /// Where the source and the words start.
 const SOURCE_AT: f64 = 72.0
@@ -228,7 +235,8 @@ pub fn LogView.add(l: LogView, lines: [LogLine], keep: u64) needs { Ui } {
         for line in lines {
             let from = Cocoa.text_length(more)
             let source = if line.source.len() > SOURCE_LETTERS { "${line.source[0..(SOURCE_LETTERS - 1)]}\u{2026}" } else { line.source.clone() }
-            run_of(more, "${if line.time.is_empty() { "–" } else { line.time.clone() }}\t$source\t", dim)
+            run_of(more, "${if line.time.is_empty() { "–" } else { line.time.clone() }}\t", dim)
+            run_of(more, "$source\t", if line.hue == 0 { dim } else { ink(face, line.hue, style) })
             if line.error { run_of(more, "\u{2715} Error  ", wrong) }
             run_of(more, "${line.text}\n", words)
             Cocoa.push(held, Cocoa.number(Cocoa.number_class(), (Cocoa.text_length(more) - from).to_f64()))

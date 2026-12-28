@@ -46,7 +46,7 @@ Package {
             "appkit_selected", "appkit_sheet_ended", "appkit_should_close", "appkit_sorted",
             "appkit_terminate", "appkit_thumb", "appkit_typed",
             "appkit_left", "appkit_moved", "appkit_row_entered", "appkit_row_exited", "appkit_row_up", "appkit_row_hit",
-            "boolForKey:", "setBool:forKey:", "standardUserDefaults",
+            "boolForKey:", "setBool:forKey:", "stringForKey:", "standardUserDefaults",
             "NSMutableAttributedString", "NSTextTab", "NSTimeZone", "localTimeZone", "secondsFromGMT",
             "appendAttributedString:", "beginEditing", "endEditing", "deleteCharactersInRange:", "length",
             "removeAllObjects", "initWithTextAlignment:location:options:", "setTabStops:", "setHeadIndent:",
@@ -143,6 +143,11 @@ Package {
             "subviews", "superview", "systemFontOfSize:weight:", "tableColumns", "tableView", "tag",
             "terminate:", "textField", "textStorage", "title", "titleOfSelectedItem", "topAnchor",
             "trailingAnchor", "type", "valueForKeyPath:", "viewAtColumn:row:makeIfNecessary:", "viewWithTag:",
+            "appkit_pass", "appkit_map_down", "appkit_map_drag", "appkit_map_up", "appkit_map_key", "appkit_canvas_hit", "appkit_item_press", "appkit_item_children",
+            "setOpacity:", "scrollRectToVisible:", "accessibilityChildren", "accessibilityRole", "accessibilityLabel", "NSAccessibilityUnignoredChildren", "mouseDown:", "mouseDragged:", "mouseUp:", "keyDown:", "acceptsFirstResponder", "accessibilityPerformPress",
+            "CGPathCreateWithRoundedRect", "CGPathAddCurveToPoint", "CGPathAddArcToPoint",
+            "setAllowsMagnification:", "setMinMagnification:", "setMaxMagnification:", "setMagnification:", "magnification",
+            "setBoundsSize:", "begin", "commit", "setDisableActions:",
             "widthAnchor", "window", "windowNumber", "wrappingLabelWithString:", "writeToFile:atomically:",
         ]
         macos: Link { frameworks: ["AppKit", "CoreGraphics", "QuartzCore"] }

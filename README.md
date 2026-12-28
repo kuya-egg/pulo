@@ -55,6 +55,10 @@ The variable replaces whatever `pulo.yaml` set under that name, and Pulo restart
 
 One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make an island, open its app, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
 
+**Map** (⌘2) shows what runs on each island and how islands connect, each in a colour of its own. Click a node or an island for its details, drag an app onto another island's app to link them, click a link's name to take it away, and drag an island to where you want it. The arrow keys walk it too, and VoiceOver reads it as a list.
+
+![The map: four islands, each with its apps and databases. One app is linked to another island's, and one island is still being made.](docs/images/map.png)
+
 When something is wrong, it says what, and offers what usually helps:
 
 ![An agent deleted its table. The app's page says so and has a Reset Data button.](docs/images/app-problem.png)

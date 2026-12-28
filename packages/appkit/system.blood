@@ -62,3 +62,14 @@ pub fn App.remember(_a: App, key: str, on: bool) needs { Ui } {
 pub fn App.utc_offset(_a: App) -> i64 needs { Ui } {
     objc.with_autorelease_pool() { Cocoa.zone_offset(Cocoa.local_zone(Cocoa.zone_class())) }
 }
+
+/// Words that the Mac keeps for the app between launches, "" until they are set.
+pub fn App.recall_text(_a: App, key: str) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.default_text(Cocoa.defaults(Cocoa.defaults_class()), ns(key)) is .Some(t) { read(t) } else { "" }
+    }
+}
+
+pub fn App.remember_text(_a: App, key: str, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.put(Cocoa.defaults(Cocoa.defaults_class()), ns(text), ns(key)) }
+}
