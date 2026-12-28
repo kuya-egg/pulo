@@ -1,0 +1,413 @@
+/// A log under its head: what picks the source, a field to search in, and buttons. A button to
+/// jump to the newest line stands over the text while the person reads further up.
+namespace appkit
+
+@derive(Copy)
+pub struct LogPane {
+    priv box: Obj,
+    priv field: Obj,
+    priv count: Obj,
+    priv note: Obj,
+    priv jump: Obj,
+}
+
+/// The ids the pane's field sends: what is typed comes as `Typed { field }`, and Return, Shift
+/// Return and Escape as commands.
+pub struct Search {
+    field: i64,
+    next: i64,
+    back: i64,
+    close: i64,
+    placeholder: str,
+}
+
+/// `back` and `ahead` step through the matches; `buttons` stand at the far end of the head; `jump`
+/// is over the text while `following` is off.
+pub fn App.log_pane(a: App, pick: Popup, body: LogView, search: Search, back: Button, ahead: Button, buttons: [Button], jump: Button) -> LogPane needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        surface(box, solid(DRAWER), 0.0)
+        let row = row_of(8.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 16.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(box), -12.0)
+        pin(Cocoa.top(row), Cocoa.top(box), 8.0)
+        pin_size(Cocoa.height(row), BUTTON)
+        manual(pick.button)
+        Cocoa.set_resistance(pick.button, 300.0, 0)
+        // Enough to still read a name in a narrow window.
+        Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(pick.button), 96.0), true)
+        Cocoa.add_arranged(row, pick.button)
+        let well = filled(CARD, 6.0)
+        edge(well, color(WHITE, LINE))
+        manual(well)
+        pin_size(Cocoa.height(well), BUTTON)
+        Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(well), 80.0), true)
+        let wide = Cocoa.fixed(Cocoa.width(well), 220.0)
+        Cocoa.set_priority(wide, 300.0)
+        Cocoa.set_active(wide, true)
+        let field = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+        Cocoa.set_bezeled(field, false)
+        Cocoa.set_draws_background(field, false)
+        Cocoa.set_focus_ring(field, 1)
+        Cocoa.set_font(field, font(.Regular, 12.0))
+        Cocoa.set_text_color(field, solid(TEXT))
+        Cocoa.set_placeholder_text(Cocoa.cell_of(field), styled(search.placeholder, font(.Regular, 12.0), solid(FAINT), 0.0, 0))
+        Cocoa.set_single_line(Cocoa.cell_of(field), true)
+        Cocoa.set_delegate(field, a.me)
+        Cocoa.set_tag(field, search.field)
+        hang_str(field, c"next", "${search.next}")
+        hang_str(field, c"back", "${search.back}")
+        hang_str(field, c"close", "${search.close}")
+        Cocoa.set_accessibility(field, ns(search.placeholder))
+        manual(field)
+        Cocoa.add_subview(well, field)
+        pin(Cocoa.leading(field), Cocoa.leading(well), 8.0)
+        pin(Cocoa.trailing(field), Cocoa.trailing(well), -8.0)
+        pin(Cocoa.center_y(field), Cocoa.center_y(well), 0.0)
+        Cocoa.add_arranged(row, well)
+        let count = caption("", .Mono, 12.0, SECONDARY)
+        Cocoa.set_resistance(count, 800.0, 0)
+        Cocoa.add_arranged(row, count)
+        add_tool(a.me, row, back)
+        add_tool(a.me, row, ahead)
+        Cocoa.add_arranged(row, slack())
+        for b in buttons { add_tool(a.me, row, b) }
+
+        let line = hairline(false)
+        Cocoa.add_subview(box, line)
+        span(line, box)
+        pin(Cocoa.top(line), Cocoa.bottom(row), 8.0)
+        manual(body.scroll)
+        Cocoa.add_subview(box, body.scroll)
+        span(body.scroll, box)
+        pin(Cocoa.top(body.scroll), Cocoa.bottom(line), 0.0)
+        pin(Cocoa.bottom(body.scroll), Cocoa.bottom(box), 0.0)
+        let note = caption("", .Regular, 13.0, SECONDARY)
+        manual(note)
+        Cocoa.add_subview(box, note)
+        pin(Cocoa.leading(note), Cocoa.leading(box), 16.0)
+        pin(Cocoa.top(note), Cocoa.bottom(line), 12.0)
+        let down = new_button(a.me, "raised")
+        label_button(down, jump.title, jump.symbol, if jump.label.is_empty() { jump.title.clone() } else { jump.label.clone() })
+        Cocoa.set_tag(down, jump.id)
+        Cocoa.add_subview(box, down)
+        pin(Cocoa.trailing(down), Cocoa.trailing(box), -20.0)
+        pin(Cocoa.bottom(down), Cocoa.bottom(box), -16.0)
+        Cocoa.set_hidden(down, true)
+        LogPane { box, field, count, note: keep(note), jump: keep(down) }
+    }
+}
+
+fn add_tool(me: Obj, row: Obj, b: Button) needs { Raw } {
+    let button = new_button(me, "ghost")
+    label_button(button, b.title, b.symbol, if b.label.is_empty() { b.title.clone() } else { b.label.clone() })
+    Cocoa.set_tag(button, b.id)
+    enable(button, b.enabled)
+    Cocoa.add_arranged(row, button)
+}
+
+pub fn LogPane.view(p: LogPane) -> View { View { o: p.box } }
+
+/// What one of the head's buttons shows: whether it can be pressed, and its words.
+pub fn LogPane.set_button(p: LogPane, id: i64, title: str, symbol_name: str, on: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(button) = Cocoa.view_with_tag(p.box, id) else { return }
+        let key = "$title $symbol_name $on"
+        if hung_str(button, c"shown") == key { return }
+        hang_str(button, c"shown", key)
+        label_button(button, title, symbol_name, if title.is_empty() { symbol_name.clone() } else { title.clone() })
+        if !title.is_empty() && symbol(symbol_name, "") is .Some(image) {
+            Cocoa.set_image(button, .Some(image))
+            Cocoa.set_image_position(button, 2)
+            if hung(button, c"wide") is .Some(c) { Cocoa.set_constant(c, Cocoa.intrinsic(button).width + 16.0) }
+        } else if !title.is_empty() {
+            Cocoa.set_image(button, .None)
+        }
+        enable(button, on)
+    }
+}
+
+/// The words after the search field, such as "3 of 12"; "" shows none.
+pub fn LogPane.set_count(p: LogPane, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { show_text(p.count, text) }
+}
+
+/// What stands where the lines would, when there are none; "" shows nothing.
+pub fn LogPane.say(p: LogPane, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { show_text(p.note, text) }
+}
+
+pub fn LogPane.set_following(p: LogPane, following: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.is_hidden(p.jump) != following { Cocoa.set_hidden(p.jump, following) }
+    }
+}
+
+/// Puts the keyboard in the search field, with what it holds selected.
+pub fn Window.focus_search(w: Window, p: LogPane) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let _ = Cocoa.make_first_responder(w.win, p.field)
+        Cocoa.select_text(p.field, .None)
+    }
+}
+
+pub fn LogPane.clear_search(p: LogPane) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_string_value(p.field, ns("")) }
+}
+
+/// The same as typing in the search field. For tests.
+pub fn LogPane.type_search(p: LogPane, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_string_value(p.field, ns(text))
+        if Cocoa.delegate_of(p.field) is .Some(me) { emit(me, "typed", Cocoa.tag(p.field), 0, [text.clone()]) }
+    }
+}
+
+// The lines.
+
+/// One line of a log. `time` is "" when it isn't known.
+pub struct LogLine { time: str, source: str, text: str, error: bool = false }
+
+/// Where the source and the words start.
+const SOURCE_AT: f64 = 72.0
+const WORDS_AT: f64 = 172.0
+/// A longer source is cut, to stay in its column.
+const SOURCE_LETTERS: u64 = 13
+/// The most matches that are painted.
+const PAINTED: u64 = 2000
+
+@repr(C) @derive(Copy) pub struct NSRange { location: u64, length: u64 }
+
+fn lengths(text: Obj) -> Obj needs { Raw } {
+    if hung(text, c"lengths") is .Some(l) { return l }
+    let l = new_list()
+    hang(text, c"lengths", l)
+    l
+}
+
+fn line_style() -> Obj needs { Raw } {
+    let paragraph = make(Cocoa.paragraph_class())
+    let stops = new_list()
+    for at in [SOURCE_AT, WORDS_AT] {
+        Cocoa.push(stops, auto(Cocoa.init_tab(Cocoa.alloc(Cocoa.tab_class()), 0, at, new_dict())))
+    }
+    Cocoa.set_tab_stops(paragraph, stops)
+    // A long line goes on under its own words.
+    Cocoa.set_head_indent(paragraph, WORDS_AT)
+    paragraph
+}
+
+fn ink(face: Obj, hex: u64, style: Obj) -> Obj needs { Raw } {
+    let dict = new_dict()
+    Cocoa.put(dict, face, ns("NSFont"))
+    Cocoa.put(dict, solid(hex), ns("NSColor"))
+    Cocoa.put(dict, style, ns("NSParagraphStyle"))
+    dict
+}
+
+fn run_of(into: Obj, text: str, looks: Obj) needs { Raw } {
+    let piece = auto(Cocoa.init_attributed(Cocoa.alloc(Cocoa.attributed_class()), ns(text), looks))
+    Cocoa.append_attributed(into, piece)
+}
+
+/// Adds `lines` at the end and drops the oldest beyond `keep`. A view that follows stays at the
+/// end; one that doesn't stays on what it shows.
+pub fn LogView.add(l: LogView, lines: [LogLine], keep: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        notice(l)
+        let storage = Cocoa.storage(l.text)
+        let held = lengths(l.text)
+        let style = line_style()
+        let face = font(.Mono, 12.0)
+        let dim = ink(face, SECONDARY, style)
+        let words = ink(face, 0xC9CCD1, style)
+        let wrong = ink(face, BAD, style)
+        let more = make(Cocoa.mutable_attributed_class())
+        let before = Cocoa.text_length(storage)
+        for line in lines {
+            let from = Cocoa.text_length(more)
+            let source = if line.source.len() > SOURCE_LETTERS { "${line.source[0..(SOURCE_LETTERS - 1)]}\u{2026}" } else { line.source.clone() }
+            run_of(more, "${if line.time.is_empty() { "–" } else { line.time.clone() }}\t$source\t", dim)
+            if line.error { run_of(more, "\u{2715} Error  ", wrong) }
+            run_of(more, "${line.text}\n", words)
+            Cocoa.push(held, Cocoa.number(Cocoa.number_class(), (Cocoa.text_length(more) - from).to_f64()))
+        }
+        Cocoa.begin_editing(storage)
+        Cocoa.append_attributed(storage, more)
+        Cocoa.end_editing(storage)
+
+        let gone: u64 = 0
+        while Cocoa.count(held) > keep {
+            gone += Cocoa.double(Cocoa.at(held, 0)).to_u64()
+            Cocoa.remove_at(held, 0)
+        }
+        let following = hung_str(l.text, c"reading") != "1"
+        if gone > 0 {
+            // What was taken from above must not move what is being read.
+            let high = if following { 0.0 } else { height_of(l) }
+            Cocoa.begin_editing(storage)
+            Cocoa.delete_range(storage, NSRange { location: 0, length: gone })
+            Cocoa.end_editing(storage)
+            if !following {
+                let at = scroll_origin(l.scroll)
+                let by = high - height_of(l)
+                scroll_back(l.scroll, objc.CgPoint.new(at.x, if at.y > by { at.y - by } else { 0.0 }))
+            }
+            shift_match(l.text, gone)
+        }
+        settle(l, following)
+        paint_matches(l)
+    }
+}
+
+fn height_of(l: LogView) -> f64 needs { Raw } {
+    Cocoa.ensure_layout(Cocoa.layout_manager(l.text), Cocoa.text_container(l.text))
+    Cocoa.layout_now(l.scroll)
+    Cocoa.bounds(l.text).size.height
+}
+
+fn settle(l: LogView, following: bool) needs { Raw } {
+    if following {
+        Cocoa.ensure_layout(Cocoa.layout_manager(l.text), Cocoa.text_container(l.text))
+        Cocoa.layout_now(l.scroll)
+        Cocoa.scroll_to_end(l.text, .None)
+    }
+    hang_str(l.text, c"left", "${scroll_origin(l.scroll).y}")
+}
+
+/// Whether the person has scrolled since we last did: up and away from the end stops following,
+/// and back to the end starts it again.
+fn notice(l: LogView) needs { Raw } {
+    let left = hung_str(l.text, c"left")
+    if left == "" || left == "${scroll_origin(l.scroll).y}" { return }
+    hang_str(l.text, c"reading", if at_end(l) { "" } else { "1" })
+    hang_str(l.text, c"left", "${scroll_origin(l.scroll).y}")
+}
+
+/// Call often while it shows: says whether it follows, and keeps it at the end when it does, also
+/// after the window changed its size.
+pub fn LogView.tend(l: LogView) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        notice(l)
+        let following = hung_str(l.text, c"reading") != "1"
+        if following && !at_end(l) { settle(l, true) }
+        following
+    }
+}
+
+/// Follows again, from the newest line.
+pub fn LogView.follow_newest(l: LogView) needs { Ui } {
+    objc.with_autorelease_pool() {
+        hang_str(l.text, c"reading", "")
+        settle(l, true)
+    }
+}
+
+/// Stops following where it is, as scrolling up does.
+pub fn LogView.stop_following(l: LogView) needs { Ui } {
+    objc.with_autorelease_pool() { hang_str(l.text, c"reading", "1") }
+}
+
+/// Takes every line away and follows again.
+pub fn LogView.clear(l: LogView) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_text(l.text, ns(""))
+        Cocoa.remove_all_objects(lengths(l.text))
+        hang_str(l.text, c"reading", "")
+        hang_str(l.text, c"left", "")
+        unhang(l.text, c"at")
+        paint_matches(l)
+    }
+}
+
+// Searching.
+
+/// Where `query` stands in the text, without regard to case.
+fn matches(text: Obj, query: str) -> Vec<NSRange> needs { Raw } {
+    let found: Vec<NSRange> = []
+    if query.is_empty() { return found }
+    let all = Cocoa.text_of(text)
+    let wanted = ns(query)
+    let length = Cocoa.text_length(Cocoa.storage(text))
+    let from: u64 = 0
+    while from < length {
+        let at = Cocoa.range_of(all, wanted, 1, NSRange { location: from, length: length - from })
+        if at.length == 0 { break }
+        found.push(at)
+        from = at.location + at.length
+    }
+    found
+}
+
+/// Looks for `query`; the newest match is the one shown. "" looks for nothing.
+pub fn LogView.find(l: LogView, query: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        hang_str(l.text, c"query", query)
+        unhang(l.text, c"at")
+        paint_matches(l)
+        show_match(l)
+    }
+}
+
+/// The match before (`by` -1) or after (1) the one shown, round from either end.
+pub fn LogView.step(l: LogView, by: i64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let found = matches(l.text, hung_str(l.text, c"query"))
+        if found.is_empty() { return }
+        let n = found.len().to_i64()
+        let at = current_match(l.text, found)
+        hang_str(l.text, c"at", "${found[((at.to_i64() + by + n) % n).to_u64()].location}")
+        paint_matches(l)
+        show_match(l)
+    }
+}
+
+/// Which match is shown, counted from 1, and how many there are.
+pub fn LogView.found(l: LogView) -> (u64, u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let found = matches(l.text, hung_str(l.text, c"query"))
+        if found.is_empty() { (0, 0) } else { (current_match(l.text, found) + 1, found.len()) }
+    }
+}
+
+/// The match the person is at: the one they stepped to, or the newest.
+fn current_match(text: Obj, found: Vec<NSRange>) -> u64 needs { Raw } {
+    if hung(text, c"at") is .None { return found.len() - 1 }
+    let at = number(hung_str(text, c"at")).to_u64()
+    for i in 0..found.len() { if found[i].location >= at { return i } }
+    found.len() - 1
+}
+
+/// The text before `gone` was taken away, so the match shown is that much nearer the start.
+fn shift_match(text: Obj, gone: u64) needs { Raw } {
+    if hung(text, c"at") is .None { return }
+    let at = number(hung_str(text, c"at")).to_u64()
+    if at < gone { unhang(text, c"at") } else { hang_str(text, c"at", "${at - gone}") }
+}
+
+fn paint_matches(l: LogView) needs { Raw } {
+    let query = hung_str(l.text, c"query")
+    let manager = Cocoa.layout_manager(l.text)
+    let key = ns("NSBackgroundColor")
+    Cocoa.remove_temporary(manager, key, NSRange { location: 0, length: Cocoa.text_length(Cocoa.storage(l.text)) })
+    let found = matches(l.text, query)
+    if found.is_empty() { return }
+    let now = current_match(l.text, found)
+    let faint = color(WHITE, 0.16)
+    let strong = color(WHITE, 0.42)
+    let first = if found.len() > PAINTED { found.len() - PAINTED } else { 0 }
+    for i in first..found.len() {
+        Cocoa.add_temporary(manager, key, if i == now { strong } else { faint }, found[i])
+    }
+    if now < first { Cocoa.add_temporary(manager, key, strong, found[now]) }
+}
+
+/// Brings the match into view; a person who looks at one is no longer following.
+fn show_match(l: LogView) needs { Raw } {
+    let found = matches(l.text, hung_str(l.text, c"query"))
+    if found.is_empty() { return }
+    Cocoa.scroll_range(l.text, found[current_match(l.text, found)])
+    hang_str(l.text, c"reading", if at_end(l) { "" } else { "1" })
+    hang_str(l.text, c"left", "${scroll_origin(l.scroll).y}")
+}

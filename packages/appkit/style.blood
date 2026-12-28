@@ -249,6 +249,11 @@ fn paint(button: Obj, over: bool) needs { Raw } {
         "danger" => (color(BAD, if hot { 0.14 } else { 0.0 }), color(BAD, if hot { 0.6 } else { 0.35 }), solid(BAD))
         "secondary" => (color(WHITE, if hot { 0.06 } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { LINE }), solid(TEXT))
         // A tab: its words are bright while its page shows; the line under it says so too.
+        // Over other words, so it has a ground of its own.
+        "raised" => (solid(if hot { 0x222428 } else { RAISED }), color(WHITE, LINE_STRONG), solid(TEXT))
+        // One of a few, the picked one filled.
+        "choice" => if hung_str(button, c"picked") == "1" { (solid(TEXT), color(WHITE, 0.0), solid(WINDOW)) }
+            else { (color(WHITE, if hot { 0.06 } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { LINE }), solid(TEXT)) }
         "tab" => (color(WHITE, 0.0), color(WHITE, 0.0), solid(if hot || hung_str(button, c"picked") == "1" { TEXT } else { SECONDARY }))
         _ => (color(WHITE, if hot { PICKED } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { 0.0 }), solid(if hot { TEXT } else { SECONDARY }))
     }

@@ -1,0 +1,171 @@
+/// A slider of our own look, a field for a number, and the bar that narrows a table: a field and a
+/// switch.
+namespace appkit
+
+fn new_slider(me: Obj, x: Slider) -> Obj needs { Raw } {
+    let slider = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.slider_class()), zero_rect()))
+    let cell = make(slider_cell_class())
+    Cocoa.set_cell(slider, cell)
+    Cocoa.set_target(slider, .Some(me))
+    Cocoa.set_action(slider, sel(c"act:"))
+    Cocoa.set_continuous(slider, true)
+    // Also when the pointer lets go, which is when what was chosen is kept.
+    let _ = Cocoa.send_action_on(slider, 70)
+    Cocoa.set_tag(slider, x.id)
+    hang_str(slider, c"step", "${x.step}")
+    manual(slider)
+    pin_size(Cocoa.height(slider), 22.0)
+    Cocoa.set_hugging(slider, 1.0, 0)
+    slider
+}
+
+/// Where `value` is on a track of `span` from `from`, in thousandths; "-1" for none.
+fn along(value: i64, from: i64, span: i64) -> str {
+    if value < 0 { "-1" } else { "${std.num.min(std.num.max((value - from) * 1000 / span, 0), 1000)}" }
+}
+
+/// Set in whole steps, so that the arrow keys move from one to the next.
+fn fill_slider(slider: Obj, x: Slider) needs { Raw } {
+    let step = std.num.max(x.step, 1)
+    let low = (x.low + step - 1) / step
+    let high = std.num.max(x.high / step, low)
+    Cocoa.set_low(slider, low.to_f64())
+    Cocoa.set_high(slider, high.to_f64())
+    Cocoa.set_ticks(slider, high - low + 1)
+    Cocoa.set_ticks_only(slider, true)
+    Cocoa.set_double(slider, x.value.to_f64() / step.to_f64())
+    let cell = Cocoa.cell_of(slider)
+    let span = std.num.max(high * step - low * step, 1)
+    hang_str(cell, c"mark", along(x.mark, low * step, span))
+    hang_str(cell, c"used", along(x.used, low * step, span))
+    Cocoa.set_accessibility(slider, ns(x.spoken))
+    Cocoa.redraw(slider, true)
+}
+
+/// Where the slider was moved to, in its own numbers.
+fn slid(me: Obj, slider: Obj) needs { Raw } {
+    let step = number(hung_str(slider, c"step"))
+    let value = (Cocoa.double(slider) + 0.5).to_i64() * step
+    // A press or a drag is still under way; a release or a key is the choice.
+    let kind = if Cocoa.current_event(Cocoa.shared_app(Cocoa.app_class())) is .Some(e) { Cocoa.event_type(e) } else { 0 }
+    emit(me, "slid", Cocoa.tag(slider), value, [if kind == 1 || kind == 6 { "" } else { "done" }])
+}
+
+const TRACK: f64 = 6.0
+
+fn fill_round(x: f64, y: f64, wide: f64, high: f64, ink: Obj) needs { Raw } {
+    Cocoa.set_fill_now(ink)
+    Cocoa.fill_path(Cocoa.rounded(Cocoa.path_class(), objc.CgRect.new(x, y, wide, high), high / 2.0, high / 2.0))
+}
+
+/// The track: up to the value, brighter what is in use now, and a tick at the usual value.
+fn draw_track(cell: Obj, x: f64, y: f64, wide: f64, high: f64) needs { Raw } {
+    let middle = y + high / 2.0
+    let top = middle - TRACK / 2.0
+    let span = Cocoa.high_of(cell) - Cocoa.low_of(cell)
+    let value = if span > 0.0 { (Cocoa.double(cell) - Cocoa.low_of(cell)) / span } else { 0.0 }
+    fill_round(x, top, wide, TRACK, color(WHITE, LINE))
+    fill_round(x, top, wide * value, TRACK, color(WHITE, 0.28))
+    let used = number(hung_str(cell, c"used"))
+    // More than allowed reads as a warning.
+    if used > 0 {
+        let part = used.to_f64() / 1000.0
+        fill_round(x, top, wide * part, TRACK, if part > value + 0.001 { solid(WARNING) } else { color(WHITE, 0.85) })
+    }
+    let mark = number(hung_str(cell, c"mark"))
+    if mark >= 0 { fill_round(x + (wide - 2.0) * mark.to_f64() / 1000.0, middle - 8.0, 2.0, 16.0, color(WHITE, 0.45)) }
+}
+
+fn draw_knob(x: f64, y: f64) needs { Raw } { fill_round(x - 7.0, y - 7.0, 14.0, 14.0, solid(TEXT)) }
+
+/// A dark well around a field.
+fn field_well(field: Obj, high: f64) -> Obj needs { Raw } {
+    let well = filled(WINDOW, 6.0)
+    edge(well, color(WHITE, LINE_STRONG))
+    manual(well)
+    pin_size(Cocoa.height(well), high)
+    Cocoa.set_bezeled(field, false)
+    Cocoa.set_draws_background(field, false)
+    Cocoa.set_focus_ring(field, 1)
+    Cocoa.set_text_color(field, solid(TEXT))
+    Cocoa.set_single_line(Cocoa.cell_of(field), true)
+    manual(field)
+    Cocoa.add_subview(well, field)
+    pin(Cocoa.leading(field), Cocoa.leading(well), 8.0)
+    pin(Cocoa.trailing(field), Cocoa.trailing(well), -8.0)
+    pin(Cocoa.center_y(field), Cocoa.center_y(well), 0.0)
+    well
+}
+
+fn number_field(me: Obj, x: Typed) -> (Obj, Obj) needs { Raw } {
+    let field = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+    Cocoa.set_font(field, font(.Mono, 12.0))
+    Cocoa.set_text_alignment(field, 2)
+    Cocoa.set_delegate(field, me)
+    Cocoa.set_tag(field, x.id)
+    hang_str(field, c"entry", "1")
+    Cocoa.set_accessibility(field, ns(x.spoken))
+    let well = field_well(field, BUTTON)
+    pin_size(Cocoa.width(well), 72.0)
+    (well, field)
+}
+
+/// The bar over a table: a field to narrow it, a switch, and how many lines are left out.
+@derive(Copy)
+pub struct FilterBar {
+    priv box: Obj,
+    priv field: Obj,
+    priv switch: Obj,
+    priv count: Obj,
+}
+
+/// What is typed comes as `Typed { field }`, and the switch as `Command { id: toggle }`.
+pub fn App.filter_bar(a: App, field: i64, placeholder: str, toggle: i64, label: str) -> FilterBar needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let row = row_of(8.0)
+        Cocoa.add_subview(box, row)
+        cover(row, box)
+        pin_size(Cocoa.height(box), BUTTON)
+        let input = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+        Cocoa.set_font(input, font(.Regular, 12.0))
+        Cocoa.set_placeholder_text(Cocoa.cell_of(input), styled(placeholder, font(.Regular, 12.0), solid(FAINT), 0.0, 0))
+        Cocoa.set_delegate(input, a.me)
+        Cocoa.set_tag(input, field)
+        hang_str(input, c"close", "0")
+        Cocoa.set_accessibility(input, ns(placeholder))
+        let well = field_well(input, BUTTON)
+        pin_size(Cocoa.width(well), 260.0)
+        Cocoa.add_arranged(row, well)
+        let count = caption("", .Regular, 12.0, SECONDARY)
+        Cocoa.add_arranged(row, count)
+        Cocoa.add_arranged(row, slack())
+        let words = caption(label, .Regular, 12.0, TEXT)
+        Cocoa.add_arranged(row, words)
+        let switch = make(Cocoa.switch_class())
+        Cocoa.set_tag(switch, toggle)
+        Cocoa.set_target(switch, .Some(a.me))
+        Cocoa.set_action(switch, sel(c"act:"))
+        Cocoa.set_accessibility(switch, ns(label))
+        Cocoa.add_arranged(row, switch)
+        FilterBar { box, field: keep(input), switch: keep(switch), count: keep(count) }
+    }
+}
+
+pub fn FilterBar.view(f: FilterBar) -> View { View { o: f.box } }
+
+/// Whether the switch is on.
+pub fn FilterBar.on(f: FilterBar) -> bool needs { Ui } { objc.with_autorelease_pool() { Cocoa.state(f.switch) == 1 } }
+
+/// The words beside the field, such as how many lines are left out.
+pub fn FilterBar.say(f: FilterBar, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { show_text(f.count, text) }
+}
+
+/// The same as typing in the field. For tests.
+pub fn FilterBar.type_text(f: FilterBar, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_string_value(f.field, ns(text))
+        if Cocoa.delegate_of(f.field) is .Some(me) { emit(me, "typed", Cocoa.tag(f.field), 0, [text.clone()]) }
+    }
+}

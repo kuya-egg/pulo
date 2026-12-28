@@ -8,6 +8,10 @@ pub enum Event {
     /// `row` is the index in the rows given to the table, whatever order it shows them in.
     Selected { table: i64, row: u64 },
     DoubleClicked { table: i64, row: u64 },
+    /// A slider moved; `done` once it is let go of, or moved with a key.
+    Slid { id: i64, value: i64, done: bool },
+    /// A number's field was left.
+    Entered { id: i64, text: str },
     /// A pop-up button's name was picked.
     Chosen { popup: i64, index: u64 },
     /// A sheet ended. `button` counts the choices given; `texts` are the fields in order.
@@ -15,7 +19,8 @@ pub enum Event {
     Answered { sheet: i64, button: u64, texts: Vec<str> },
     /// The palette: what its field holds now, an arrow pressed, a result asked for (by Return,
     /// `row` is -1: the selected one) and the person putting it away.
-    Typed { text: str },
+    /// `field` is 0 for the palette's.
+    Typed { field: i64, text: str },
     Moved { by: i64 },
     Picked { row: i64 },
     Dismissed,
@@ -119,11 +124,13 @@ fn take(a: App) -> Option<Event> needs { Raw } {
     Cocoa.remove_at(queue, 0)
     match kind {
         "command" => .Some(.Command { id: first }),
+        "slid" => .Some(.Slid { id: first, value: second_signed, done: !texts.is_empty() && texts[0] == "done" }),
+        "entered" => .Some(.Entered { id: first, text: if texts.is_empty() { "" } else { texts[0].clone() } }),
         "selected" => .Some(.Selected { table: first, row: second }),
         "double" => .Some(.DoubleClicked { table: first, row: second }),
         "chosen" => .Some(.Chosen { popup: first, index: second }),
         "answered" => .Some(.Answered { sheet: first, button: second, texts }),
-        "typed" => .Some(.Typed { text: if texts.is_empty() { "" } else { texts[0].clone() } }),
+        "typed" => .Some(.Typed { field: first, text: if texts.is_empty() { "" } else { texts[0].clone() } }),
         "moved" => .Some(.Moved { by: first }),
         "picked" => .Some(.Picked { row: second_signed }),
         "dismissed" => .Some(.Dismissed),

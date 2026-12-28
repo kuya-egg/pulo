@@ -1,0 +1,322 @@
+/// Lines over time, drawn with layers: the same view and layers show each new sample, which slides
+/// in from the right. A chart has a grid with its values, the space under the line filled, a dot at
+/// the newest sample, and says the value and time under the pointer. A small line is only the line.
+namespace appkit
+
+/// Where a sample stands: how far along the time shown, in thousandths, and its value; -1 is a
+/// gap in the line.
+@derive(Copy, Eq) pub struct Point { pub x: i64, pub y: i64 }
+
+/// A chart under its name and present value.
+pub struct Chart {
+    label: str,
+    value: str,
+    points: Vec<Point>,
+    /// What each point says when the pointer is on it.
+    tips: Vec<str>,
+    /// The value the chart's full height stands for.
+    top: i64,
+    /// The words at the bottom, middle and top of the scale.
+    grid: Vec<str>,
+    /// How long ago the left edge is.
+    from: str,
+    /// A dashed line across at this value, -1 for none, and words under the chart.
+    limit: i64 = -1,
+    limit_word: str = "",
+    /// What VoiceOver says for the whole chart.
+    spoken: str,
+}
+
+const CHART: f64 = 96.0
+const SPARK: f64 = 24.0
+/// The room for the scale's words at the left of a chart, and for the times under it.
+const SCALE: f64 = 52.0
+const TIMES: f64 = 18.0
+/// How long a new sample takes to come in.
+const GLIDE: f64 = 0.3
+const DOT: f64 = 7.0
+
+/// An empty small line, or a chart with all that goes with one; `set_line` fills it.
+fn line_view(chart: bool) -> Obj needs { Raw } {
+    let v = auto(Cocoa.init_frame(Cocoa.alloc(chart_class()), zero_rect()))
+    manual(v)
+    pin_size(Cocoa.height(v), if chart { CHART + TIMES } else { SPARK })
+    let _ = layer(v)
+    // The line and what belongs to it move together, inside the plot.
+    // Flipped as the chart is, so that its layers count downwards too.
+    let plot = make(flipped_class())
+    Cocoa.add_subview(v, plot)
+    Cocoa.set_masks(layer(plot), true)
+    hang(v, c"plot", plot)
+    if chart {
+        let grid = stroke_layer(v, color(WHITE, 0.07), 1.0)
+        hang(v, c"grid", grid)
+        let area = stroke_layer(plot, color(WHITE, 0.0), 0.0)
+        Cocoa.set_fill(area, Cocoa.cg(color(WHITE, 0.06)))
+        hang(v, c"area", area)
+        let across = stroke_layer(plot, color(WHITE, 0.35), 1.0)
+        Cocoa.set_dashes(across, dashes())
+        hang(v, c"across", across)
+    }
+    hang(v, c"line", stroke_layer(plot, solid(TEXT), 1.5))
+    if chart {
+        hang(v, c"dot", dot_layer(plot))
+        let words = new_list()
+        for i in 0..5u64 {
+            let word = caption("", .Mono, 10.0, SECONDARY)
+            Cocoa.add_subview(v, word)
+            Cocoa.set_accessibility_element(word, false)
+            Cocoa.push(words, word)
+        }
+        hang(v, c"words", words)
+        // What the pointer is on: a line down the plot, a dot and its words.
+        let mark = filled(WHITE, 0.0)
+        Cocoa.set_alpha(mark, 0.3)
+        Cocoa.add_subview(v, mark)
+        Cocoa.set_hidden(mark, true)
+        hang(v, c"mark", mark)
+        let tip = caption("", .Mono, 11.0, TEXT)
+        surface(tip, solid(RAISED), 4.0)
+        Cocoa.add_subview(v, tip)
+        Cocoa.set_hidden(tip, true)
+        hang(v, c"tip", tip)
+        follow_moves(v)
+    }
+    Cocoa.set_accessibility_element(v, true)
+    Cocoa.set_accessibility_role(v, ns("AXImage"))
+    v
+}
+
+/// Moved and left, while the app is in front.
+fn follow_moves(v: Obj) needs { Raw } {
+    let area = auto(Cocoa.init_tracking(Cocoa.alloc(Cocoa.tracking_class()), zero_rect(), 0x243, v, .None))
+    Cocoa.add_tracking(v, area)
+}
+
+fn dashes() -> Obj needs { Raw } {
+    let list = new_list()
+    for _ in 0..2 { Cocoa.push(list, Cocoa.number(Cocoa.number_class(), 3.0)) }
+    list
+}
+
+fn stroke_layer(v: Obj, ink: Obj, wide: f64) -> Obj needs { Raw } {
+    let l = make(Cocoa.shape_class())
+    Cocoa.set_fill(l, Cocoa.cg(color(WHITE, 0.0)))
+    Cocoa.set_stroke(l, Cocoa.cg(ink))
+    Cocoa.set_line_width(l, wide)
+    Cocoa.set_line_join(l, ns("round"))
+    Cocoa.set_line_cap(l, ns("round"))
+    Cocoa.set_scale(l, 2.0)
+    Cocoa.add_sublayer(layer(v), l)
+    l
+}
+
+fn dot_layer(v: Obj) -> Obj needs { Raw } {
+    let l = make(Cocoa.shape_class())
+    Cocoa.set_fill(l, Cocoa.cg(solid(TEXT)))
+    Cocoa.set_scale(l, 2.0)
+    Cocoa.add_sublayer(layer(v), l)
+    l
+}
+
+/// What a line shows, hung on its view until it is drawn.
+fn set_line(v: Obj, points: Vec<Point>, tips: Vec<str>, top: i64, limit: i64, spoken: str) needs { Raw } {
+    Cocoa.set_accessibility(v, ns(spoken))
+    let list = new_list()
+    let numbers = Cocoa.number_class()
+    let said = std.bytes.Bytes.new()
+    for p in points {
+        Cocoa.push(list, Cocoa.number(numbers, p.x.to_f64()))
+        Cocoa.push(list, Cocoa.number(numbers, p.y.to_f64()))
+        said.push_str("${p.y} ")
+    }
+    let values = said.to_str() ?? ""
+    let before = hung_str(v, c"values")
+    let was = hung_str(v, c"points")
+    hang(v, c"data", list)
+    hang(v, c"tips", text_list(tips.view_of()))
+    hang_str(v, c"top", "$top")
+    hang_str(v, c"limit", "$limit")
+    hang_str(v, c"values", values)
+    hang_str(v, c"points", "${points.len()}")
+    draw_line(v)
+    // Only a line that already showed something moves on; a first one is just there.
+    if before == values || was == "" || was == "0" || points.len() < 2 || reduced() { return }
+    let step = points[points.len() - 1].x - points[points.len() - 2].x
+    let by = Cocoa.bounds(v).size.width * step.to_f64() / 1000.0
+    if by <= 0.0 || by > 24.0 { return }
+    for key in [c"line", c"area", c"dot"] {
+        if hung(v, key) is .Some(l) { ease(l, "transform.translation.x", "shift", by, 0.0, GLIDE, 0.0) }
+    }
+    note("glide", GLIDE, 0.0)
+}
+
+fn set_words(v: Obj, grid: Vec<str>, from: str) needs { Raw } {
+    let .Some(words) = hung(v, c"words") else { return }
+    for i in 0..3u64 { put_text(Cocoa.at(words, i), if i < grid.len() { grid[i].clone() } else { "" }) }
+    put_text(Cocoa.at(words, 3), from)
+    put_text(Cocoa.at(words, 4), "now")
+    draw_line(v)
+}
+
+/// Where the plot is in the view: left, top, width and height. The view counts downwards.
+fn plot_of(v: Obj) -> objc.CgRect needs { Raw } {
+    let size = Cocoa.bounds(v).size
+    if hung(v, c"grid") is .None { return objc.CgRect.new(0.0, 0.0, size.width, size.height) }
+    let wide = if size.width > SCALE + DOT { size.width - SCALE - DOT } else { 0.0 }
+    let high = if size.height > TIMES + 12.0 { size.height - TIMES - 6.0 } else { 0.0 }
+    objc.CgRect.new(SCALE, 6.0, wide, high)
+}
+
+/// How far down the plot a value is drawn. Room for the stroke at the top and the bottom.
+fn level(value: f64, top: f64, high: f64) -> f64 {
+    let room = if high > 3.0 { high - 3.0 } else { 0.0 }
+    1.5 + room - (if value > top { top } else { value }) * room / top
+}
+
+fn draw_line(v: Obj) needs { Raw } {
+    let .Some(plot) = hung(v, c"plot") else { return }
+    let at = plot_of(v)
+    Cocoa.set_frame(plot, objc.CgRect.new(at.origin.x, at.origin.y, at.size.width + DOT, at.size.height))
+    let (w, h) = (at.size.width, at.size.height)
+    let top = std.num.max(number(hung_str(v, c"top")), 1).to_f64()
+    if hung(v, c"grid") is .Some(grid) { draw_grid(v, grid, at, top) }
+    let .Some(data) = hung(v, c"data") else { return }
+    let .Some(line) = hung(v, c"line") else { return }
+    let path = Cocoa.new_path()
+    let area = Cocoa.new_path()
+    let pen = false
+    let start: f64 = 0.0
+    let last_x: f64 = -1.0
+    let last_y: f64 = 0.0
+    let i: u64 = 0
+    while i < Cocoa.count(data) / 2 {
+        let x = Cocoa.double(Cocoa.at(data, i * 2)) * w / 1000.0
+        let value = Cocoa.double(Cocoa.at(data, i * 2 + 1))
+        i += 1
+        if value < 0.0 {
+            if pen { Cocoa.line_to(area, 0, last_x, h); pen = false }
+            continue
+        }
+        let y = level(value, top, h)
+        if pen {
+            Cocoa.line_to(path, 0, x, y)
+            Cocoa.line_to(area, 0, x, y)
+        } else {
+            Cocoa.move_to(path, 0, x, y)
+            Cocoa.move_to(area, 0, x, h)
+            Cocoa.line_to(area, 0, x, y)
+            start = x
+        }
+        pen = true
+        last_x = x
+        last_y = y
+    }
+    if pen { Cocoa.line_to(area, 0, last_x, h) }
+    Cocoa.set_path(line, path)
+    Cocoa.release_path(path)
+    if hung(v, c"area") is .Some(fill) { Cocoa.set_path(fill, area) }
+    Cocoa.release_path(area)
+    if hung(v, c"dot") is .Some(dot) {
+        let spot = Cocoa.new_path()
+        if last_x >= 0.0 { Cocoa.add_ellipse(spot, 0, objc.CgRect.new(last_x - DOT / 2.0, last_y - DOT / 2.0, DOT, DOT)) }
+        Cocoa.set_path(dot, spot)
+        Cocoa.release_path(spot)
+    }
+    if hung(v, c"across") is .Some(across) {
+        let limit = number(hung_str(v, c"limit"))
+        let mark = Cocoa.new_path()
+        if limit >= 0 {
+            let y = level(limit.to_f64(), top, h)
+            Cocoa.move_to(mark, 0, 0.0, y)
+            Cocoa.line_to(mark, 0, w, y)
+        }
+        Cocoa.set_path(across, mark)
+        Cocoa.release_path(mark)
+    }
+}
+
+/// Three lines at the bottom, middle and top of the scale, their words beside them, and the two
+/// times under the plot.
+fn draw_grid(v: Obj, grid: Obj, at: objc.CgRect, top: f64) needs { Raw } {
+    let .Some(words) = hung(v, c"words") else { return }
+    let path = Cocoa.new_path()
+    for i in 0..3u64 {
+        let y = at.origin.y + level(top * i.to_f64() / 2.0, top, at.size.height)
+        Cocoa.move_to(path, 0, at.origin.x, y)
+        Cocoa.line_to(path, 0, at.origin.x + at.size.width, y)
+        Cocoa.set_frame(Cocoa.at(words, i), objc.CgRect.new(0.0, y - 7.0, SCALE - 6.0, 14.0))
+        Cocoa.set_text_alignment(Cocoa.at(words, i), 2)
+    }
+    Cocoa.set_path(grid, path)
+    Cocoa.release_path(path)
+    let under = at.origin.y + at.size.height + 4.0
+    Cocoa.set_frame(Cocoa.at(words, 3), objc.CgRect.new(at.origin.x, under, 90.0, 14.0))
+    Cocoa.set_frame(Cocoa.at(words, 4), objc.CgRect.new(at.origin.x + at.size.width - 40.0, under, 44.0, 14.0))
+    Cocoa.set_text_alignment(Cocoa.at(words, 4), 2)
+}
+
+/// Says the value and time of the sample nearest to `x`, in the view's coordinates; none off the plot.
+fn point_out(v: Obj, x: f64) needs { Raw } {
+    let .Some(mark) = hung(v, c"mark") else { return }
+    let .Some(tip) = hung(v, c"tip") else { return }
+    let .Some(data) = hung(v, c"data") else { return }
+    let .Some(tips) = hung(v, c"tips") else { return }
+    let at = plot_of(v)
+    let near: i64 = -1
+    let gap: f64 = 1.0e9
+    if x >= at.origin.x && x <= at.origin.x + at.size.width + DOT {
+        for i in 0..Cocoa.count(data) / 2 {
+            if Cocoa.double(Cocoa.at(data, i * 2 + 1)) < 0.0 { continue }
+            let there = at.origin.x + Cocoa.double(Cocoa.at(data, i * 2)) * at.size.width / 1000.0
+            let off = if there > x { there - x } else { x - there }
+            if off < gap { gap = off; near = i.to_i64() }
+        }
+    }
+    if near < 0 || near.to_u64() >= Cocoa.count(tips) {
+        Cocoa.set_hidden(mark, true)
+        Cocoa.set_hidden(tip, true)
+        return
+    }
+    let there = at.origin.x + Cocoa.double(Cocoa.at(data, near.to_u64() * 2)) * at.size.width / 1000.0
+    put_text(tip, text_at(tips, near.to_u64()))
+    let wide = Cocoa.intrinsic(tip).width + 4.0
+    let left = if there + 8.0 + wide > at.origin.x + at.size.width { there - 8.0 - wide } else { there + 8.0 }
+    Cocoa.set_frame(tip, objc.CgRect.new(left, at.origin.y, wide, 17.0))
+    Cocoa.set_frame(mark, objc.CgRect.new(there, at.origin.y, 1.0, at.size.height))
+    Cocoa.set_hidden(mark, false)
+    Cocoa.set_hidden(tip, false)
+}
+
+/// The words under the pointer, "" when there are none. For tests.
+fn tip_said(v: Obj) -> str needs { Raw } {
+    if hung(v, c"tip") is .Some(tip) && !Cocoa.is_hidden(tip) { read(Cocoa.string_value(tip)) } else { "" }
+}
+
+fn chart_row(parts: Obj) -> Obj needs { Raw } {
+    let column = column_stack(8.0)
+    let top = row_stack(10)
+    let label = caption("", .Medium, 13.0, TEXT)
+    let value = caption("", .Mono, 12.0, TEXT)
+    Cocoa.add_arranged(top, label)
+    Cocoa.add_arranged(top, slack())
+    Cocoa.add_arranged(top, value)
+    let chart = line_view(true)
+    let limit = caption("", .Regular, 12.0, SECONDARY)
+    for v in [top, chart, limit] {
+        Cocoa.add_arranged(column, v)
+        pin(Cocoa.width(v), Cocoa.width(column), -32.0)
+    }
+    Cocoa.set_insets(column, objc.CgRect.new(12.0, 16.0, 12.0, 16.0))
+    for v in [label, value, chart, limit] { Cocoa.push(parts, v) }
+    column
+}
+
+fn fill_chart(parts: Obj, x: Chart) needs { Raw } {
+    put_text(Cocoa.at(parts, 0), x.label)
+    put_text(Cocoa.at(parts, 1), x.value)
+    let v = Cocoa.at(parts, 2)
+    set_line(v, x.points.clone(), x.tips.clone(), x.top, x.limit, x.spoken)
+    set_words(v, x.grid.clone(), x.from)
+    show_text(Cocoa.at(parts, 3), x.limit_word)
+}

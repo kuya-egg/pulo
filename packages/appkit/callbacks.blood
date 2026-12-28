@@ -27,6 +27,8 @@ fn scroller_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitScroller"
 
 fn fit_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitFit", Cocoa.view_class()) }
 fn hover_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitHover", Cocoa.view_class()) }
+fn chart_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitChart", Cocoa.view_class()) }
+fn slider_cell_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitSliderCell", Cocoa.slider_cell_parent()) }
 
 /// Runs the parent class's own `selector` on `me`, for the few methods that only add to it.
 fn call_super(me: Obj, parent: str, selector: std.ffi.CStr, argument: u64) needs { Raw } {
@@ -46,6 +48,7 @@ fn register() needs { Raw } {
         method(c, c"doubled:", Cocoa.double_callback(), c"v@:@")
         method(c, c"clicked:", Cocoa.clicked_callback(), c"v@:@")
         method(c, c"controlTextDidChange:", Cocoa.typed_callback(), c"v@:@")
+        method(c, c"controlTextDidEndEditing:", Cocoa.left_field_callback(), c"v@:@")
         method(c, c"control:textView:doCommandBySelector:", Cocoa.command_callback(), c"B@:@@:")
         method(c, c"answer:", Cocoa.answer_callback(), c"v@:@")
         method(c, c"numberOfRowsInTableView:", Cocoa.rows_callback(), c"q@:@")
@@ -112,6 +115,19 @@ fn register() needs { Raw } {
         method(c, c"drawRect:", Cocoa.thumb_callback(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
         Cocoa.register_class(c)
     }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitChart", 0) is .Some(c) {
+        method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
+        method(c, c"layout", Cocoa.chart_callback(), c"v@:")
+        method(c, c"mouseMoved:", Cocoa.pointed_callback(), c"v@:@")
+        method(c, c"mouseExited:", Cocoa.unpointed_callback(), c"v@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.slider_cell_parent(), c"AppKitSliderCell", 0) is .Some(c) {
+        method(c, c"drawBarInside:flipped:", Cocoa.bar_callback(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}B")
+        method(c, c"drawKnob:", Cocoa.knob_callback(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        method(c, c"drawTickMarks", Cocoa.ticks_callback(), c"v@:")
+        Cocoa.register_class(c)
+    }
     if Cocoa.new_class(Cocoa.view_class(), c"AppKitFit", 0) is .Some(c) {
         method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
         method(c, c"layout", Cocoa.fit_callback(), c"v@:")
@@ -128,6 +144,8 @@ fn register() needs { Raw } {
     provide { Cocoa, objc.Runtime } {
         if Cocoa.is_a(sender, Cocoa.popup_class()) {
             emit(me, "chosen", Cocoa.tag(sender), Cocoa.selected_item(sender), [])
+        } else if Cocoa.is_a(sender, Cocoa.slider_class()) {
+            slid(me, sender)
         } else {
             emit(me, "command", Cocoa.tag(sender), 0, [])
         }
@@ -151,13 +169,63 @@ fn register() needs { Raw } {
 }
 
 @c_fn("appkit_typed") pub fn on_typed(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
-    provide { Cocoa, objc.Runtime } { emit(me, "typed", 0, 0, [read(Cocoa.string_value(notification_object(note)))]) }
+    provide { Cocoa, objc.Runtime } {
+        let field = notification_object(note)
+        emit(me, "typed", Cocoa.tag(field), 0, [read(Cocoa.string_value(field))])
+    }
 }
 
-/// The keys the palette's field leaves to the list.
-@c_fn("appkit_command") pub fn on_command(me: Obj, _cmd: objc.ObjcSel, _field: Obj, _editor: Obj, action: objc.ObjcSel) -> bool {
+/// A number's field was left, or Return pressed in it.
+@c_fn("appkit_left_field") pub fn on_left_field(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
     provide { Cocoa, objc.Runtime } {
-        match read(Cocoa.selector_name(action)) {
+        let field = notification_object(note)
+        if hung(field, c"entry") is .Some(_) { emit(me, "entered", Cocoa.tag(field), 0, [read(Cocoa.string_value(field))]) }
+    }
+}
+
+@c_fn("appkit_chart") pub fn on_chart(v: Obj, _cmd: objc.ObjcSel) {
+    provide { Cocoa, objc.Runtime } {
+        call_super(v, "NSView", c"layout", 0)
+        draw_line(v)
+    }
+}
+
+@c_fn("appkit_pointed") pub fn on_pointed(v: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } { point_out(v, Cocoa.convert_point(v, Cocoa.event_location(event), .None).x) }
+}
+
+@c_fn("appkit_unpointed") pub fn on_unpointed(v: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } { point_out(v, -1.0) }
+}
+
+/// `move`: rectangles come by value.
+@c_fn("appkit_bar") pub fn on_bar(cell: Obj, _cmd: objc.ObjcSel, move at: objc.CgRect, _flipped: bool) {
+    provide { Cocoa, objc.Runtime } { draw_track(cell, at.origin.x, at.origin.y, at.size.width, at.size.height) }
+}
+
+@c_fn("appkit_knob") pub fn on_knob(_cell: Obj, _cmd: objc.ObjcSel, move at: objc.CgRect) {
+    provide { Cocoa, objc.Runtime } { draw_knob(at.origin.x + at.size.width / 2.0, at.origin.y + at.size.height / 2.0) }
+}
+
+@c_fn("appkit_ticks") pub fn on_ticks(_cell: Obj, _cmd: objc.ObjcSel) {}
+
+/// The keys the palette's field leaves to the list, and a search field to the text.
+@c_fn("appkit_command") pub fn on_command(me: Obj, _cmd: objc.ObjcSel, field: Obj, _editor: Obj, action: objc.ObjcSel) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        let name = read(Cocoa.selector_name(action))
+        // A number's field takes its keys itself.
+        if hung(field, c"entry") is .Some(_) { return false }
+        if Cocoa.tag(field) != 0 {
+            let shift = Cocoa.current_event(Cocoa.shared_app(Cocoa.app_class())) is .Some(e) && Cocoa.modifiers(e) & 131072 != 0
+            let id = match name {
+                "insertNewline:" => number(hung_str(field, if shift { c"back" } else { c"next" }))
+                "cancelOperation:" => number(hung_str(field, c"close"))
+                _ => { return false }
+            }
+            emit(me, "command", id, 0, [])
+            return true
+        }
+        match name {
             "moveUp:" => emit(me, "moved", -1, 0, [])
             "moveDown:" => emit(me, "moved", 1, 0, [])
             "insertNewline:" => emit(me, "picked", PALETTE_LIST, -1, [])

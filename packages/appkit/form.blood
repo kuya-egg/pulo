@@ -56,6 +56,54 @@ pub struct Cell {
     mono: bool = false,
     /// A number that stays whole while the other columns give way.
     keeps: bool = false,
+    /// A small chart in place of words, with `text` said by VoiceOver.
+    line: bool = false,
+    points: Vec<Point> = [],
+    top: i64 = 1,
+    /// Numbers that stand against the column's right edge.
+    right: bool = false,
+    /// The column that takes what the others leave.
+    fill: bool = false,
+    /// A column's name, over the columns.
+    head: bool = false,
+}
+
+/// A number chosen by sliding, in whole steps of `step` from `low` to `high`.
+pub struct Slider {
+    id: i64,
+    value: i64,
+    low: i64,
+    high: i64,
+    step: i64 = 1,
+    /// A tick at the usual value, and what is in use now drawn on the same track; -1 for none.
+    mark: i64 = -1,
+    used: i64 = -1,
+    spoken: str,
+}
+
+/// A number typed: it is sent, as `Entered`, on Return or when the field is left.
+pub struct Typed {
+    id: i64,
+    text: str,
+    unit: str,
+    spoken: str,
+}
+
+/// One setting: its name and what it does, the control, and what to know about it.
+pub struct Setting {
+    label: str,
+    detail: str,
+    /// Short words beside the name, such as that it was saved.
+    note: str = "",
+    slider: Option<Slider> = .None,
+    typed: Option<Typed> = .None,
+    /// One of these is picked; `primary` says which.
+    choices: Vec<Button> = [],
+    footnote: str = "",
+    warning: str = "",
+    reset: Button,
+    /// Whether the value differs from the usual one, so that `reset` shows.
+    changed: bool = false,
 }
 
 /// A symbol, columns that line up from one row to the next, then buttons at the far end.
@@ -110,6 +158,8 @@ pub enum FormItem {
     Empty(Line),
     Cells(Listing),
     Meter(Meter),
+    Chart(Chart),
+    Setting(Setting),
     /// A quiet button that opens or closes what follows it.
     Toggle { id: i64, title: str, open: bool },
 }
@@ -228,8 +278,16 @@ fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
         if turned { hang_str(f.stack, c"opened", "${std.perf.now_ns()}") }
         let since = std.perf.now_ns().to_i64() - number(hung_str(f.stack, c"opened"))
         move_changes(f.stack, items, !turned, since > 400_000_000)
+        if turned { forget_lines(f.stack) }
         if turned { come_in(f.stack) }
     }
+}
+
+/// On another page a chart shows other things: what it held is not to slide on.
+fn forget_lines(v: Obj) needs { Raw } {
+    if hung(v, c"plot") is .Some(_) { unhang(v, c"points"); return }
+    let inside = Cocoa.subviews(v)
+    for i in 0..Cocoa.count(inside) { forget_lines(Cocoa.at(inside, i)) }
 }
 
 /// A label stands nearer to what it is about than to what came before, but for one that heads the
@@ -353,12 +411,14 @@ fn shape_of(item: FormItem) -> str needs { Raw } {
         .Step(_) => "s",
         .Cells(x) => {
             let s = if x.symbol == BUSY { "c*" } else { "c!" }
-            for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono}") }
+            for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono} ${c.line} ${c.right} ${c.fill} ${c.head}") }
             for b in x.buttons { s.push(style_of(b)) }
             if x.opens != 0 { s.push("o") }
             s
         }
         .Meter(_) => "m",
+        .Chart(_) => "k",
+        .Setting(x) => "S${x.slider is .Some(_)}${x.typed is .Some(_)}${x.choices.len()}",
         .Toggle { .. } => "g",
         .Row(line) => line_shape("r", line),
         .Empty(line) => line_shape("e", line),
@@ -411,6 +471,8 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
         .Row(line) => hovered(line_row(me, parts, line)),
         .Cells(x) => hovered(cells_row(me, parts, x)),
         .Meter(_) => meter_row(me, parts),
+        .Chart(_) => chart_row(parts),
+        .Setting(x) => setting_row(me, parts, x),
         .Toggle { .. } => toggle_row(me, parts),
         .Card(rows) => card(me, parts, rows),
         .Empty(line) => empty_page(me, parts, line),
@@ -525,6 +587,8 @@ fn update(row: Obj, item: FormItem) needs { Raw } {
             opens(row, x.opens)
         }
         .Meter(x) => fill_meter(parts, x),
+        .Chart(x) => fill_chart(parts, x),
+        .Setting(x) => fill_setting(parts, x),
         .Toggle { id, title, open } => {
             let button = Cocoa.at(parts, 0)
             dress_button(button, Button { id: id, title: title.clone() }, "")
@@ -604,10 +668,24 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
             .Cells(x) => {
                 let shade: u64 = tint_number(x.tint)
                 add(mut s, "c $shade ${x.opens} ${x.symbol}"); add(mut s, x.spoken)
-                for c in x.cells { add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono}") }
+                for c in x.cells {
+                    add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono} ${c.top}")
+                    for p in c.points { s.push_str("${p.x}:${p.y} ") }
+                }
                 for b in x.buttons { add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label) }
             }
             .Meter(x) => { add(mut s, "m ${x.part}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.detail); add(mut s, x.button.title) }
+            .Chart(x) => {
+                add(mut s, "k ${x.top} ${x.limit}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.limit_word); add(mut s, x.from)
+                for p in x.points { s.push_str("${p.x}:${p.y} ") }
+                for g in x.grid { add(mut s, g) }
+            }
+            .Setting(x) => {
+                add(mut s, "S ${x.changed}"); add(mut s, x.label); add(mut s, x.note); add(mut s, x.footnote); add(mut s, x.warning)
+                if x.slider is .Some(v) { add(mut s, "${v.value} ${v.used} ${v.low} ${v.high}") }
+                if x.typed is .Some(v) { add(mut s, v.text) }
+                for b in x.choices { add(mut s, "${b.primary}") }
+            }
             .Toggle { id, title, open } => { add(mut s, "g $id $open"); add(mut s, title) }
             .Empty(line) => { add(mut s, "e"); sign_line(mut s, line) }
             .Card(rows) => { add(mut s, "["); sign(mut s, rows.view_of()); add(mut s, "]") }
@@ -861,14 +939,30 @@ fn opens(row: Obj, id: i64) needs { Raw } { hang_str(row, c"opens", "$id") }
 
 fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
     let row = row_stack(10)
+    // With no symbol, its room is still there, so that columns line up with those under it.
     let picture = if x.symbol == BUSY { spinner() } else { glyph("circle", 13.0, 0.0) }
+    if x.symbol.is_empty() { Cocoa.set_image(picture, .None) }
     Cocoa.add_arranged(row, picture)
     if x.symbol != BUSY { pin_size(Cocoa.width(picture), 18.0) }
     Cocoa.push(parts, picture)
+    let filled_out = false
     for i in 0..x.cells.len() {
         let c = x.cells[i].clone()
+        if c.line {
+            let chart = line_view(false)
+            // A line gives way first, down to what still shows its shape.
+            Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(chart), 40.0), true)
+            let wide = Cocoa.fixed(Cocoa.width(chart), c.width)
+            Cocoa.set_priority(wide, 300.0)
+            Cocoa.set_active(wide, true)
+            Cocoa.add_arranged(row, chart)
+            Cocoa.push(parts, chart)
+            continue
+        }
         let column = column_stack(1.0)
-        let top = caption("", if c.mono { .Mono } else if i == 0 { .Medium } else { .Regular }, if c.mono { 12.0 } else { 13.0 }, if i == 0 { TEXT } else { SECONDARY })
+        if c.right { Cocoa.set_alignment(column, 6) }
+        let face: Font = if c.head { .Medium } else if c.mono { .Mono } else if i == 0 { .Medium } else { .Regular }
+        let top = caption("", face, if c.head || c.mono { 12.0 } else { 13.0 }, if c.head { SECONDARY } else if i == 0 { TEXT } else { SECONDARY })
         Cocoa.add_arranged(column, top)
         Cocoa.push(parts, top)
         if !c.detail.is_empty() {
@@ -877,14 +971,21 @@ fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
             Cocoa.push(parts, under)
         }
         Cocoa.set_stack_hugging(column, 750.0, 1)
-        let wide = Cocoa.fixed(Cocoa.width(column), c.width)
-        // Under what keeps a window its size: a narrow one squeezes columns and is left as it is.
-        Cocoa.set_priority(wide, if c.mono { 300.0 } else if c.keeps { 495.0 } else { 480.0 })
+        if c.fill {
+            filled_out = true
+            Cocoa.set_stack_hugging(column, 1.0, 0)
+            Cocoa.set_hugging(column, 1.0, 0)
+            Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(column), c.width), true)
+        } else {
+            let wide = Cocoa.fixed(Cocoa.width(column), c.width)
+            // Under what keeps a window its size: a narrow one squeezes columns and is left as it is.
+            Cocoa.set_priority(wide, if c.keeps { 495.0 } else if c.mono { 300.0 } else { 480.0 })
+            Cocoa.set_active(wide, true)
+        }
         if c.keeps { Cocoa.set_resistance(top, 496.0, 0) }
-        Cocoa.set_active(wide, true)
         Cocoa.add_arranged(row, column)
     }
-    Cocoa.add_arranged(row, slack())
+    if !filled_out { Cocoa.add_arranged(row, slack()) }
     Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(picture), 12.0), true)
     add_buttons(me, parts, row, x.buttons.clone(), "ghost")
     row
@@ -892,16 +993,22 @@ fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
 
 fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
     let picture = Cocoa.at(parts, 0)
-    if x.symbol != BUSY {
+    if x.symbol != BUSY && !x.symbol.is_empty() {
         if symbol(x.symbol, "") is .Some(image) { Cocoa.set_image(picture, .Some(image)) }
         tint(picture, x.tint)
     }
     Cocoa.set_accessibility(picture, ns(x.spoken))
+    Cocoa.set_accessibility_element(picture, !x.spoken.is_empty())
     let next: u64 = 1
     let name = ""
     // The parts `cells_row` made: each column's text, then its second line when it has one.
     for c in x.cells {
         if name.is_empty() { name = c.text.clone() }
+        if c.line {
+            set_line(Cocoa.at(parts, next), c.points.clone(), [], c.top, -1, c.text)
+            next += 1
+            continue
+        }
         let under = !c.detail.is_empty()
         put_text(Cocoa.at(parts, next), c.text)
         Cocoa.set_tooltip(Cocoa.at(parts, next), ns(c.text))
@@ -917,13 +1024,98 @@ fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
     }
 }
 
+/// Parts: name, note, detail, then the slider, the field and its unit, the choices, and last the
+/// footnote, the warning and the button for the usual value.
+fn setting_row(me: Obj, parts: Obj, x: Setting) -> Obj needs { Raw } {
+    let column = column_stack(8.0)
+    let top = row_stack(10)
+    let label = caption("", .Medium, 13.0, TEXT)
+    let note = caption("", .Regular, 12.0, SECONDARY)
+    Cocoa.add_arranged(top, label)
+    Cocoa.add_arranged(top, slack())
+    Cocoa.add_arranged(top, note)
+    let detail = paragraph("", .Regular, 12.0, SECONDARY)
+    for v in [label, note, detail] { Cocoa.push(parts, v) }
+    let control = row_stack(10)
+    Cocoa.set_spacing(control, 8.0)
+    if x.slider is .Some(v) {
+        let slider = new_slider(me, v)
+        Cocoa.add_arranged(control, slider)
+        Cocoa.push(parts, slider)
+    }
+    if x.typed is .Some(v) {
+        let (well, field) = number_field(me, v)
+        Cocoa.add_arranged(control, well)
+        let unit = caption("", .Regular, 12.0, SECONDARY)
+        Cocoa.add_arranged(control, unit)
+        Cocoa.push(parts, field)
+        Cocoa.push(parts, unit)
+    }
+    for b in x.choices {
+        let button = new_button(me, "choice")
+        Cocoa.add_arranged(control, button)
+        Cocoa.push(parts, button)
+    }
+    if x.slider is .None { Cocoa.add_arranged(control, slack()) }
+    let footnote = paragraph("", .Regular, 12.0, SECONDARY)
+    let warning = row_stack(10)
+    Cocoa.set_spacing(warning, 6.0)
+    let sign = glyph("exclamationmark.triangle.fill", 11.0, 0.0)
+    tint(sign, .Warning)
+    let words = paragraph("", .Regular, 12.0, TEXT)
+    Cocoa.add_arranged(warning, sign)
+    Cocoa.add_arranged(warning, words)
+    let back = row_stack(10)
+    let reset = new_button(me, "secondary")
+    Cocoa.add_arranged(back, reset)
+    Cocoa.add_arranged(back, slack())
+    for v in [top, detail, control, footnote, warning, back] {
+        Cocoa.add_arranged(column, v)
+        pin(Cocoa.width(v), Cocoa.width(column), -32.0)
+    }
+    for v in [footnote, warning, words, reset, back] { Cocoa.push(parts, v) }
+    Cocoa.set_insets(column, objc.CgRect.new(14.0, 16.0, 14.0, 16.0))
+    column
+}
+
+fn fill_setting(parts: Obj, x: Setting) needs { Raw } {
+    put_text(Cocoa.at(parts, 0), x.label)
+    put_text(Cocoa.at(parts, 1), x.note)
+    put_text(Cocoa.at(parts, 2), x.detail)
+    let next: u64 = 3
+    if x.slider is .Some(v) {
+        fill_slider(Cocoa.at(parts, next), v)
+        next += 1
+    }
+    if x.typed is .Some(v) {
+        let field = Cocoa.at(parts, next)
+        // What is being typed isn't written over.
+        if Cocoa.current_editor(field) is .None { Cocoa.set_string_value(field, ns(v.text)) }
+        put_text(Cocoa.at(parts, next + 1), v.unit)
+        next += 2
+    }
+    for b in x.choices {
+        let button = Cocoa.at(parts, next)
+        hang_str(button, c"picked", if b.primary { "1" } else { "" })
+        dress_button(button, b, x.label)
+        Cocoa.set_accessibility(button, ns("${b.title}, ${x.label}${if b.primary { ", selected" } else { "" }}"))
+        next += 1
+    }
+    show_text(Cocoa.at(parts, next), x.footnote)
+    Cocoa.set_hidden(Cocoa.at(parts, next + 1), x.warning.is_empty())
+    put_text(Cocoa.at(parts, next + 2), x.warning)
+    dress_button(Cocoa.at(parts, next + 3), x.reset, x.label)
+    Cocoa.set_hidden(Cocoa.at(parts, next + 4), !x.changed)
+}
+
 const METER: f64 = 6.0
 
 fn meter_row(me: Obj, parts: Obj) -> Obj needs { Raw } {
     let column = column_stack(8.0)
     let top = row_stack(10)
     let label = caption("", .Medium, 13.0, TEXT)
-    let value = caption("", .Mono, 12.0, SECONDARY)
+    // Words as much as figures, and in the narrowest window both must fit.
+    let value = caption("", .Regular, 12.0, SECONDARY)
     Cocoa.add_arranged(top, label)
     Cocoa.add_arranged(top, slack())
     Cocoa.add_arranged(top, value)
@@ -1069,18 +1261,45 @@ pub fn Form.click_row(f: Form, id: i64) -> bool needs { Ui } {
         for _ in 0..6 {
             if hung_str(row, c"opens") == "$id" {
                 let size = Cocoa.bounds(row).size
-                let at = Cocoa.convert_to(row, objc.CgPoint.new(60.0, size.height / 2.0), .None)
-                let number = Cocoa.window_number(Cocoa.window_of(row))
-                let c = Cocoa.event_class()
-                let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 0.0)
-                let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 1.0)
-                Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
-                Cocoa.send_window_event(Cocoa.window_of(row), down)
-                return true
+                // Where its words are, not its buttons.
+                return point_at(row, objc.CgPoint.new(60.0, size.height / 2.0))
             }
             row = Cocoa.superview(row)
         }
         false
+    }
+}
+
+/// The same as moving the pointer over the chart named `label`, `along` thousandths across it;
+/// what it then says, "" when nothing. For tests.
+pub fn Form.hover_chart(f: Form, label: str, along: i64) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(v) = chart_under(f.stack, label) else { return "" }
+        let at = plot_of(v)
+        point_out(v, at.origin.x + at.size.width * along.to_f64() / 1000.0)
+        tip_said(v)
+    }
+}
+
+/// The chart view under the name `label`.
+fn chart_under(v: Obj, label: str) -> Option<Obj> needs { Raw } {
+    if hung(v, c"parts") is .Some(parts) && Cocoa.count(parts) == 4 && hung(Cocoa.at(parts, 2), c"words") is .Some(_)
+        && read(Cocoa.string_value(Cocoa.at(parts, 0))) == label { return .Some(Cocoa.at(parts, 2)) }
+    let inside = Cocoa.subviews(v)
+    for i in 0..Cocoa.count(inside) {
+        if chart_under(Cocoa.at(inside, i), label) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The same as typing in the number's field with this id and pressing Return. For tests.
+pub fn Form.enter(f: Form, id: i64, text: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(field) = Cocoa.view_with_tag(f.stack, id) else { return false }
+        let .Some(me) = Cocoa.delegate_of(field) else { return false }
+        Cocoa.set_string_value(field, ns(text))
+        emit(me, "entered", id, 0, [text.clone()])
+        true
     }
 }
 

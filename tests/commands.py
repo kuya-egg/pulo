@@ -454,19 +454,24 @@ def logs():
         assert "no log called seed" in c.run("logs", "agent-1", "seed", code=1).stderr
         follow = subprocess.Popen([PULO, "logs", "agent-1", "api", "-f"], env=c.env, cwd=c.root, stdout=subprocess.PIPE)
         try:
-            def line():
-                assert select.select([follow.stdout], [], [], 5)[0], "nothing followed"
-                return os.read(follow.stdout.fileno(), 4096)
-            assert line() == b"one\ntwo\n"
+            def follows(text):  # it may arrive in pieces
+                got = b""
+                while len(got) < len(text):
+                    assert select.select([follow.stdout], [], [], 5)[0], got
+                    more = os.read(follow.stdout.fileno(), 4096)
+                    assert more, got
+                    got += more
+                assert got == text, got
+            follows(b"one\ntwo\n")
             with open(api, "a") as f:
                 f.write("\x1b[1mfour\x1b[0m\nhalf")
-            assert line() == b"four\n"
+            follows(b"four\n")
             with open(api, "a") as f:
                 f.write(" done\n")
-            assert line() == b"half done\n"
+            follows(b"half done\n")
             with open(api, "w") as f:
                 f.write("new\n")
-            assert line() == b"new\n"
+            follows(b"new\n")
             shutil.rmtree(c.home + "/logs")
             assert follow.wait(timeout=5) == 0
         finally:

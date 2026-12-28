@@ -150,3 +150,8 @@ pub fn Palette.click(p: Palette, row: u64) needs { Ui } {
         if hung(p.shade, c"me") is .Some(me) { emit(me, "picked", PALETTE_LIST, row.to_i64(), []) }
     }
 }
+
+/// The same as clicking the result at `row` with the pointer. For tests.
+pub fn Palette.point(p: Palette, row: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { Sidebar.click(p.list, row) }
+}

@@ -300,7 +300,6 @@ pub extern service Cocoa {
     @objc_class("CAShapeLayer") fn shape_class() -> objc.ObjcClass
     @objc_class("CABasicAnimation") fn animation_class() -> objc.ObjcClass
     @objc_class("NSTrackingArea") fn tracking_class() -> objc.ObjcClass
-    @objc_class("NSCursor") fn cursor_class() -> objc.ObjcClass
     @objc_class("NSTableHeaderView") fn header_class() -> objc.ObjcClass
     @objc_class("NSTableRowView") fn row_view_class() -> objc.ObjcClass
 
@@ -318,6 +317,10 @@ pub extern service Cocoa {
     @objc("setFillColor:") fn set_fill(layer: Obj, color: Obj)
     @objc("setStrokeColor:") fn set_stroke(layer: Obj, color: Obj)
     @objc("setLineWidth:") fn set_line_width(layer: Obj, value: f64)
+    @objc("setMasksToBounds:") fn set_masks(layer: Obj, yes: bool)
+    @objc("setLineDashPattern:") fn set_dashes(layer: Obj, pattern: Obj)
+    @objc("setLineJoin:") fn set_line_join(layer: Obj, join: Obj)
+    @objc("setAccessibilityRole:") fn set_accessibility_role(v: Obj, role: Obj)
     @objc("setStrokeEnd:") fn set_stroke_end(layer: Obj, value: f64)
     @objc("setLineCap:") fn set_line_cap(layer: Obj, cap: Obj)
     @objc("setContentsScale:") fn set_scale(layer: Obj, value: f64)
@@ -352,8 +355,6 @@ pub extern service Cocoa {
     @objc("setImagePosition:") fn set_image_position(button: Obj, position: u64)
     @objc("initWithRect:options:owner:userInfo:") fn init_tracking(o: Obj, move rect: objc.CgRect, options: u64, owner: Obj, info: Option<Obj>) -> Obj
     @objc("addTrackingArea:") fn add_tracking(v: Obj, area: Obj)
-    @objc("resizeUpDownCursor") fn resize_cursor(c: objc.ObjcClass) -> Obj
-    @objc("addCursorRect:cursor:") fn add_cursor(v: Obj, move r: objc.CgRect, cursor: Obj)
 
     // The window's own frame.
     @objc("setContentView:") fn set_content_view(w: Obj, v: Obj)
@@ -364,7 +365,6 @@ pub extern service Cocoa {
     @objc("performZoom:") fn zoom(w: Obj, sender: Option<Obj>)
     @objc("firstResponder") fn first_responder(w: Obj) -> Option<Obj>
     @objc("clickCount") fn click_count(event: Obj) -> i64
-    @objc("deltaY") fn delta_y(event: Obj) -> f64
     @objc("keyCode") fn key_code(event: Obj) -> u16
     @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:") fn key_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, text: Obj, plain: Obj, repeat: bool, code: u16) -> Obj
     @objc("performKeyEquivalent:") fn equivalent(w: Obj, event: Obj) -> bool
@@ -409,8 +409,6 @@ pub extern service Cocoa {
     @c_symbol("appkit_entered") fn entered_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_exited") fn exited_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_drag") fn drag_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
-    @c_symbol("appkit_resize") fn resize_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
-    @c_symbol("appkit_cursor") fn cursor_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
     @c_symbol("appkit_ignore") fn ignore_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_key") fn key_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
     @c_symbol("appkit_columns") fn columns_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgRect) -> ()>
@@ -457,6 +455,56 @@ pub extern service Cocoa {
     fn add_ellipse(path: Obj, transform: u64, move r: objc.CgRect) = "CGPathAddEllipseInRect"
     fn move_to(path: Obj, transform: u64, x: f64, y: f64) = "CGPathMoveToPoint"
     fn line_to(path: Obj, transform: u64, x: f64, y: f64) = "CGPathAddLineToPoint"
+
+    // The log's text.
+    @objc_class("NSMutableAttributedString") fn mutable_attributed_class() -> objc.ObjcClass
+    @objc_class("NSTextTab") fn tab_class() -> objc.ObjcClass
+    @objc_class("NSTimeZone") fn zone_class() -> objc.ObjcClass
+    @objc("localTimeZone") fn local_zone(c: objc.ObjcClass) -> Obj
+    @objc("secondsFromGMT") fn zone_offset(zone: Obj) -> i64
+    @objc("appendAttributedString:") fn append_attributed(into: Obj, more: Obj)
+    @objc("beginEditing") fn begin_editing(storage: Obj)
+    @objc("endEditing") fn end_editing(storage: Obj)
+    @objc("deleteCharactersInRange:") fn delete_range(storage: Obj, move range: NSRange)
+    @objc("length") fn text_length(o: Obj) -> u64
+    @objc("removeAllObjects") fn remove_all_objects(list: Obj)
+    @objc("initWithTextAlignment:location:options:") fn init_tab(o: Obj, alignment: i64, at: f64, options: Obj) -> Obj
+    @objc("setTabStops:") fn set_tab_stops(style: Obj, stops: Obj)
+    @objc("setHeadIndent:") fn set_head_indent(style: Obj, value: f64)
+    @objc("layoutManager") fn layout_manager(text: Obj) -> Obj
+    @objc("textContainer") fn text_container(text: Obj) -> Obj
+    @objc("ensureLayoutForTextContainer:") fn ensure_layout(manager: Obj, container: Obj)
+    @objc("addTemporaryAttribute:value:forCharacterRange:") fn add_temporary(manager: Obj, key: Obj, value: Obj, move range: NSRange)
+    @objc("removeTemporaryAttribute:forCharacterRange:") fn remove_temporary(manager: Obj, key: Obj, move range: NSRange)
+    @objc("rangeOfString:options:range:") fn range_of(text: Obj, wanted: Obj, options: u64, move range: NSRange) -> NSRange
+    @objc("scrollRangeToVisible:") fn scroll_range(text: Obj, move range: NSRange)
+    @objc("delegate") fn delegate_of(o: Obj) -> Option<Obj>
+    @objc("selectText:") fn select_text(field: Obj, sender: Option<Obj>)
+    @objc("modifierFlags") fn modifiers(event: Obj) -> u64
+
+    // Sliders, switches and fields for numbers.
+    @objc_class("NSSlider") fn slider_class() -> objc.ObjcClass
+    @objc_class("NSSliderCell") fn slider_cell_parent() -> objc.ObjcClass
+    @objc_class("NSSwitch") fn switch_class() -> objc.ObjcClass
+    @objc("setCell:") fn set_cell(control: Obj, cell: Obj)
+    @objc("setMinValue:") fn set_low(o: Obj, value: f64)
+    @objc("setMaxValue:") fn set_high(o: Obj, value: f64)
+    @objc("minValue") fn low_of(o: Obj) -> f64
+    @objc("maxValue") fn high_of(o: Obj) -> f64
+    @objc("setDoubleValue:") fn set_double(o: Obj, value: f64)
+    @objc("setContinuous:") fn set_continuous(o: Obj, yes: bool)
+    @objc("sendActionOn:") fn send_action_on(o: Obj, mask: u64) -> i64
+    @objc("setNumberOfTickMarks:") fn set_ticks(o: Obj, n: i64)
+    @objc("setAllowsTickMarkValuesOnly:") fn set_ticks_only(o: Obj, yes: bool)
+    @objc("setState:") fn set_state(o: Obj, state: i64)
+    @objc("state") fn state(o: Obj) -> i64
+    @c_symbol("appkit_chart") fn chart_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
+    @c_symbol("appkit_pointed") fn pointed_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_unpointed") fn unpointed_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_left_field") fn left_field_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_bar") fn bar_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgRect, bool) -> ()>
+    @c_symbol("appkit_knob") fn knob_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgRect) -> ()>
+    @c_symbol("appkit_ticks") fn ticks_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
 
     // Views of our own.
     @objc("setValue:forKeyPath:") fn set_value(o: Obj, value: Obj, path: Obj)

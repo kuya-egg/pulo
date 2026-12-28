@@ -50,10 +50,23 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         say("${h.headline}\n")?
         for n in h.needs { say("  Needs you: ${n.name}  ${n.detail}\n")? }
         for w in h.rows { say("  ${w.name}  ${w.project}  ${w.status}  ${w.url}  ${w.cpu} CPU  ${w.memory}\n")? }
-        say("Memory: ${h.memory}\nDisk: ${h.disk}\n")?
+        say("Memory: ${h.memory}\nUsed: ${h.used}\nDisk: ${h.disk}\n")?
     }
-    for (k, v) in s.settings { say("${k}: $v\n")? }
-    for x in s.usage { say("  ${x.name}  ${x.value}  ${x.cpu} CPU  ${x.memory}  ${x.limit}\n")? }
+    if s.prefs is .Some(x) {
+        say("Memory for all workspaces: ${memory_text(x.memory * MIB)}\nCores for each workspace: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?
+        say("Stop idle workspaces after: ${if x.idle == 0 { "Never" } else { "${x.idle} minutes" }}\n")?
+        if x.saved != "" { say("Saved ${x.saved}\n")? }
+        for n in x.over { say("Over the limit: ${n.name}\n")? }
+    }
+    if s.room is .Some(r) {
+        say("No room: ${r.message}\n${r.hint}\n")?
+        for n in r.stop { say("  could stop ${n.name}\n")? }
+    }
+    if s.filter != "" || s.only_ours { say("Filter: ${s.filter} only-ours=${s.only_ours} hidden=${s.hidden}\n")? }
+    if s.measured is .Some(x) {
+        say("${x.cpu.spoken}\n${x.memory.spoken}\n")?
+        for part in x.parts { say("  ${part.name}  ${part.kind}  ${part.cpu} CPU  ${part.memory}  ${part.limit}\n")? }
+    }
     for (k, v) in s.facts { say("${k}: $v\n")? }
     items("Apps", s.apps)?
     items("Services", s.services)?
@@ -64,7 +77,8 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         for cell in r { say("$cell  ")? }
         say("\n")?
     }
-    if s.tab == .Logs { say("Log ${s.log_name}:\n${s.log_text}\n")? }
+    if s.tab == .Logs && !s.logs.is_empty() { say("Sources: ${std.text.join(s.logs.clone(), " ")}\n")? }
+    if s.tab == .Logs { say("Log ${if s.log_name == "" { "all" } else { s.log_name.clone() }}: ${s.log_count} lines\n")? }
     if s.details { say("Details are open\n")? }
     let c = s.can
     let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program", "tabs"]
@@ -94,5 +108,6 @@ fn run_text(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.FsSy
         carry_out(mut m, socket, move todo)?
     }
     print(screen(m, std.perf.now_ns()))?
+    if logs { say(log_text(m))? }
     0
 }

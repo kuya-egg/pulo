@@ -57,3 +57,8 @@ pub fn App.recall(_a: App, key: str) -> bool needs { Ui } {
 pub fn App.remember(_a: App, key: str, on: bool) needs { Ui } {
     objc.with_autorelease_pool() { Cocoa.set_default(Cocoa.defaults(Cocoa.defaults_class()), on, ns(key)) }
 }
+
+/// How many seconds the Mac's clock is ahead of UTC now.
+pub fn App.utc_offset(_a: App) -> i64 needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.zone_offset(Cocoa.local_zone(Cocoa.zone_class())) }
+}

@@ -296,25 +296,77 @@ pub fn Window.press_key(w: Window, name: str) needs { Ui } {
     }
 }
 
+/// A press and release of the pointer on `v`, `at` in its own coordinates. False when something
+/// else is there.
+fn point_at(v: Obj, move at: objc.CgPoint) -> bool needs { Raw } {
+    let win = Cocoa.window_of(v)
+    let spot = Cocoa.convert_to(v, move at, .None)
+    let frame = Cocoa.superview(Cocoa.content_view(win))
+    // The view itself, or a word that lies on it.
+    if !(Cocoa.hit(frame, objc.CgPoint.new(spot.x, spot.y)) is .Some(got) && Cocoa.descends(got, v)) { return false }
+    let number = Cocoa.window_number(win)
+    let c = Cocoa.event_class()
+    let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(spot.x, spot.y), 0, 0.0, number, .None, 0, 1, 0.0)
+    let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(spot.x, spot.y), 0, 0.0, number, .None, 0, 1, 1.0)
+    // Whoever takes the press takes the release from the queue while it follows it.
+    Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
+    Cocoa.send_window_event(win, down)
+    true
+}
+
+fn point_at_middle(v: Obj) -> bool needs { Raw } {
+    let size = Cocoa.bounds(v).size
+    point_at(v, objc.CgPoint.new(size.width / 2.0, size.height / 2.0))
+}
+
+/// The first view with this tag that can be seen: a hidden sidebar keeps its buttons.
+fn shown_with_tag(v: Obj, id: i64) -> Option<Obj> needs { Raw } {
+    if Cocoa.is_hidden(v) { return .None }
+    if Cocoa.tag(v) == id { return .Some(v) }
+    let inside = Cocoa.subviews(v)
+    for i in 0..Cocoa.count(inside) {
+        if shown_with_tag(Cocoa.at(inside, i), id) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
 /// The same as clicking the button with this tag with the pointer: what is at its middle gets the
 /// click. False when something else is there. For tests.
 pub fn Window.click(w: Window, id: i64) -> bool needs { Ui } {
     objc.with_autorelease_pool() {
         let .Some(root) = hung(w.win, c"root") else { return false }
-        // With a dialog up, its own buttons: their tags are small numbers the window uses too.
-        let .Some(button) = Cocoa.view_with_tag(hung(w.win, c"dialog") ?? root, id) else { return false }
-        let size = Cocoa.bounds(button).size
-        let at = Cocoa.convert_to(button, objc.CgPoint.new(size.width / 2.0, size.height / 2.0), .None)
-        let frame = Cocoa.superview(Cocoa.content_view(w.win))
-        // The button itself, or a word that lies on it.
-        if !(Cocoa.hit(frame, objc.CgPoint.new(at.x, at.y)) is .Some(got) && Cocoa.descends(got, button)) { return false }
+        // A dialog's buttons count from 0, which its words have as their tag too.
+        if hung(w.win, c"dialog") is .Some(shade) && hung(shade, c"buttons") is .Some(buttons) {
+            return id >= 0 && id.to_u64() < Cocoa.count(buttons) && point_at_middle(Cocoa.at(buttons, id.to_u64()))
+        }
+        let .Some(button) = shown_with_tag(root, id) else { return false }
+        point_at_middle(button)
+    }
+}
+
+/// A press and release of the pointer `along` thousandths across the slider with this tag. For
+/// tests.
+pub fn Window.slide(w: Window, id: i64, along: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(root) = hung(w.win, c"root") else { return false }
+        let .Some(slider) = shown_with_tag(root, id) else { return false }
+        let size = Cocoa.bounds(slider).size
+        point_at(slider, objc.CgPoint.new(size.width * along.to_f64() / 1000.0, size.height / 2.0))
+    }
+}
+
+/// The same as clicking a button that opens a menu, then going `downs` lines down it with the
+/// arrow and choosing with Return. For tests.
+pub fn Window.click_menu(w: Window, id: i64, downs: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
         let number = Cocoa.window_number(w.win)
-        let c = Cocoa.event_class()
-        let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 0.0)
-        let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 1.0)
-        // The button takes the release from the queue while it follows the press.
-        Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
-        Cocoa.send_window_event(w.win, down)
-        true
+        let app = Cocoa.shared_app(Cocoa.app_class())
+        // The keys wait for the menu that the click opens.
+        for i in 0..=downs {
+            let (text, code): (str, u16) = if i < downs { ("\u{f701}", 125) } else { ("\r", 36) }
+            let key = Cocoa.key_event(Cocoa.event_class(), 10, objc.CgPoint.zero(), 0, 0.0, number, .None, ns(text), ns(text), false, code)
+            Cocoa.post_event(app, key, false)
+        }
+        Window.click(w, id)
     }
 }
