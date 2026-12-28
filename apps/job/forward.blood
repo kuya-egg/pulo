@@ -38,7 +38,7 @@ fn socket_address(address: [u8], port: u16) -> std.bytes.Bytes {
     a
 }
 
-fn listen_on(family: i32, kind: i32, address: [u8]) -> i32 needs { Lx } fails { std.os.Errno } {
+pub fn listen_on(family: i32, kind: i32, address: [u8]) -> i32 needs { Lx } fails { std.os.Errno } {
     let fd = Lx.socket(family, kind, 0)?
     let on: Vec<i32> = [1]
     let _ = Lx.setsockopt(fd, 1, 2, on, 4)? // SO_REUSEADDR
@@ -97,7 +97,7 @@ const DNS_UDP: u8 = 2
 const DNS_TCP: u8 = 3
 
 /// Copies one direction until it ends, then tells the other side no more is coming.
-fn copy(from: i32, to: i32) needs { Lx } fails { std.os.Errno } {
+pub fn copy(from: i32, to: i32) needs { Lx } fails { std.os.Errno } {
     let buf: Vec<u8> = Vec.filled<u8>(65536, 0)
     while true {
         let n = Lx.read(from, mut buf) catch {

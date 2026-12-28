@@ -33,12 +33,12 @@ pub extern service Posix {
 }
 
 /// Writing to a socket whose other end is gone must be an error, not the end of the program.
-fn no_sigpipe(fd: i32) needs { Posix } {
+pub fn no_sigpipe(fd: i32) needs { Posix } {
     let on: Vec<i32> = [1]
     let _ = Posix.setsockopt(fd, 0xFFFF, 0x1022, on, 4) catch { std.os.Errno { .. } => 0i32 } // SO_NOSIGPIPE
 }
 
-fn nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+pub fn nonblocking(fd: i32) -> bool needs { std.os.Libc } {
     match try std.os.fcntl_nonblocking(fd, true) {
         .Ok(_) => true
         .Err(_) => false

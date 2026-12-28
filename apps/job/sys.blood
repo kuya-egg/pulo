@@ -5,12 +5,12 @@ const EINTR: i32 = 4
 const EEXIST: i32 = 17
 
 @repr(C) @derive(Copy)
-struct PollFd { fd: i32, events: i16, revents: i16 }
+pub struct PollFd { pub fd: i32, pub events: i16, pub revents: i16 }
 
 @repr(C) @derive(Copy)
-struct TimeSpec { sec: i64, nsec: i64 }
+pub struct TimeSpec { pub sec: i64, pub nsec: i64 }
 
-extern service Lx {
+pub extern service Lx {
     fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
     fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
@@ -50,10 +50,10 @@ extern service Lx {
     fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
 }
 
-fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } { std.ffi.CStr.from_str(s)? }
+pub fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } { std.ffi.CStr.from_str(s)? }
 
 /// Replaces this process. Returns only on failure.
-fn exec(args: [str], env: [str]) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+pub fn exec(args: [str], env: [str]) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
     let argv: Vec<u64> = []
     for a in args { argv.push(cstr(a)?.as_ptr()) }
     argv.push(0)
@@ -63,7 +63,7 @@ fn exec(args: [str], env: [str]) needs { Lx, std.mem.Arena } fails { std.os.Errn
     let _ = Lx.execve(cstr(args[0])?, argv, envp)?
 }
 
-fn write_all(fd: i32, bytes: [u8]) needs { Lx } fails { std.os.Errno } {
+pub fn write_all(fd: i32, bytes: [u8]) needs { Lx } fails { std.os.Errno } {
     let at: u64 = 0
     while at < bytes.len() {
         let n = Lx.write(fd, bytes[at..bytes.len()]) catch {
@@ -74,7 +74,7 @@ fn write_all(fd: i32, bytes: [u8]) needs { Lx } fails { std.os.Errno } {
 }
 
 /// Reads until `into` is full or the input ends; returns how much arrived.
-fn read_full(fd: i32, mut into: [u8]) -> u64 needs { Lx } fails { std.os.Errno } {
+pub fn read_full(fd: i32, mut into: [u8]) -> u64 needs { Lx } fails { std.os.Errno } {
     let at: u64 = 0
     let size = into.len()
     while at < size {

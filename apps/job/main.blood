@@ -113,6 +113,12 @@ fn set_up(mut at: str, installing: bool)
     at = "set up the network"
     if installing { take_every_address()? } else { shell(NETWORK)? }
     at = "listen"
+    start_forwarder(installing)?
+}
+
+/// Listens where nftables (or `apps/node`'s iptables) sends what would leave the VM, and carries it to
+/// the Mac in a process of its own.
+pub fn start_forwarder(installing: bool) needs { Lx } fails { std.os.Errno } {
     let doors = open_doors(installing)?
     if Lx.fork()? == 0 {
         let _ = try forward(doors)

@@ -1,0 +1,14 @@
+/// Runs the cluster without the daemon, for tests.
+Package {
+    name: "cluster_tool"
+    entry: "cluster_tool.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "cluster", source: .Path { path: ".." }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "outbound", allow_ffi: true }
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "wire" }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

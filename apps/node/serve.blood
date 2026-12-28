@@ -1,0 +1,216 @@
+/// Keeps K3s running and answers the Mac, which connects over vsock:
+///
+///   1031   one order (`wire`): a program to run, its output coming back in frames. `PULO_INPUT` in
+///          the order's variables is its input, `PULO_TIME` the Mac's clock. The order `pulo-stop`
+///          ends the cluster cleanly.
+///   1032   a port (2 bytes, big-endian), then the bytes of a connection to it on this node: the API
+///          and the services with a port on the Mac.
+///
+/// Only the Mac can connect to these, so what it sends is trusted.
+namespace pulo_node
+
+const ORDER_PORT: u32 = 1031
+const TUNNEL_PORT: u32 = 1032
+const AF_INET: i32 = 2
+const AF_VSOCK: i32 = 40
+const STREAM: i32 = 524289 // SOCK_STREAM | SOCK_CLOEXEC
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+
+extern service Nx {
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn creat(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "creat"
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+}
+
+fn door(port: u32) -> i32 needs { pulo_job.Lx } fails { std.os.Errno } {
+    let address = std.bytes.Bytes.new() // struct sockaddr_vm, any peer
+    address.push_u16_le(40)
+    address.push_u16_le(0)
+    address.push_u32_le(port)
+    address.push_u32_le(0xFFFF_FFFF)
+    address.push_u32_le(0)
+    pulo_job.listen_on(AF_VSOCK, STREAM, address.view_of())?
+}
+
+fn send(conn: i32, kind: u8, data: [u8]) needs { pulo_job.Lx } fails { std.os.Errno } {
+    pulo_job.write_all(conn, wire.frame(kind, data).view_of())?
+}
+
+fn read_order(conn: i32) -> wire.Order needs { pulo_job.Lx } fails { std.os.Errno, std.Malformed, wire.Bad } {
+    let head: Vec<u8> = [0, 0, 0, 0]
+    if pulo_job.read_full(conn, mut head)? != 4 { fail std.Malformed { at: 0 } }
+    let length = wire.order_length(head.view_of())?
+    let json: Vec<u8> = Vec.filled<u8>(length, 0)
+    if pulo_job.read_full(conn, mut json)? != length { fail std.Malformed { at: 0 } }
+    wire.order(json.view_of())?
+}
+
+/// Runs the order's program, sending what it writes as it comes, and returns its exit code. It is
+/// killed when the Mac hangs up.
+fn command(conn: i32, o: wire.Order) -> u32 needs { pulo_job.Lx, Nx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError } {
+    let env = environment()
+    let input = "/dev/null"
+    for e in o.env {
+        if e.starts_with("PULO_INPUT=") {
+            input = "/tmp/input-$conn-${std.perf.now_ns()}"
+            std.sys.write_text(input, e[11..e.len()])?
+        } else if e.starts_with("PULO_TIME=") {
+            set_clock(std.num.parse_u64(e[10..e.len()]) catch { _ => 0u64 })
+        } else {
+            env.push(e.clone())
+        }
+    }
+    let out: Vec<i32> = [0, 0]
+    let err: Vec<i32> = [0, 0]
+    let _ = pulo_job.Lx.pipe(mut out)?
+    let _ = pulo_job.Lx.pipe(mut err)?
+    let _ = pulo_job.Lx.signal(17, 0) // we wait for our child ourselves
+    let child = pulo_job.Lx.fork()?
+    if child == 0 {
+        let _ = pulo_job.Lx.signal(13, 0)
+        try {
+            let nothing = pulo_job.Lx.open(pulo_job.cstr(input)?, 0, 0)?
+            let _ = pulo_job.Lx.dup2(nothing, 0)?
+            let _ = pulo_job.Lx.dup2(out[1], 1)?
+            let _ = pulo_job.Lx.dup2(err[1], 2)?
+            for fd in [conn, nothing, out[0], out[1], err[0], err[1]] { if fd > 2 { let _ = pulo_job.Lx.close(fd) } }
+            pulo_job.exec(o.command, env)?
+        } catch {
+            std.os.Errno { code } => { let _: Option<()> = try pulo_job.write_all(2, std.bytes.of_str("can't run ${o.command[0]}: errno $code\n").view_of()) }
+            std.Malformed { .. } => {}
+        }
+        pulo_job.Lx.exit_now(127)
+    }
+    let _ = pulo_job.Lx.close(out[1])
+    let _ = pulo_job.Lx.close(err[1])
+    let from: Vec<i32> = [out[0], err[0]]
+    let part: Vec<u8> = Vec.filled<u8>(32768, 0)
+    while from[0] >= 0 || from[1] >= 0 {
+        let fds: Vec<pulo_job.PollFd> = [
+            pulo_job.PollFd { fd: from[0], events: 1, revents: 0 }, pulo_job.PollFd { fd: from[1], events: 1, revents: 0 },
+            pulo_job.PollFd { fd: conn, events: 1, revents: 0 },
+        ]
+        let n = pulo_job.Lx.poll(mut fds, 3, -1) catch { std.os.Errno { .. } => 0i32 }
+        if n <= 0 { continue }
+        // The Mac says nothing after its order, so this is it hanging up.
+        if fds[2].revents != 0 {
+            let _ = try Nx.kill(child, SIGKILL)
+            break
+        }
+        for i in 0u64..2 {
+            if fds[i].revents == 0 { continue }
+            let got = pulo_job.Lx.read(from[i], mut part) catch { std.os.Errno { .. } => 0i64 }
+            if got <= 0 { let _ = pulo_job.Lx.close(from[i]); from[i] = -1; continue }
+            send(conn, if i == 0 { wire.OUT } else { wire.ERR }, part[0..got.to_u64()])?
+        }
+    }
+    let status: Vec<i32> = [0]
+    let _ = pulo_job.Lx.waitpid(child, mut status, 0)?
+    let s = status[0].to_u32()
+    if s % 128 == 0 { (s / 256) % 256 } else { 128 + s % 128 }
+}
+
+fn exit_frame(conn: i32, code: u32) needs { pulo_job.Lx } fails { std.os.Errno } {
+    send(conn, wire.EXIT, [0u8, 0, 0, code.to_u8()])?
+}
+
+/// A connection to `port` on this node, copied both ways. Runs in a process of its own.
+fn tunnel(conn: i32) needs { pulo_job.Lx, Nx } fails { std.os.Errno } {
+    let port: Vec<u8> = [0, 0]
+    if pulo_job.read_full(conn, mut port)? != 2 { return }
+    let to = std.bytes.Bytes.new() // struct sockaddr_in
+    to.push_u16_le(2)
+    to.push_bytes(port.view_of())
+    to.push_bytes([10u8, 0, 2, 1])
+    to.push_u64_le(0)
+    let node = pulo_job.Lx.socket(AF_INET, STREAM, 0)?
+    let _ = Nx.connect(node, to.view_of(), 16)?
+    let _ = pulo_job.Lx.signal(17, 1)
+    if pulo_job.Lx.fork()? == 0 {
+        let _ = try pulo_job.copy(conn, node)
+        pulo_job.Lx.exit_now(0)
+    }
+    pulo_job.copy(node, conn)?
+}
+
+/// Ends K3s, then the containers, then writes the disk out.
+fn stop(k3s: i32) needs { pulo_job.Lx, Nx, std.mem.Arena } {
+    let _ = pulo_job.Lx.signal(17, 1)
+    let _ = try Nx.kill(k3s, SIGTERM)
+    pause(2000)
+    // Everything but us: the containers, their shims and the forwarder.
+    let _ = try Nx.kill(-1, SIGTERM)
+    pause(3000)
+    let _ = try Nx.kill(-1, SIGKILL)
+    pause(200)
+    let _: Option<()> = try shell("unmounting", UNMOUNT)
+    pulo_job.Lx.sync()
+}
+
+fn pause(ms: i32) needs { pulo_job.Lx } {
+    let nothing: Vec<pulo_job.PollFd> = []
+    let _ = try pulo_job.Lx.poll(mut nothing, 0, ms)
+}
+
+/// Answers the Mac until told to stop. With `broken`, why the cluster couldn't be set up, that is all
+/// it answers.
+fn run(broken: str) needs { pulo_job.Lx, Nx, std.sys.Fs, std.sys.Stdio, std.mem.Arena } fails { std.os.Errno } {
+    let orders = door(ORDER_PORT)?
+    let tunnels = door(TUNNEL_PORT)?
+    let k3s = if broken == "" { start_shell(K3S)? } else { -1 }
+    let status: Vec<i32> = [0]
+    while true {
+        // As the first process we inherit every orphan and have to collect them.
+        while true {
+            let pid = pulo_job.Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 } // WNOHANG
+            if pid <= 0 { break }
+            if pid == k3s {
+                say("K3s ended (${status[0]}); starting it again. See /var/log/k3s.log")
+                pause(2000)
+                k3s = start_shell(K3S)?
+            }
+        }
+        let fds: Vec<pulo_job.PollFd> = [pulo_job.PollFd { fd: orders, events: 1, revents: 0 }, pulo_job.PollFd { fd: tunnels, events: 1, revents: 0 }]
+        let n = pulo_job.Lx.poll(mut fds, 2, 2000) catch { std.os.Errno { .. } => 0i32 }
+        if n <= 0 { continue }
+        if fds[1].revents != 0 {
+            let conn = pulo_job.Lx.accept(tunnels, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+            if conn >= 0 {
+                if pulo_job.Lx.fork()? == 0 {
+                    let _ = try tunnel(conn)
+                    pulo_job.Lx.exit_now(0)
+                }
+                let _ = pulo_job.Lx.close(conn)
+            }
+        }
+        if fds[0].revents == 0 { continue }
+        let conn = pulo_job.Lx.accept(orders, .None, .None) catch { std.os.Errno { .. } => -1i32 }
+        if conn < 0 { continue }
+        let got: Option<wire.Order> = try read_order(conn)
+        let .Some(order) = got else { let _ = pulo_job.Lx.close(conn); continue }
+        if broken != "" {
+            let _: Option<()> = try send(conn, wire.FAILED, std.bytes.of_str(broken).view_of())
+            let _ = pulo_job.Lx.close(conn)
+            continue
+        }
+        if order.command[0] == "pulo-stop" {
+            stop(k3s)
+            let _ = try exit_frame(conn, 0)
+            // The Mac turns the power off once it has read that.
+            let last: Vec<u8> = [0]
+            let _ = try pulo_job.Lx.read(conn, mut last)
+            return
+        }
+        if pulo_job.Lx.fork()? == 0 {
+            for fd in [orders, tunnels] { let _ = pulo_job.Lx.close(fd) }
+            try { exit_frame(conn, command(conn, order)?)? } catch {
+                std.os.Errno { .. } => {}
+                std.Malformed { .. } => {}
+                std.sys.IoError { .. } => {}
+            }
+            pulo_job.Lx.exit_now(0)
+        }
+        let _ = pulo_job.Lx.close(conn)
+    }
+}

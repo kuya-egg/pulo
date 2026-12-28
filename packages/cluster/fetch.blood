@@ -1,0 +1,114 @@
+/// K3s and its images, pinned by version and hash, fetched once into the cache; and the cluster's disk.
+namespace cluster
+
+pub const VERSION: str = "v1.37.4+k3s1"
+
+struct Asset { file: str, name: str, bytes: u64, sha256: str }
+
+fn assets() -> Vec<Asset> {
+    [
+        Asset { file: "k3s", name: "k3s-arm64", bytes: 73728162, sha256: "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0" }
+        Asset { file: "images.tar.zst", name: "k3s-airgap-images-arm64.tar.zst", bytes: 175569719, sha256: "4aa44e292d7f1cc3b55d9f1973dee4112302915a43f65c336ed9ae3ca021120a" }
+    ]
+}
+
+/// Where the downloads of this version are kept.
+pub fn downloads(cache: str) -> str { "$cache/k3s/$VERSION" }
+
+fn say(progress: i32, line: str) needs { ClPosix } {
+    if progress >= 0 { let _ = try write_all(progress, std.bytes.of_str("$line\n").view_of()) }
+}
+
+fn size_of(path: str) -> u64 needs { std.os.Libc } {
+    match try std.os.stat_bytes(std.bytes.of_str(path).view_of()) {
+        .Ok(s) => std.sys.stat_size(s).to_u64()
+        .Err(_) => 0
+    }
+}
+
+/// Free space on the disk `path` is on, in megabytes.
+fn free_mb(path: str) -> u64 needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("/bin/df")
+    cmd.args = ["-Pk", path.clone()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => { fail failed("can't tell how much disk is free") }
+        std.sys.Nonzero { .. } => { fail failed("can't tell how much disk is free") }
+    }
+    let lines = out.stdout.trim().split("\n")
+    let words = lines[lines.len() - 1].split(" ").filter { w => w != "" }
+    if words.len() < 4 { fail failed("can't tell how much disk is free") }
+    let kb = std.num.parse_u64(words[3]) catch { _ => { fail failed("can't tell how much disk is free") } }
+    kb / 1024
+}
+
+fn sha256_of(path: str) -> str needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("/usr/bin/shasum")
+    cmd.args = ["-a", "256", path.clone()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => { fail failed("can't check $path") }
+        std.sys.Nonzero { .. } => { fail failed("can't check $path") }
+    }
+    let text = out.stdout.clone()
+    if text.len() < 64 { fail failed("can't check $path") }
+    text[0..64].clone()
+}
+
+/// Downloads one asset to a part file, saying how far it is, checks it and gives it its name. The VM
+/// reads it as a disk, so it is padded to whole blocks once checked.
+fn download(asset: Asset, dir: str, progress: i32)
+    needs { ClPosix, std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { Failed } {
+    let to = "$dir/${asset.file}"
+    let part = "$to.part"
+    let version = VERSION.replace("+", "%2B")
+    let url = "https://github.com/k3s-io/k3s/releases/download/$version/${asset.name}"
+    // What a download left is taken up again, unless it can't be part of this one.
+    if size_of(part) >= asset.bytes { let _ = try std.sys.Fs.remove(part) }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-fsSL", "--retry", "3", "-C", "-", "-o", part.clone(), url.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, detached: false, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail failed("can't run curl") }
+    }
+    let exit: Option<std.sys.Exit> = .None
+    let told: u64 = 0
+    while exit.is_none() {
+        // `child` must be waited for on every path, so a failure here only ends the watching.
+        let waited = try child.wait_within(500_000_000)
+        let .Ok(w) = waited else { break }
+        exit = w
+        let now = size_of(part) / 1_000_000
+        if now != told {
+            told = now
+            say(progress, "Downloading Kubernetes (K3s $VERSION), ${asset.name}: $now of ${asset.bytes / 1_000_000} MB")
+        }
+    }
+    let done = child.wait() catch { std.sys.IoError { .. } => { fail failed("lost the download") } }
+    if done != (std.sys.Exit.Code { code: 0 }) { fail failed("could not download $url; try again") }
+    if size_of(part) != asset.bytes || sha256_of(part)? != asset.sha256 {
+        let _ = try std.sys.Fs.remove(part)
+        fail failed("the download of ${asset.name} is not what was expected; try again")
+    }
+    let file = std.sys.Fs.open(part, .ReadWrite) catch { std.sys.IoError { .. } => { fail failed("can't open $part") } }
+    defer std.os.close_quiet(move file)
+    std.os.ftruncate(mut file, (asset.bytes + 511) / 512 * 512) catch { std.os.Errno { code } => { fail failed("can't pad $part: errno $code") } }
+    std.os.rename(part, to) catch { std.os.Errno { code } => { fail failed("can't keep $to: errno $code") } }
+}
+
+/// Fetches what isn't in the cache yet, never leaving less than `floor_mb` of disk free.
+pub fn fetch(cache: str, floor_mb: u64, progress: i32)
+    needs { ClPosix, std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { Failed } {
+    let dir = downloads(cache)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { fail failed("can't make $dir") } }
+    // One at a time: two would write the same part file.
+    let lock = std.sys.Fs.open("$dir/.lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => { fail failed("can't write in $dir") } }
+    defer std.os.close_quiet(move lock)
+    std.os.flock(lock, .Exclusive) catch { std.os.Errno { code } => { fail failed("can't lock $dir: errno $code") } }
+    for a in assets() {
+        if std.sys.Fs.exists("$dir/${a.file}") ?? false { continue }
+        let free = free_mb(dir)?
+        let need = a.bytes / 1_000_000
+        if free < floor_mb + need { fail failed("only $free MB of disk is free, and Pulo keeps $floor_mb MB; make room, then try again") }
+        download(a, dir, progress)?
+    }
+}

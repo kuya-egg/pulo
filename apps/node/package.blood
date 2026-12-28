@@ -1,0 +1,18 @@
+/// The first program in the cluster's VM: it runs K3s on a disk that is kept. The forwarder that
+/// carries what goes out to the Mac is `apps/job`'s.
+Package {
+    name: "pulo_node"
+    entry: "pulo_node.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "pulo_job", source: .Path { path: "../job" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "wire" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "accept", "bind", "chdir", "chroot", "clock_settime", "close", "connect", "creat", "dup2", "execve", "fork", "kill", "listen", "mkdir",
+            "mount", "open", "pipe", "poll", "read", "reboot", "sethostname", "setsockopt", "shutdown", "signal", "socket", "symlink", "sync",
+            "waitpid", "write", "_exit",
+        ]
+    }
+}

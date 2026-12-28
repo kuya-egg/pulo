@@ -1,0 +1,69 @@
+/// The C library calls this needs, and the little that is built on them.
+namespace cluster
+
+/// macOS `struct sockaddr_in`.
+@repr(C) @derive(Copy)
+struct InetAddr { len: u8, family: u8, port_be: u16, addr_be: u32, zero: u64 }
+
+pub extern service ClPosix {
+    fn accept(fd: i32, addr: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn bind(fd: i32, addr: InetAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn chmod(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "chmod"
+    fn close(fd: i32) -> i32 = "close"
+    fn creat(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "creat"
+    fn getpid() -> i32 = "getpid"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn poll(@ptr mut fds: [outbound.PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+/// Why something could not be done, in words for a person.
+pub struct Failed { pub why: str }
+
+fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+fn write_all(fd: i32, bytes: [u8]) needs { ClPosix } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = ClPosix.write(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; fail std.os.Errno { code: code } }
+        }
+        at += n.to_u64()
+    }
+}
+
+/// Makes or empties a file that only its owner can read, and returns it open for writing.
+fn private_file(path: str) -> i32 needs { ClPosix } fails { Failed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => { fail failed("a path contains a NUL") } }
+        let fd = ClPosix.creat(c, 384) catch { std.os.Errno { code } => { fail failed("can't write $path: errno $code") } }
+        fd
+    }
+}
+
+/// Whether a program answers on this port, on either loopback address.
+fn answers(port: u16) -> bool needs { std.os.Libc } {
+    let quick = std.os.Timespec { sec: 0, nsec: 200_000_000 }
+    for addr in [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] {
+        match try std.os.tcp_connect_addr(addr, .Some(quick)) {
+            .Ok(fd) => { std.os.close_quiet(move fd); return true }
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Listens on `127.0.0.1` only. macOS would let us share the port with a program that listens on every
+/// address, so ask first.
+fn listen_local(port: u16) -> i32 needs { ClPosix, outbound.Posix, std.os.Libc } fails { std.os.Errno } {
+    if answers(port) { fail std.os.Errno { code: std.os.EADDRINUSE } }
+    let fd = ClPosix.socket(2, 1, 0)?
+    errdefer { let _ = ClPosix.close(fd) }
+    let on: Vec<i32> = [1]
+    let _ = outbound.Posix.setsockopt(fd, 0xFFFF, 4, on, 4)? // SO_REUSEADDR, for a port just let go
+    let _ = ClPosix.bind(fd, InetAddr { len: 16, family: 2, port_be: port % 256 * 256 + port / 256, addr_be: 0x0100007F, zero: 0 }, 16)?
+    let _ = ClPosix.listen(fd, 128)?
+    fd
+}

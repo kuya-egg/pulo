@@ -1,0 +1,140 @@
+/// What we ask of Kubernetes: the scripts run in the VM, the kubeconfig files and what a watch of the
+/// services says.
+namespace cluster
+
+/// Blocks until the cluster can be used, saying what it waits for. `$1` is unused.
+const READY: str = r#"
+echo "Starting Kubernetes"
+until kubectl get node pulo 2>/dev/null | grep -q ' Ready'; do sleep 0.5; done
+echo "Waiting for DNS and storage"
+until kubectl -n kube-system get deployment coredns local-path-provisioner >/dev/null 2>&1; do sleep 0.5; done
+kubectl -n kube-system rollout status deployment/coredns --timeout=600s >/dev/null
+kubectl -n kube-system rollout status deployment/local-path-provisioner --timeout=600s >/dev/null
+until kubectl get serviceaccount default >/dev/null 2>&1; do sleep 0.5; done
+# After a restart the database still says everything runs; only an answer from the DNS service shows it does.
+until wget -q -T 2 -O /dev/null http://10.43.0.10:9153/metrics 2>/dev/null; do sleep 0.5; done
+"#
+
+/// Makes the namespace `$1` if it isn't there, with a user who may do anything in it and nothing
+/// outside, and prints its certificate authority and token. `baseline` pod security forbids the
+/// privileged pods, host folders and host networking that would lead out of the namespace.
+const NAMESPACE: str = r#"
+ns=$1
+kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl label --overwrite namespace "$ns" pod-security.kubernetes.io/enforce=baseline >/dev/null
+kubectl apply -n "$ns" -f - >/dev/null <<END
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: pulo}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: pulo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: admin}
+subjects: [{kind: ServiceAccount, name: pulo, namespace: $ns}]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pulo-token
+  annotations: {kubernetes.io/service-account.name: pulo}
+type: kubernetes.io/service-account-token
+END
+for i in $(seq 1 100); do
+    token=$(kubectl -n "$ns" get secret pulo-token -o 'jsonpath={.data.token}')
+    ca=$(kubectl -n "$ns" get secret pulo-token -o 'jsonpath={.data.ca\.crt}')
+    [ -n "$token" ] && [ -n "$ca" ] && break
+    sleep 0.1
+done
+[ -n "$token" ]
+echo "$ca $(echo "$token" | base64 -d)"
+"#
+
+/// The pods of the namespace `$1`, or of all of them, and why some can't run here.
+const PODS: str = r#"
+if [ -n "$1" ]; then set -- -n "$1"; else set -- -A; fi
+kubectl get pods "$@" -o wide
+if kubectl get events "$@" 2>/dev/null | grep -q 'no match for platform'; then
+    echo "Some images are made only for x86-64 computers. They don't run in Kubernetes here; use an image made for arm64."
+fi
+"#
+
+/// Every service and each change to it, one line each (`service_line`).
+const WATCH: str = r#"exec kubectl get services -A --watch --output-watch-events -o jsonpath='{.type} {.object.metadata.namespace} {.object.metadata.name} {.object.spec.type} [{range .object.spec.ports[*]} {.port}/{.nodePort}/{.protocol}{end} ] {.object.status.loadBalancer.ingress[0].hostname}{"\n"}'"#
+
+/// What a namespace may be called: a Kubernetes label, and not one of the cluster's own.
+pub fn is_namespace(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || s == "default" || s.starts_with("kube-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if !plain && (b != 45 || i == 0 || i + 1 == s.len()) { return false }
+    }
+    true
+}
+
+fn kubeconfig_text(port: u16, ca: str, ns: str, token: str) -> str {
+    "apiVersion: v1\nkind: Config\nclusters:\n- name: pulo\n  cluster:\n    server: https://127.0.0.1:$port\n    certificate-authority-data: $ca\nusers:\n- name: pulo\n  user:\n    token: $token\ncontexts:\n- name: pulo\n  context:\n    cluster: pulo\n    user: pulo\n    namespace: $ns\ncurrent-context: pulo\n"
+}
+
+/// One TCP port of a service that gets a port on the Mac.
+@derive(Copy, Eq)
+struct Exposed { port: u16, node_port: u16 }
+
+struct ServiceSaid {
+    gone: bool
+    ns: str
+    name: str
+    exposed: Vec<Exposed>
+    /// A `LoadBalancer` still waiting for an address.
+    pending: bool
+}
+
+fn port_number(s: str) -> u16 {
+    let n = std.num.parse_u64(s) catch { _ => 0u64 }
+    if n > 65535 { 0 } else { n.to_u16() }
+}
+
+/// Reads one line of `WATCH`; `.None` for anything else.
+fn service_line(line: str) -> Option<ServiceSaid> {
+    let open = line.find(" [") catch { std.NotFound { .. } => { return .None } }
+    let close = line.find(" ]") catch { std.NotFound { .. } => { return .None } }
+    if close < open + 2 { return .None }
+    let before: str = line[0..open].clone()
+    let head = before.split(" ")
+    if head.len() != 4 { return .None }
+    let gone = head[0] == "DELETED"
+    let kind = head[3].clone()
+    let balanced = kind == "LoadBalancer"
+    let exposed: Vec<Exposed> = []
+    if !gone && (balanced || kind == "NodePort") {
+        for one in line[open + 2..close].trim().split(" ") {
+            let parts = one.split("/")
+            if parts.len() != 3 || parts[2] != "TCP" { continue }
+            let e = Exposed { port: port_number(parts[0]), node_port: port_number(parts[1]) }
+            if e.port > 0 && e.node_port > 0 { exposed.push(e) }
+        }
+    }
+    let address = line[close + 2..line.len()].trim()
+    .Some(ServiceSaid { gone: gone, ns: head[1].clone(), name: head[2].clone(), exposed: move exposed, pending: !gone && balanced && address == "" })
+}
+
+test "a watch line names the ports that need one on the Mac" {
+    let .Some(s) = service_line("ADDED a web LoadBalancer [ 80/31000/TCP 53/31001/UDP ] ") else { assert false; return }
+    assert !s.gone && s.ns == "a" && s.name == "web" && s.pending && s.exposed.len() == 1
+    assert s.exposed[0].port == 80 && s.exposed[0].node_port == 31000
+    let .Some(n) = service_line("MODIFIED a web NodePort [ 8080/30000/TCP ] ") else { assert false; return }
+    assert !n.pending && n.exposed.len() == 1
+    let .Some(l) = service_line("MODIFIED a web LoadBalancer [ 80/31000/TCP ] localhost") else { assert false; return }
+    assert !l.pending
+    let .Some(c) = service_line("ADDED default kubernetes ClusterIP [ 443//TCP ] ") else { assert false; return }
+    assert c.exposed.is_empty() && !c.pending
+    let .Some(d) = service_line("DELETED a web NodePort [ 80/31000/TCP ] ") else { assert false; return }
+    assert d.gone && d.exposed.is_empty()
+    for bad in ["", "Unable to connect", "ADDED a [ ] "] { assert service_line(bad) is .None }
+}
+
+test "namespaces" {
+    for good in ["a", "my-project-1", "p0"] { assert is_namespace(good) }
+    for bad in ["", "default", "kube-system", "-a", "a-", "A", "a.b", "a b", "a;rm"] { assert !is_namespace(bad) }
+}

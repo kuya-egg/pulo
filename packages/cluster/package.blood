@@ -1,0 +1,12 @@
+/// One small shared Kubernetes cluster: K3s in a VM of its own, reached only through `127.0.0.1`.
+Package {
+    name: "cluster"
+    caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "outbound", allow_ffi: true }
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "wire" }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["accept", "bind", "chmod", "close", "creat", "getpid", "listen", "poll", "read", "socket", "write"] }
+}

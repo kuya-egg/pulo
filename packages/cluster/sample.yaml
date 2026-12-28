@@ -1,0 +1,84 @@
+# A web app with a Postgres that keeps its data on a volume; packages/cluster/test.py deploys it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: db}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: db}
+spec:
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - {name: POSTGRES_PASSWORD, value: sample}
+            - {name: PGDATA, value: /var/lib/postgresql/data/db}
+          readinessProbe: {exec: {command: [pg_isready, -h, 127.0.0.1]}, periodSeconds: 2}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: db}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db}
+spec:
+  selector: {app: db}
+  ports: [{port: 5432}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: web}
+data:
+  app.py: |
+    import http.server, psycopg
+    dsn = "host=db user=postgres password=sample dbname=postgres connect_timeout=5"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("create table if not exists notes (id serial primary key, body text)")
+    class Web(http.server.BaseHTTPRequestHandler):
+        def answer(self, text):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+        def do_GET(self):
+            with psycopg.connect(dsn) as c:
+                rows = c.execute("select body from notes order by id").fetchall()
+            self.answer("".join(b + "\n" for (b,) in rows))
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            with psycopg.connect(dsn) as c:
+                c.execute("insert into notes (body) values (%s)", (body,))
+            self.answer("saved\n")
+    http.server.ThreadingHTTPServer(("", 8000), Web).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: python:3.13-alpine
+          command: [sh, -c, "pip install -q 'psycopg[binary]==3.2.10' && exec python /app/app.py"]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /, port: 8000}, periodSeconds: 2, timeoutSeconds: 8}
+          volumeMounts: [{name: app, mountPath: /app}]
+      volumes: [{name: app, configMap: {name: web}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  type: LoadBalancer
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8000}]

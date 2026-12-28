@@ -43,8 +43,18 @@ const TCP: u8 = 1
 const DNS_UDP: u8 = 2
 const DNS_TCP: u8 = 3
 
-/// One direction of a connection.
-struct Flow { from: i32, to: i32, buf: Vec<u8> = [], at: u64 = 0, end: u64 = 0, ended: bool = false, told: bool = false, moved: u64 = 0 }
+/// One direction of a connection. Also what `packages/cluster` copies with, for what comes in.
+pub struct Flow {
+    pub from: i32
+    pub to: i32
+    pub buf: Vec<u8> = []
+    pub at: u64 = 0
+    pub end: u64 = 0
+    pub ended: bool = false
+    pub told: bool = false
+    /// How many bytes have gone through.
+    pub moved: u64 = 0
+}
 
 struct Conn {
     guest: i32
@@ -66,6 +76,8 @@ pub struct Proxy {
     priv cache: Cache
     /// Whether the job may connect to port 25, to send mail. Refused unless set.
     pub mail: bool
+    /// The most connections held at once; less for a caller with vsock connections of its own.
+    pub most: u64
     /// What was turned away, for the job's log. The caller takes the lines.
     pub notes: Vec<str>
     /// How many bytes have gone to the job.
@@ -75,7 +87,7 @@ pub struct Proxy {
 
 pub fn Proxy.new() -> Proxy needs { Posix } {
     allow_descriptors()
-    Proxy { conns: [], asked: 0, tokens: BURST, filled: 0, wait_until: 0, server: 0, cache: Cache.new(), mail: false, notes: [], received: 0, gone: false }
+    Proxy { conns: [], asked: 0, tokens: BURST, filled: 0, wait_until: 0, server: 0, cache: Cache.new(), mail: false, most: MOST, notes: [], received: 0, gone: false }
 }
 
 fn note(mut p: Proxy, line: str) { if p.notes.len() < 100 { p.notes.push(line.clone()) } }
@@ -89,7 +101,7 @@ pub fn Proxy.wants(mut p: Proxy, now: u64) -> bool {
         p.tokens = std.num.min(p.tokens + std.num.min(earned, BURST), BURST)
         p.filled = now
     }
-    if now < p.wait_until || p.tokens == 0 || (p.gone && p.asked + p.conns.len() >= SPARE) || p.conns.len() + p.asked >= MOST { return false }
+    if now < p.wait_until || p.tokens == 0 || (p.gone && p.asked + p.conns.len() >= SPARE) || p.conns.len() + p.asked >= p.most { return false }
     let spare = p.asked
     for c in p.conns { if c.stage == HEAD && c.head.len() == 0 { spare += 1 } }
     if spare >= SPARE { return false }
@@ -137,7 +149,7 @@ fn wants_write(f: Flow) -> bool { f.at < f.end }
 
 /// What to wait for on the descriptor that `reads` reads from and `writes` writes to. A descriptor
 /// with nothing to do is left out (-1), or `poll` would keep reporting that its other end has gone.
-fn interest(reads: Flow, writes: Flow) -> PollFd {
+pub fn interest(reads: Flow, writes: Flow) -> PollFd {
     let events: i16 = 0
     if wants_read(reads) { events += 1 }
     if wants_write(writes) { events += 4 }
@@ -162,7 +174,7 @@ pub fn Proxy.watch(p: Proxy, mut fds: Vec<PollFd>) {
 }
 
 /// Moves what it can. Returns false when the connection is broken.
-fn move_bytes(mut f: Flow) -> bool needs { Posix } {
+pub fn move_bytes(mut f: Flow) -> bool needs { Posix } {
     if wants_read(f) {
         let size = f.buf.len()
         let n = Posix.read(f.from, mut f.buf) catch {

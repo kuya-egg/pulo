@@ -1,0 +1,94 @@
+/// The cluster without the daemon:
+///
+///   cluster_tool --dir D --cache C --kernel K --initramfs I --empty-disk E [options] VERB [ARG...]
+///
+///   start | stop | status | reset [NS] | rm | kubeconfig [NS] | pods [NS] | logs POD [NS]
+///   apply FILE [NS] | remove-namespace NS | exec PROGRAM [ARG...] | host DIR
+///
+/// Options: `--first-port N --ports N --cpus N --memory MB --floor MB`. `--dir` is enough for the verbs
+/// that only talk to a cluster. `reset` and `rm` don't ask: that is for who calls them.
+namespace cluster_tool
+
+struct Usage { why: str }
+
+fn number(option: str, value: str) -> u64 fails { Usage } {
+    std.num.parse_u64(value) catch { _ => { fail Usage { why: "$option needs a number" } } }
+}
+
+fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+fn run(a: Vec<str>) -> u8
+    needs { cluster.ClPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, objc.BlockRuntime }
+    fails { Usage, cluster.Failed, std.sys.IoError, std.Malformed } {
+    if a.len() == 2 && a[0] == "host" { return cluster.serve(a[1]) }
+    let c = cluster.Config {
+        dir: "", cache: "", kernel: "", initramfs: "", empty_disk: "", host: [], cpus: 2, memory_mb: 2048
+        port_first: 42000, port_count: 100, floor_mb: 20000
+    }
+    let i: u64 = 0
+    while i + 1 < a.len() && a[i].starts_with("--") {
+        let option = a[i].clone()
+        let value = a[i + 1].clone()
+        i += 2
+        if option == "--dir" { c.dir = value }
+        else if option == "--cache" { c.cache = value }
+        else if option == "--kernel" { c.kernel = value }
+        else if option == "--initramfs" { c.initramfs = value }
+        else if option == "--empty-disk" { c.empty_disk = value }
+        else if option == "--first-port" { c.port_first = number(option, value)?.to_u16() }
+        else if option == "--ports" { c.port_count = number(option, value)?.to_u16() }
+        else if option == "--cpus" { c.cpus = number(option, value)? }
+        else if option == "--memory" { c.memory_mb = number(option, value)? }
+        else if option == "--floor" { c.floor_mb = number(option, value)? }
+        else { fail Usage { why: "unknown option $option" } }
+    }
+    let rest: Vec<str> = []
+    while i < a.len() { rest.push(a[i].clone()); i += 1 }
+    if rest.is_empty() || c.dir == "" { fail Usage { why: "usage: cluster_tool --dir DIR [options] VERB [ARG...]" } }
+    let verb = rest[0].clone()
+    let first = if rest.len() > 1 { rest[1].clone() } else { "" }
+    let second = if rest.len() > 2 { rest[2].clone() } else { "" }
+    if verb == "start" || verb == "reset" {
+        if c.cache == "" || c.kernel == "" || c.initramfs == "" || c.empty_disk == "" { fail Usage { why: "$verb needs --cache, --kernel, --initramfs and --empty-disk" } }
+        c.host = [std.sys.Env.var("CLUSTER_TOOL") ?? "cluster_tool", "host"]
+    }
+    if verb == "start" { cluster.start(c, 2)? }
+    else if verb == "stop" { cluster.stop(c.dir)? }
+    else if verb == "status" { print("${std.json.encode(cluster.status(c.dir)?)}\n") }
+    else if verb == "rm" { cluster.remove(c.dir)? }
+    else if verb == "reset" {
+        if first == "" { cluster.reset(c, 2)? } else { cluster.reset_namespace(c.dir, first)? }
+    } else if verb == "kubeconfig" {
+        if first == "" { print(cluster.admin_kubeconfig(c.dir)?) } else { print("${cluster.kubeconfig(c.dir, first)?}\n") }
+    } else if verb == "pods" {
+        return cluster.run(c.dir, cluster.pods_command(first), "", 1, 2)?.to_u8()
+    } else if verb == "logs" && first != "" {
+        return cluster.run(c.dir, cluster.logs_command(first, second), "", 1, 2)?.to_u8()
+    } else if verb == "apply" && first != "" {
+        let text = std.sys.Fs.read_text(first)?
+        return cluster.apply(c.dir, second, text, 1, 2)?.to_u8()
+    } else if verb == "remove-namespace" && first != "" {
+        cluster.remove_namespace(c.dir, first, true)?
+    } else if verb == "exec" && first != "" {
+        let command: Vec<str> = []
+        for j in 1..rest.len() { command.push(rest[j].clone()) }
+        return cluster.run(c.dir, command, "", 1, 2)?.to_u8()
+    } else {
+        fail Usage { why: "unknown command '$verb'" }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.Unsafe, cluster.ClPosix, vz.Vz, outbound.Posix, objc.BlockSys, objc.DarwinBlockRuntime
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run(std.os.args()) catch {
+            Usage { why } => { std.sys.Stdio.eprintln(why); 2 }
+            cluster.Failed { why } => { std.sys.Stdio.eprintln("error: $why"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("error: could not use $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("error: the file is not text"); 1 }
+        }
+    }
+}

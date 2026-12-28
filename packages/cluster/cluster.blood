@@ -1,0 +1,320 @@
+/// One small shared Kubernetes cluster. Its VM is held by a host process of its own (`host.blood`),
+/// which lives as long as the cluster runs, whoever asked for it; these functions start it and talk to
+/// it over `host.sock`. Everything of the cluster is in one folder, `Config.dir`; removing the folder
+/// removes the cluster.
+namespace cluster
+
+/// What the cluster is made of, kept in `config.json` in its folder.
+@derive(std.Json)
+pub struct Config {
+    pub dir: str
+    /// Where downloads are kept.
+    pub cache: str
+    pub kernel: str
+    /// An initramfs whose `/init` is `apps/node`.
+    pub initramfs: str
+    /// An empty ext4 disk that the cluster's disk starts as, on the same volume as `dir`.
+    pub empty_disk: str
+    /// The program and first arguments that serve the cluster, given `dir`; it calls `serve`.
+    pub host: Vec<str>
+    pub cpus: u64
+    pub memory_mb: u64
+    /// The API and the services get ports on `127.0.0.1` from these.
+    pub port_first: u16
+    pub port_count: u16
+    /// Nothing is downloaded or started when less disk than this is free.
+    pub floor_mb: u64
+}
+
+/// A service's port and where it is on the Mac.
+@derive(std.Json)
+pub struct PortMap { pub host: u16, pub ns: str, pub service: str, pub port: u16 }
+
+@derive(std.Json)
+pub struct Status {
+    /// `stopped`, `starting`, `running` or `stopping`.
+    pub state: str
+    /// While starting, what it is doing.
+    pub note: str
+    pub api_port: u16
+    pub ports: Vec<PortMap>
+    /// Connections open from the Mac to the cluster, and how long ago the last traffic or command was.
+    pub connections: u64
+    pub idle_ms: u64
+    pub pid: u32
+}
+
+fn stopped() -> Status { Status { state: "stopped", note: "", api_port: 0, ports: [], connections: 0, idle_ms: 0, pid: 0 } }
+
+/// Whether a host process holds the cluster: it keeps a lock on `lock` for as long as it lives.
+pub fn running(dir: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.sys.Fs.open("$dir/lock", .Read) catch { std.sys.IoError { .. } => { return false } }
+    defer std.os.close_quiet(move fd)
+    match try std.os.flock(fd, .SharedNonBlocking) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+fn read_json_file(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "" } }
+
+/// Sends one request to the host and passes on what comes back, to `out` and `err` or, when those are
+/// below 0, to `said`. Returns the exit code. `.None` when there is no host to answer.
+fn ask(dir: str, command: Vec<str>, env: Vec<str>, out: i32, err: i32, mut said: std.bytes.Bytes) -> Option<u32>
+    needs { ClPosix, std.os.Libc }
+    fails { Failed } {
+    let fd = std.os.unix_connect("$dir/host.sock") catch { std.os.Errno { .. } => { return .None } }
+    let raw = std.os.into_raw(move fd)
+    defer { let _ = ClPosix.close(raw) }
+    let order = wire.Order { command: command.clone(), env: env.clone(), root: true, collect: "", save: false }
+    let message = wire.order_message(order)
+    if message.len() > wire.ORDER_MOST { fail failed("that is more than 1 MB; split the file") }
+    write_all(raw, message.view_of()) catch { std.os.Errno { code } => { fail failed("lost the cluster: errno $code") } }
+    let reader = wire.Reader.new()
+    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let n = ClPosix.read(raw, mut part) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; 0i64 }
+        }
+        if n <= 0 { break }
+        wire.Reader.push(mut reader, part[0..n.to_u64()])
+        while true {
+            let next = wire.Reader.next(mut reader) catch { wire.Bad { .. } => { fail failed("the cluster's answer makes no sense") } }
+            let .Some(f) = next else { break }
+            if f.kind == wire.EXIT {
+                let code = wire.exit_code(f.data.view_of()) catch { wire.Bad { .. } => { fail failed("the cluster's answer makes no sense") } }
+                return .Some(code)
+            }
+            if f.kind == wire.FAILED { fail failed(std.text.from_utf8_lossy(f.data.view_of())) }
+            let to = if f.kind == wire.ERR { err } else { out }
+            if to >= 0 { let _ = try write_all(to, f.data.view_of()) }
+            else if f.kind == wire.OUT { said.push_bytes(f.data.view_of()) }
+            else if f.kind == wire.ERR { said.push_bytes(f.data.view_of()) }
+        }
+    }
+    fail failed("the cluster stopped before it answered; see ${dir}/host.log")
+}
+
+pub fn status(dir: str) -> Status needs { ClPosix, std.os.Libc, std.sys.Fs } fails { Failed } {
+    if !running(dir) { return stopped() }
+    let said = std.bytes.Bytes.new()
+    if ask(dir, ["status"], [], -1, -1, mut said)? is .None { let s = stopped(); s.state = "starting"; return s }
+    std.json.decode<Status>(std.text.from_utf8_lossy(said.view_of())) catch { std.json.Bad { .. } => { fail failed("the cluster's answer makes no sense") } }
+}
+
+fn make_private_dir(dir: str) needs { ClPosix, std.sys.Fs } fails { Failed } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { fail failed("can't make $dir") } }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => { fail failed("a path contains a NUL") } }
+        let _ = ClPosix.chmod(c, 448) catch { std.os.Errno { code } => { fail failed("can't make $dir private: errno $code") } }
+    }
+}
+
+fn last_line(path: str) -> str needs { std.sys.Fs } {
+    let lines = read_json_file(path).trim().split("\n")
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+}
+
+fn spawn_host(c: Config) needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(c.host[0])
+    for i in 1..c.host.len() { cmd.args.push(c.host[i].clone()) }
+    cmd.args.push(c.dir.clone())
+    let log = std.sys.Stream.File { path: "${c.dir}/host.log", append: false }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail failed("could not start the cluster's program") }
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+}
+
+/// What isn't there yet is fetched and made, then the host is started.
+fn prepare_and_spawn(c: Config, progress: i32)
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { Failed } {
+    fetch(c.cache, c.floor_mb, progress)?
+    let free = free_mb(c.dir)?
+    if free < c.floor_mb { fail failed("only $free MB of disk is free, and Pulo keeps ${c.floor_mb} MB; make room, then try again") }
+    if !(std.sys.Fs.exists("${c.dir}/disk") ?? false) {
+        let part = "${c.dir}/disk.new"
+        let _ = try std.sys.Fs.remove(part)
+        let from = std.sys.Fs.open(c.empty_disk, .Read) catch { std.sys.IoError { .. } => { fail failed("can't open ${c.empty_disk}") } }
+        defer std.os.close_quiet(move from)
+        let cloned = std.os.clone_file_fd_to_path(from, part) catch { std.os.Errno { code } => { fail failed("can't copy the empty disk: errno $code") } }
+        if !cloned { fail failed("the cluster's folder and the empty disk must be on the same APFS volume") }
+        std.os.rename(part, "${c.dir}/disk") catch { std.os.Errno { code } => { fail failed("can't make the disk: errno $code") } }
+    }
+    std.sys.write_text("${c.dir}/config.json", std.json.encode(c)) catch { std.sys.IoError { .. } => { fail failed("can't write in ${c.dir}") } }
+    spawn_host(c)?
+    // It takes the lock at once, or ends at once.
+    for _ in 0..200 { if running(c.dir) { break }; std.time.sleep(std.time.millis(10)) }
+}
+
+/// Starts the cluster unless it runs, fetching what it needs first, and returns once it can be used.
+/// Lines about the progress go to `progress`, or nowhere when it is below 0.
+pub fn start(c: Config, progress: i32)
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { Failed } {
+    if !running(c.dir) {
+        make_private_dir(c.dir)?
+        // One at a time: two would make the disk and start a host each.
+        let lock = std.sys.Fs.open("${c.dir}/start.lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => { fail failed("can't write in ${c.dir}") } }
+        defer std.os.close_quiet(move lock)
+        std.os.flock(lock, .Exclusive) catch { std.os.Errno { code } => { fail failed("can't lock ${c.dir}: errno $code") } }
+        if !running(c.dir) { prepare_and_spawn(c, progress)? }
+    }
+    let told = ""
+    let deadline = std.perf.now_ns() + 900_000_000_000
+    while std.perf.now_ns() < deadline {
+        if !running(c.dir) { fail failed("the cluster did not start: ${last_line("${c.dir}/host.log")}") }
+        let s = status(c.dir)?
+        if s.state == "running" { return }
+        if s.note != told {
+            told = s.note.clone()
+            if told != "" { say(progress, told) }
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+    fail failed("the cluster did not become ready in 15 minutes; see ${c.dir}/host.log")
+}
+
+fn wait_gone(dir: str, seconds: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..seconds * 50 {
+        if !running(dir) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Stops the cluster cleanly; its data is kept. Fine when it isn't running.
+pub fn stop(dir: str) needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    if !running(dir) { return }
+    let said = std.bytes.Bytes.new()
+    let _ = ask(dir, ["stop"], [], -1, -1, mut said)?
+    if !wait_gone(dir, 60) { fail failed("the cluster is still running; see $dir/host.log") }
+}
+
+/// Cuts the power and deletes everything: the disk, the ports and the kubeconfig files. Downloads are
+/// kept.
+pub fn remove(dir: str) needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    if running(dir) {
+        let said = std.bytes.Bytes.new()
+        let _ = try ask(dir, ["cut"], [], -1, -1, mut said)
+        if !wait_gone(dir, 30) { fail failed("the cluster is still running; see $dir/host.log") }
+    }
+    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => { fail failed("can't remove $dir") } }
+}
+
+/// Empties the whole cluster: it starts again from nothing, if it was running.
+pub fn reset(c: Config, progress: i32)
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { Failed } {
+    let was = running(c.dir)
+    remove(c.dir)?
+    if was { start(c, progress)? }
+}
+
+/// Runs a program in the VM, as root, with `input` as its input, and returns its exit code. The
+/// program is given by its full path; `/usr/local/bin/kubectl` speaks for the cluster's owner.
+pub fn run(dir: str, command: Vec<str>, input: str, out: i32, err: i32) -> u32
+    needs { ClPosix, std.os.Libc, std.sys.Clock }
+    fails { Failed } {
+    let said = std.bytes.Bytes.new()
+    let env: Vec<str> = ["PULO_TIME=${std.sys.Clock.wall().ns / 1_000_000_000}"]
+    if input != "" { env.push("PULO_INPUT=$input") }
+    let order: Vec<str> = ["exec"]
+    for a in command { order.push(a.clone()) }
+    let .Some(code) = ask(dir, order, env, out, err, mut said)? else { fail failed("the cluster isn't running; start it with 'pulo k8s start'") }
+    code
+}
+
+/// Runs a program in the VM and returns what it wrote; anything but 0 fails with what it said.
+fn output(dir: str, command: Vec<str>) -> str needs { ClPosix, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let said = std.bytes.Bytes.new()
+    let order: Vec<str> = ["exec"]
+    for a in command { order.push(a.clone()) }
+    let env: Vec<str> = ["PULO_TIME=${std.sys.Clock.wall().ns / 1_000_000_000}"]
+    let .Some(code) = ask(dir, order, env, -1, -1, mut said)? else { fail failed("the cluster isn't running; start it with 'pulo k8s start'") }
+    let text = std.text.from_utf8_lossy(said.view_of())
+    if code != 0 { fail failed(text.trim().clone()) }
+    move text
+}
+
+fn check_namespace(ns: str) fails { Failed } {
+    if !is_namespace(ns) { fail failed("'$ns' can't be a namespace: use lower case letters, digits and '-', at most 63") }
+}
+
+/// Makes the namespace at its first use and writes the kubeconfig file whose user can reach only it.
+/// Returns the file's path.
+pub fn kubeconfig(dir: str, ns: str) -> str
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
+    fails { Failed } {
+    check_namespace(ns)?
+    let said = output(dir, ["/bin/sh", "-ec", NAMESPACE, "sh", ns.clone()])?
+    let words = said.trim().split(" ")
+    if words.len() != 2 { fail failed("the cluster gave no credentials for $ns: ${said.trim()}") }
+    let port = status(dir)?.api_port
+    let folder = "$dir/kubeconfigs"
+    make_private_dir(folder)?
+    let path = "$folder/$ns"
+    let fd = private_file(path)?
+    defer { let _ = ClPosix.close(fd) }
+    write_all(fd, std.bytes.of_str(kubeconfig_text(port, words[0], ns, words[1])).view_of()) catch {
+        std.os.Errno { code } => { fail failed("can't write $path: errno $code") }
+    }
+    move path
+}
+
+/// The kubeconfig of the cluster's owner, who may do anything.
+pub fn admin_kubeconfig(dir: str) -> str needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let text = output(dir, ["/bin/sh", "-c", "cat /etc/rancher/k3s/k3s.yaml"])?
+    text.replace("https://127.0.0.1:6443", "https://127.0.0.1:${status(dir)?.api_port}")
+}
+
+/// Removes a namespace and everything in it: at once when the cluster runs, else when it next does.
+pub fn remove_namespace(dir: str, ns: str, wait: bool)
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
+    fails { Failed } {
+    check_namespace(ns)?
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let _ = try std.sys.Fs.remove("$dir/kubeconfigs/$ns")
+    if !running(dir) {
+        let path = "$dir/removed"
+        let before = read_json_file(path)
+        std.sys.write_text(path, "$before$ns\n") catch { std.sys.IoError { .. } => { fail failed("can't write $path") } }
+        return
+    }
+    let _ = output(dir, ["/usr/local/bin/kubectl", "delete", "namespace", ns.clone(), "--ignore-not-found", "--wait=$wait"])?
+}
+
+/// Empties a namespace: everything in it goes, and it is made again with new credentials.
+pub fn reset_namespace(dir: str, ns: str)
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
+    fails { Failed } {
+    remove_namespace(dir, ns, true)?
+    let _ = kubeconfig(dir, ns)?
+}
+
+/// The command for `pulo k8s pods`: of one namespace, or of all when `ns` is "".
+pub fn pods_command(ns: str) -> Vec<str> { ["/bin/sh", "-ec", PODS, "sh", ns.clone()] }
+
+/// The command for `pulo k8s logs`.
+pub fn logs_command(pod: str, ns: str) -> Vec<str> {
+    ["/usr/local/bin/kubectl", "logs", "--namespace", if ns == "" { "default" } else { ns.clone() }, "--", pod.clone()]
+}
+
+/// Applies `manifests` as the cluster's owner or, in a namespace, as its own user, so that they can't
+/// reach beyond it.
+pub fn apply(dir: str, ns: str, manifests: str, out: i32, err: i32) -> u32
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
+    fails { Failed } {
+    let command: Vec<str> = ["/usr/local/bin/kubectl", "apply", "-f", "-"]
+    if ns != "" {
+        let _ = kubeconfig(dir, ns)?
+        command.push("--namespace=$ns")
+        command.push("--as=system:serviceaccount:$ns:pulo")
+    }
+    run(dir, command, manifests, out, err)?
+}

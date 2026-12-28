@@ -1,0 +1,264 @@
+/// The first program in the cluster's VM. The root is a RAM disk with nothing but this; `/dev/vda` is
+/// the disk that is kept, and holds K3s, its images and all the cluster's data. `/dev/vdb` and
+/// `/dev/vdc` are the K3s program and its images as the Mac downloaded them, copied on when the
+/// version on the disk differs; `/dev/vdd` is the Mac's certificate authorities. K3s brings the other programs used here (busybox and iptables).
+///
+/// The VM has no network card: what leaves it goes to the Mac (`pulo_job.start_forwarder`). The Mac
+/// reaches in over vsock (`serve.blood`).
+namespace pulo_node
+
+const DATA: str = "/data"
+const PATH: str = "PATH=/var/lib/rancher/k3s/data/current/bin:/var/lib/rancher/k3s/data/current/bin/aux:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const IMAGES: str = "/var/lib/rancher/k3s/agent/images"
+
+/// `.cache.json` makes K3s load an image archive only when it has changed, rather than every start.
+const K3S: str = r#"
+exec /data/pulo/k3s server \
+    --disable=traefik,servicelb,metrics-server --disable-cloud-controller --disable-helm-controller \
+    --node-name=pulo --node-ip=10.0.2.1 --flannel-iface=dummy0 --tls-san=127.0.0.1 \
+    --write-kubeconfig-mode=600 --resolv-conf=/etc/resolv.conf \
+    --kube-apiserver-arg=enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs \
+    --kube-controller-manager-arg=node-monitor-period=20s \
+    --kubelet-arg=housekeeping-interval=30s \
+    >/var/log/k3s.log 2>&1
+"#
+
+/// Addresses, a route that sends every other address out of `dummy0`, and rules that turn what would
+/// leave by it back to the forwarder. kube-proxy puts its own rules before these, so a service is
+/// reached first; from a pod, only what isn't the node, a pod or a service (10.42.0.0/15) goes to the
+/// Mac, so a service without pods refuses at once.
+const NETWORK: str = r#"
+ip link set lo up
+[ -e /sys/class/net/dummy0 ] || ip link add dummy0 type dummy
+ip addr add 10.0.2.1/32 dev dummy0
+ip -6 addr add fd00:2::1/128 dev dummy0
+ip link set dummy0 up
+ip route add default dev dummy0 src 10.0.2.1
+ip -6 route add default dev dummy0 src fd00:2::1
+for p in udp tcp; do
+    iptables -t nat -A OUTPUT -o dummy0 -p $p --dport 53 -j DNAT --to-destination 10.0.2.1:53
+    ip6tables -t nat -A OUTPUT -o dummy0 -p $p --dport 53 -j DNAT --to-destination [fd00:2::1]:53
+done
+iptables -t nat -A OUTPUT -o dummy0 ! -d 10.42.0.0/15 -p tcp -j DNAT --to-destination 10.0.2.1:3128
+ip6tables -t nat -A OUTPUT -o dummy0 -p tcp -j DNAT --to-destination [fd00:2::1]:3128
+for p in udp tcp; do
+    iptables -t nat -A PREROUTING -s 10.42.0.0/16 ! -d 10.42.0.0/15 -p $p --dport 53 -m addrtype ! --dst-type LOCAL -j DNAT --to-destination 10.0.2.1:53
+done
+iptables -t nat -A PREROUTING -s 10.42.0.0/16 ! -d 10.42.0.0/15 -p tcp -m addrtype ! --dst-type LOCAL -j DNAT --to-destination 10.0.2.1:3128
+iptables -A OUTPUT -o dummy0 -p udp -j REJECT
+iptables -A FORWARD -o dummy0 -j REJECT
+"#
+
+/// K3s, its containers and what they started have had their time: everything must be on the disk
+/// before the power goes.
+const UNMOUNT: str = r#"
+sync
+mount -o remount,ro /data 2>/dev/null || echo "the disk is still busy"
+sync
+"#
+
+struct Failed { why: str }
+
+fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("pulo_node: $line") }
+
+fn environment() -> Vec<str> { [PATH, "HOME=/root", "KUBECONFIG=/etc/rancher/k3s/k3s.yaml"] }
+
+/// Starts a shell script and returns its process.
+fn start_shell(script: str) -> i32 needs { pulo_job.Lx, std.mem.Arena } fails { std.os.Errno } {
+    let child = pulo_job.Lx.fork()?
+    if child == 0 {
+        pulo_job.exec(["/bin/sh", "-ec", script.clone()], environment()) catch { _ => {} }
+        pulo_job.Lx.exit_now(127)
+    }
+    child
+}
+
+/// Waits for one process; true when it ended with 0.
+fn ended_well(child: i32) -> bool needs { pulo_job.Lx } fails { std.os.Errno } {
+    let status: Vec<i32> = [1]
+    let _ = pulo_job.Lx.waitpid(child, mut status, 0)?
+    status[0] == 0
+}
+
+fn shell(what: str, script: str) needs { pulo_job.Lx, std.mem.Arena } fails { std.os.Errno, Failed } {
+    if !ended_well(start_shell(script)?)? { fail failed("$what failed") }
+}
+
+/// Makes a folder; one that is there is fine.
+fn make_dir(path: str) needs { pulo_job.Lx, std.mem.Arena } {
+    let c: Option<std.ffi.CStr> = try pulo_job.cstr(path)
+    if c is .Some(c) { let _ = try pulo_job.Lx.mkdir(c, 493) }
+}
+
+fn mount(source: str, target: str, kind: str, flags: u64, data: str) needs { pulo_job.Lx, std.mem.Arena } fails { Failed, std.Malformed } {
+    let k: Option<std.ffi.CStr> = if kind == "" { .None } else { .Some(pulo_job.cstr(kind)?) }
+    let d: Option<std.ffi.CStr> = if data == "" { .None } else { .Some(pulo_job.cstr(data)?) }
+    let from = pulo_job.cstr(source)?
+    let to = pulo_job.cstr(target)?
+    let _ = pulo_job.Lx.mount(from, to, k, flags, d) catch {
+        std.os.Errno { code } => { fail failed("mount $target: errno $code") }
+    }
+}
+
+/// Copies `size` bytes of the file or disk `from` to a new file.
+fn copy_file(from: str, to: str, size: u64, mode: u16) needs { pulo_job.Lx, Nx, std.mem.Arena } fails { std.os.Errno, std.Malformed, Failed } {
+    let source = pulo_job.Lx.open(pulo_job.cstr(from)?, 0, 0)?
+    defer { let _ = pulo_job.Lx.close(source) }
+    let target = Nx.creat(pulo_job.cstr(to)?, mode)?
+    defer { let _ = pulo_job.Lx.close(target) }
+    let part: Vec<u8> = Vec.filled<u8>(1048576, 0)
+    let left = size
+    while left > 0 {
+        let n = pulo_job.Lx.read(source, mut part)?
+        if n <= 0 { fail failed("$from ends early") }
+        let take = std.num.min(n.to_u64(), left)
+        pulo_job.write_all(target, part[0..take])?
+        left -= take
+    }
+}
+
+/// The root is a RAM disk, which containers can't `pivot_root` away from, so move to one they can.
+fn leave_boot_files() needs { pulo_job.Lx, Nx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    make_dir("/newroot")
+    mount("tmpfs", "/newroot", "tmpfs", 0, "mode=755,size=50%")?
+    let size = std.sys.Fs.read("/init")?.len()
+    copy_file("/init", "/newroot/init", size, 493)?
+    for d in ["proc", "sys", "dev", "tmp", "run", "etc", "bin", "root", "data", "var", "var/lib", "var/lib/rancher", "var/lib/kubelet", "var/log", "etc/rancher", "usr", "usr/local", "usr/local/bin"] {
+        make_dir("/newroot/$d")
+    }
+    let _ = pulo_job.Lx.chdir(c"/newroot")?
+    let _ = pulo_job.Lx.mount(c".", c"/", .None, 8192, .None)? // MS_MOVE
+    let _ = pulo_job.Lx.chroot(c".")?
+    let _ = pulo_job.Lx.chdir(c"/")?
+}
+
+/// Writes to a file of the kernel's, which is there and takes the whole text at once.
+fn set(path: str, text: str) needs { pulo_job.Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    let fd = pulo_job.Lx.open(pulo_job.cstr(path)?, 1, 0)? // O_WRONLY
+    defer { let _ = pulo_job.Lx.close(fd) }
+    pulo_job.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+/// Cgroups can only be handed down from a group without processes in it.
+fn hand_down_cgroups() needs { pulo_job.Lx, std.sys.Fs, std.mem.Arena } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    make_dir("/sys/fs/cgroup/init")
+    set("/sys/fs/cgroup/init/cgroup.procs", "1")?
+    let controllers = std.sys.Fs.read_text("/sys/fs/cgroup/cgroup.controllers")?
+    for c in controllers.trim().split(" ") { set("/sys/fs/cgroup/cgroup.subtree_control", "+$c")? }
+}
+
+fn mounts() needs { pulo_job.Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed, Failed } {
+    mount("proc", "/proc", "proc", 0, "")?
+    mount("sysfs", "/sys", "sysfs", 0, "")?
+    mount("devtmpfs", "/dev", "devtmpfs", 0, "")?
+    make_dir("/dev/pts")
+    make_dir("/dev/shm")
+    mount("devpts", "/dev/pts", "devpts", 0, "")?
+    mount("shm", "/dev/shm", "tmpfs", 0, "")?
+    mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, "")?
+    mount("tmpfs", "/run", "tmpfs", 0, "mode=755")?
+    mount("tmpfs", "/tmp", "tmpfs", 0, "")?
+    let _ = pulo_job.Lx.symlink(c"/proc/self/fd", c"/dev/fd")?
+    let _ = pulo_job.Lx.symlink(c"fd/0", c"/dev/stdin")?
+    let _ = pulo_job.Lx.symlink(c"fd/1", c"/dev/stdout")?
+    let _ = pulo_job.Lx.symlink(c"fd/2", c"/dev/stderr")?
+    // kubelet shares the volumes it mounts with the containers.
+    mount("none", "/", "", 16384 + 1048576, "")? // MS_REC | MS_SHARED
+}
+
+fn setup_disk() needs { pulo_job.Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed, Failed } {
+    mount("/dev/vda", DATA, "ext4", 0, "")?
+    for pair in [["rancher", "/var/lib/rancher"], ["kubelet", "/var/lib/kubelet"], ["etc", "/etc/rancher"], ["log", "/var/log"]] {
+        make_dir("$DATA/${pair[0]}")
+        mount("$DATA/${pair[0]}", pair[1], "", 4096, "")? // MS_BIND
+    }
+    make_dir("$DATA/pulo")
+}
+
+fn number(name: str) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(std.os.env(name) catch { _ => "" }) catch { _ => 0u64 }
+}
+
+/// Puts the K3s program and its images on the disk, unless that version is there already.
+fn install() needs { pulo_job.Lx, Nx, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.mem.Arena } fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    let version = std.os.env("pulo_k3s") catch { _ => "" }
+    let marker = "$DATA/pulo/version"
+    let found = if std.sys.Fs.exists(marker)? { std.sys.Fs.read_text(marker)? } else { "" }
+    if found == version { return }
+    say("installing K3s $version")
+    std.sys.Fs.make_dir_all(IMAGES)?
+    copy_file("/dev/vdb", "$DATA/pulo/k3s", number("pulo_k3s_size"), 493)?
+    copy_file("/dev/vdc", "$IMAGES/k3s-airgap-images-arm64.tar.zst", number("pulo_images_size"), 420)?
+    std.sys.write_text("$IMAGES/.cache.json", "{}")?
+    pulo_job.Lx.sync()
+    std.sys.write_text(marker, version)?
+    pulo_job.Lx.sync()
+}
+
+fn prepare(mut at: str)
+    needs { pulo_job.Lx, Nx, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.mem.Arena }
+    fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
+    at = "leave the boot files"
+    leave_boot_files()?
+    at = "mount"
+    mounts()?
+    at = "hand down cgroups"
+    hand_down_cgroups()?
+    let _ = pulo_job.Lx.sethostname(b"pulo")?
+    set_clock(number("pulo_time"))
+    std.sys.write_text("/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 pulo\n::1 localhost\n")?
+    std.sys.write_text("/etc/resolv.conf", "nameserver 10.0.2.1\n")?
+    std.sys.write_text("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n")?
+    set("/proc/sys/fs/inotify/max_user_instances", "1024")?
+    // containerd checks the certificates of where it pulls images from: the Mac's authorities.
+    at = "copy the certificate authorities"
+    std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+    copy_file("/dev/vdd", "/etc/ssl/certs/ca-certificates.crt", number("pulo_ca_size"), 420)?
+    at = "mount the disk"
+    setup_disk()?
+    at = "install K3s"
+    install()?
+    at = "unpack K3s"
+    // Any of its own programs makes K3s unpack the ones it brings, if it hasn't.
+    let child = pulo_job.Lx.fork()?
+    if child == 0 {
+        pulo_job.exec(["/data/pulo/k3s", "ctr", "--version"], environment()) catch { _ => {} }
+        pulo_job.Lx.exit_now(127)
+    }
+    if !ended_well(child)? { fail failed("K3s didn't run") }
+    let _ = pulo_job.Lx.symlink(c"/var/lib/rancher/k3s/data/current/bin/busybox", c"/bin/sh")?
+    let _ = pulo_job.Lx.symlink(c"/data/pulo/k3s", c"/usr/local/bin/k3s")?
+    let _ = pulo_job.Lx.symlink(c"/data/pulo/k3s", c"/usr/local/bin/kubectl")?
+    at = "set up the network"
+    shell("the network", NETWORK)?
+    at = "listen"
+    pulo_job.start_forwarder(false)?
+}
+
+fn set_clock(seconds: u64) needs { pulo_job.Lx } {
+    if seconds > 0 {
+        let _ = try pulo_job.Lx.clock_settime(0, pulo_job.TimeSpec { sec: seconds.to_i64(), nsec: 0 })
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, pulo_job.Lx, Nx } {
+        provide { std.mem.Arena } {
+            let at = "start"
+            let why = ""
+            try { prepare(mut at)? } catch {
+                Failed { why: w } => { why = "$at: $w" }
+                std.os.Errno { code } => { why = "$at: errno $code" }
+                std.Malformed { .. } => { why = "$at: not valid" }
+                std.sys.IoError { kind: _, path } => { why = "$at: could not use $path" }
+            }
+            // The Mac can't see us power off, so a failure is what it is told when it asks.
+            if why != "" { say(why) }
+            try { run(why)? } catch { std.os.Errno { code } => { say("errno $code") } }
+            pulo_job.Lx.sync()
+            let _ = try pulo_job.Lx.reboot(0x4321FEDC) // LINUX_REBOOT_CMD_POWER_OFF
+        }
+    }
+}
