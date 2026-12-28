@@ -46,6 +46,14 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     say("\n${s.title}  ${s.subtitle}\n")?
     if s.message != "" { say("${s.message}\n${s.message_hint}\n")? }
+    if s.home is .Some(h) {
+        say("${h.headline}\n")?
+        for n in h.needs { say("  Needs you: ${n.name}  ${n.detail}\n")? }
+        for w in h.rows { say("  ${w.name}  ${w.project}  ${w.status}  ${w.url}  ${w.cpu} CPU  ${w.memory}\n")? }
+        say("Memory: ${h.memory}\nDisk: ${h.disk}\n")?
+    }
+    for (k, v) in s.settings { say("${k}: $v\n")? }
+    for x in s.usage { say("  ${x.name}  ${x.value}  ${x.cpu} CPU  ${x.memory}  ${x.limit}\n")? }
     for (k, v) in s.facts { say("${k}: $v\n")? }
     items("Apps", s.apps)?
     items("Services", s.services)?
@@ -56,12 +64,13 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         for cell in r { say("$cell  ")? }
         say("\n")?
     }
-    if s.logs_shown { say("Log ${s.log_name}:\n${s.log_text}\n")? }
+    if s.tab == .Logs { say("Log ${s.log_name}:\n${s.log_text}\n")? }
+    if s.details { say("Details are open\n")? }
     let c = s.can
-    let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program"]
-    let flags = [c.create, c.open, c.copy_path, c.copy_url, c.start, c.stop, c.restart, c.reset, c.reset_code, c.remove, c.trust, c.logs, c.stop_program]
+    let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program", "tabs"]
+    let flags = [c.create, c.open, c.copy_path, c.copy_url, c.start, c.stop, c.restart, c.reset, c.reset_code, c.remove, c.trust, c.logs, c.stop_program, c.tabs]
     say("Can:")?
-    for i in 0..13 { if flags[i] { say(" ${names[i]}")? } }
+    for i in 0..14 { if flags[i] { say(" ${names[i]}")? } }
     say("\n")?
 }
 
@@ -75,8 +84,8 @@ fn run_text(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.FsSy
         else if a != "--text" { pick = std.num.parse_i64(a) catch { std.Malformed { .. } | std.Overflow { .. } => -1 } }
     }
     carry_out(mut m, socket, tick(mut m, std.perf.now_ns()))?
-    if logs { carry_out(mut m, socket, asked(mut m, .ShowLogs { shown: true }, std.perf.now_ns()))? }
     if pick >= 0 { carry_out(mut m, socket, asked(mut m, .Pick { row: pick }, std.perf.now_ns()))? }
+    if logs { carry_out(mut m, socket, asked(mut m, .Tab { tab: .Logs }, std.perf.now_ns()))? }
     let until = std.perf.now_ns() + GIVE_UP_NS
     // Until a round asks for nothing new: everything the page needs has been answered.
     while std.perf.now_ns() < until {

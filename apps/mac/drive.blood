@@ -50,6 +50,9 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         "toolbar" => ui.header.press(number(rest)) || ui.brand.press(number(rest))
         "menu" => ui.app.choose_menu(number(rest))
         "press" => ui.form.press(number(rest))
+        "tab" => ui.tabs.press(number(rest))
+        // A click on the words of the row that the button with this id opens.
+        "rowclick" => ui.form.click_row(number(rest))
         "row" => {
             let found = ui.shown.rows.find_index { r => r.title == rest }
             if found is .Some(i) { ui.side.choose(i) }

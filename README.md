@@ -40,15 +40,15 @@ Commands from `pulo.yaml` only run after you've read and approved them with `pul
 
 ## The app
 
-![The Pulo window: agent-1's app, two databases, a program its agent started, and the app's log.](docs/images/app.png)
+![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
 
-One window for every agent. Add a project, approve its commands, make a workspace, open its app, copy a connection string, read its logs, and reset, restart, stop or remove it. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
+One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make a workspace, open its app, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
 
 When something is wrong, it says what, and offers what usually helps:
 
 ![An agent deleted its table. The app's page says so and has a Reset Data button.](docs/images/app-problem.png)
 
-It's made of standard Mac controls and follows your light or dark mode and accent colour, and it only talks to Pulo's daemon: closing or quitting it stops nothing.
+It's dark, works from the keyboard, and only fades if you've turned on Reduce Motion. It only talks to Pulo's daemon: closing or quitting it stops nothing.
 
 ```sh
 tools/build-app.sh       # builds dist/Pulo.app

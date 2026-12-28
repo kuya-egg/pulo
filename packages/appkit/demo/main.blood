@@ -32,6 +32,9 @@ struct Ui {
     form: appkit.Form,
     log: appkit.LogView,
     pick: appkit.Popup,
+    /// The log under its head, which takes the form's place.
+    pane: appkit.View,
+    logs_shown: bool = false,
     form_shown: bool,
 }
 
@@ -66,8 +69,8 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     let header = app.header()
     window.set_header(header.view())
     window.set_sidebar_top(app.brand("Demo", [appkit.Button { id: NEW, symbol: "plus", label: "New Workspace" }], appkit.Button { id: PAGE, title: "Search…", label: "Search" }, "⌘K").view())
-    window.set_bottom(app.drawer("Logs", pick, log, appkit.Button { id: LOGS, symbol: "xmark", label: "Hide Logs" }))
-    let ui = Ui { app, window, side, table, header, form, log, pick, form_shown: true }
+    let pane = app.log_pane("Logs", pick, log)
+    let ui = Ui { app, window, side, table, header, form, log, pick, pane, form_shown: true }
     ui.header.set(heading("Reset Data", true))
     ui.side.set_rows(rows(3, "running").view_of())
     ui.side.select(.Some(1))
@@ -169,9 +172,9 @@ fn react(mut ui: Ui, e: appkit.Event) -> bool needs { appkit.Ui, std.sys.Stdio }
     match e {
         .Command { id } => {
             if id == LOGS {
-                let show = !ui.window.bottom_visible()
-                ui.window.set_bottom_visible(show)
-                ui.app.set_menu_title(LOGS, if show { "Hide Logs" } else { "Show Logs" })
+                ui.logs_shown = !ui.logs_shown
+                ui.window.set_content(if ui.logs_shown { ui.pane } else { ui.form.view() })
+                ui.app.set_menu_title(LOGS, if ui.logs_shown { "Hide Logs" } else { "Show Logs" })
             } else if id == PAGE {
                 ui.form_shown = !ui.form_shown
                 ui.window.set_content(if ui.form_shown { ui.form.view() } else { ui.table.view() })
@@ -338,7 +341,7 @@ fn run_test(mut ui: Ui, shots: str) -> u64 needs { appkit.Ui, Posix, std.sys.Std
     check(!ui.app.choose_menu(OFF), "a disabled menu item does nothing", mut failed)
     check(ui.app.choose_menu(LOGS), "show logs", mut failed)
     if ui.app.next_event(1000) is .Some(e) { let _ = react(mut ui, e) }
-    check(ui.window.bottom_visible(), "logs are shown", mut failed)
+    check(ui.logs_shown, "logs are shown", mut failed)
     ui.pick.choose(2)
     expect(ui, "chosen $PICK_LOG 2", mut failed)
     settle(ui)
@@ -442,7 +445,6 @@ fn capture(ui: Ui, path: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process 
 /// Pictures of every state, as the screen shows them.
 fn take_shots(mut ui: Ui, dir: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process } {
     ui.window.show()
-    ui.window.set_bottom_visible(true)
     ui.window.set_size(960.0, 640.0)
     ui.window.set_content(ui.form.view())
     capture(ui, "$dir/form.png")

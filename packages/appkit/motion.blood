@@ -95,14 +95,18 @@ fn offset(v: Obj) -> f64 needs { Raw } {
     if moving(l, "shift") { seen(l, "transform.translation.y") } else { 0.0 }
 }
 
-/// Draws `v` sliding from `from` points off its place into it.
-fn glide(v: Obj, from: f64, kind: str) needs { Raw } {
-    let l = layer(v)
+/// Draws `v` sliding from `from` points off its place into it, up or down.
+fn glide(v: Obj, from: f64, kind: str) needs { Raw } { slide(layer(v), "transform.translation.y", from, kind) }
+
+/// The same from the side.
+fn glide_across(v: Obj, from: f64, kind: str) needs { Raw } { slide(layer(v), "transform.translation.x", from, kind) }
+
+fn slide(l: Obj, path: str, from: f64, kind: str) needs { Raw } {
     if by_key() {
-        ease(l, "transform.translation.y", "shift", from, 0.0, 0.1, 0.0)
+        ease(l, path, "shift", from, 0.0, 0.1, 0.0)
         note(kind, 0.1, 0.0)
     } else {
-        spring(l, "transform.translation.y", "shift", from, 0.0, 0.25)
+        spring(l, path, "shift", from, 0.0, 0.25)
         note(kind, 0.25, 0.0)
     }
 }

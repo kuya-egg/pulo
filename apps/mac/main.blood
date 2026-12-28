@@ -74,12 +74,17 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
     defer requests.drain_with { move r => client.Request.cancel(move r) }
     let starter: i32 = 0
     let driver = Driver { on: driven, heard: "" }
+    if !driven && ui.app.recall("details") { let _ = asked(mut m, .Details { shown: true }, std.perf.now_ns()) }
     ui.window.show()
     if !driven { ui.app.activate() }
+    // No event is waiting: a test's next command then sees all the last one caused.
+    let settled = true
     while true {
         let _ = still_starting(mut starter)
         // Nobody is looking at a closed window, so nothing is asked for it.
-        let seen = ui.window.visible() || !requests.is_empty_linear()
+        let shown = ui.window.visible()
+        visible(mut m, shown)
+        let seen = shown || !requests.is_empty_linear()
         if seen { act(mut ui, socket, tick(mut m, std.perf.now_ns()), mut sent, mut requests, mut starter) }
         let changed = false
         let i: u64 = 0
@@ -105,10 +110,12 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
         }
         if changed { render(mut ui, screen(m, std.perf.now_ns())) }
         next_sheet(mut ui)
-        if driven && !drive(mut driver, ui)? { break }
+        if driven && settled && !drive(mut driver, ui)? { break }
 
         let wait = if !requests.is_empty_linear() || driven && std.perf.now_ns() >= driver.rest_ns { WAIT_BUSY_MS } else if seen { WAIT_MS } else { WAIT_HIDDEN_MS }
-        let .Some(e) = ui.app.next_event(wait) else { continue }
+        let next = ui.app.next_event(wait)
+        settled = next is .None
+        let .Some(e) = next else { continue }
         if e is .Quit { break }
         if e is .Reopen { ui.window.show() }
         if meant(mut ui, e) is .Some(a) { act(mut ui, socket, asked(mut m, a, std.perf.now_ns()), mut sent, mut requests, mut starter) }

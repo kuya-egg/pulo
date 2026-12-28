@@ -185,14 +185,15 @@ fn fill_buttons(h: Header, row: Obj, buttons: Vec<Button>) needs { Raw } {
     if hung(row, c"more") is .Some(more) { wanted.push(more) }
     for b in buttons {
         let look = if b.primary { "primary" } else if b.minor || b.title.is_empty() { "ghost" } else { "secondary" }
-        let key = ns("${b.id} $look ${b.title} ${b.symbol}")
+        let key = ns("${b.id} $look ${b.title} ${b.symbol} ${b.menu_only}")
         let spoken = if b.label.is_empty() { b.title.clone() } else { b.label.clone() }
         let button = if Cocoa.lookup(made, key) is .Some(v) { v } else {
             let v = new_button(h.me, look)
             label_button(v, b.title, b.symbol, spoken)
             Cocoa.set_tag(v, b.id)
             hang_str(v, c"spoken", spoken)
-            if b.minor { hang_str(v, c"minor", "1") }
+            if b.minor || b.menu_only { hang_str(v, c"minor", "1") }
+            if b.menu_only { hang_str(v, c"only", "1") }
             Cocoa.put(made, v, key)
             v
         }
@@ -260,7 +261,7 @@ fn more_menu(me: Obj, row: Obj) -> Obj needs { Raw } {
     let buttons = Cocoa.arranged(row)
     for i in 0..Cocoa.count(buttons) {
         let button = Cocoa.at(buttons, i)
-        if hung(button, c"minor") is .None { continue }
+        if hung(button, c"minor") is .None || !Cocoa.is_hidden(button) { continue }
         let item = new_menu_item(hung_str(button, c"spoken"), .Some(sel(c"act:")), "")
         Cocoa.set_target(item, .Some(me))
         Cocoa.set_tag(item, Cocoa.tag(button))
@@ -284,16 +285,19 @@ fn fit_header(box: Obj) needs { Raw } {
     }
     let buttons = Cocoa.arranged(row)
     let lesser = false
+    let always = false
     for i in 0..Cocoa.count(buttons) {
         let button = Cocoa.at(buttons, i)
         if same(button, more) { continue }
+        if hung(button, c"only") is .Some(_) { always = true; continue }
         if hung(button, c"minor") is .Some(_) { lesser = true }
         if hung(button, c"wide") is .Some(c) { need = need + Cocoa.constant(c) + 8.0 }
     }
-    let crowded = lesser && need > width - 36.0
+    let crowded = lesser && need > width - (if always { 100.0 } else { 36.0 })
     for i in 0..Cocoa.count(buttons) {
         let button = Cocoa.at(buttons, i)
-        if same(button, more) { Cocoa.set_hidden(button, !crowded) }
+        if same(button, more) { Cocoa.set_hidden(button, !crowded && !always) }
+        else if hung(button, c"only") is .Some(_) { Cocoa.set_hidden(button, true) }
         else if hung(button, c"minor") is .Some(_) { Cocoa.set_hidden(button, crowded) }
     }
 }
@@ -394,10 +398,11 @@ fn put_title(field: Obj, text: str) needs { Raw } {
     Cocoa.set_attributed_value(field, styled(text, font(.Semibold, 22.0), solid(TEXT), -0.4, 0))
 }
 
-/// The drawer: a head with a name, the pop-up that picks and a button that closes, over the text.
-pub fn App.drawer(a: App, title: str, pick: Popup, body: LogView, close: Button) -> View needs { Ui } {
+/// A log on its darker ground, under a head with a name and the pop-up that picks.
+pub fn App.log_pane(_a: App, title: str, pick: Popup, body: LogView) -> View needs { Ui } {
     objc.with_autorelease_pool() {
         let box = keep(plain_view())
+        surface(box, solid(DRAWER), 0.0)
         let row = row_of(8.0)
         Cocoa.add_subview(box, row)
         pin(Cocoa.leading(row), Cocoa.leading(box), 16.0)
@@ -409,10 +414,6 @@ pub fn App.drawer(a: App, title: str, pick: Popup, body: LogView, close: Button)
         Cocoa.set_resistance(pick.button, 260.0, 0)
         Cocoa.add_arranged(row, pick.button)
         Cocoa.add_arranged(row, slack())
-        let button = new_button(a.me, "ghost")
-        label_button(button, close.title, close.symbol, close.label)
-        Cocoa.set_tag(button, close.id)
-        Cocoa.add_arranged(row, button)
         let line = hairline(false)
         Cocoa.add_subview(box, line)
         span(line, box)
@@ -424,4 +425,83 @@ pub fn App.drawer(a: App, title: str, pick: Popup, body: LogView, close: Button)
         pin(Cocoa.bottom(body.scroll), Cocoa.bottom(box), 0.0)
         View { o: box }
     }
+}
+
+/// Content that comes in, as a new page's parts do.
+pub fn View.turn(v: View) needs { Ui } {
+    objc.with_autorelease_pool() { enter(v.o, 0.0) }
+}
+
+const TABS: f64 = 36.0
+
+/// A row of page names under the header, with a line under the one that shows.
+@derive(Copy)
+pub struct Tabs {
+    priv box: Obj,
+}
+
+pub fn App.tabs(a: App, tabs: [Button]) -> Tabs needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let row = row_of(4.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 20.0)
+        pin(Cocoa.center_y(row), Cocoa.center_y(box), 0.0)
+        pin_size(Cocoa.height(row), BUTTON)
+        for b in tabs {
+            let button = new_button(a.me, "tab")
+            label_button(button, b.title, "", if b.label.is_empty() { b.title.clone() } else { b.label.clone() })
+            Cocoa.set_tag(button, b.id)
+            Cocoa.add_arranged(row, button)
+        }
+        let under = hairline(false)
+        Cocoa.add_subview(box, under)
+        span(under, box)
+        pin(Cocoa.bottom(under), Cocoa.bottom(box), 0.0)
+        let mark = plain_view()
+        surface(mark, solid(TEXT), 1.0)
+        Cocoa.add_subview(box, mark)
+        hang(box, c"mark", mark)
+        hang(box, c"row", row)
+        Tabs { box }
+    }
+}
+
+pub fn Tabs.view(t: Tabs) -> View { View { o: t.box } }
+
+/// Shows the tab with this id as the one that is open; the line glides to it.
+pub fn Tabs.set(t: Tabs, id: i64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(row) = hung(t.box, c"row") else { return }
+        let .Some(mark) = hung(t.box, c"mark") else { return }
+        Cocoa.layout_now(t.box)
+        let buttons = Cocoa.arranged(row)
+        for i in 0..Cocoa.count(buttons) {
+            let button = Cocoa.at(buttons, i)
+            let on = Cocoa.tag(button) == id
+            if (hung_str(button, c"picked") == "1") != on {
+                hang_str(button, c"picked", if on { "1" } else { "" })
+                paint(button, false)
+                let title = hung_str(button, c"title")
+                Cocoa.set_accessibility(button, ns(if on { "$title, selected" } else { title }))
+            }
+            if !on { continue }
+            let at = Cocoa.convert_to(button, objc.CgPoint.new(0.0, 0.0), .Some(t.box))
+            let wide = Cocoa.bounds(button).size.width
+            let before = Cocoa.layer_frame(mark).origin.x
+            let was = Cocoa.layer_frame(mark).size.width > 0.0
+            let x = at.x + 8.0
+            Cocoa.set_frame(mark, objc.CgRect.new(x, 0.0, if wide > 16.0 { wide - 16.0 } else { 0.0 }, 2.0))
+            if was && before != x && !reduced() {
+                let l = layer(mark)
+                let drawn = if moving(l, "shift") { seen(l, "transform.translation.x") } else { 0.0 }
+                glide_across(mark, before + drawn - x, "tab")
+            }
+        }
+    }
+}
+
+/// The same as clicking the tab. For tests.
+pub fn Tabs.press(t: Tabs, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { press(t.box, id) }
 }

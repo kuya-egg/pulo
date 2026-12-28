@@ -474,9 +474,22 @@ pub extern service Cocoa {
     @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:") fn mouse_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, number: i64, clicks: i64, pressure: f32) -> Obj
 
     @c_symbol("appkit_press") fn press_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_row_entered") fn row_entered_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_row_exited") fn row_exited_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_row_up") fn row_up_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_row_hit") fn row_hit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgPoint) -> Option<Obj>>
+    @c_symbol("appkit_moved") fn moved_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_left") fn left_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+
+    // What the app remembers between launches.
+    @objc_class("NSUserDefaults") fn defaults_class() -> objc.ObjcClass
+    @objc("standardUserDefaults") fn defaults(c: objc.ObjcClass) -> Obj
+    @objc("boolForKey:") fn default_on(d: Obj, key: Obj) -> bool
+    @objc("setBool:forKey:") fn set_default(d: Obj, value: bool, key: Obj)
+
     @c_symbol("appkit_fit") fn fit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> ()>
     @c_symbol("appkit_resized") fn resized_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
-    @c_symbol("appkit_hit") fn hit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgPoint) -> Option<Obj>>
+    @c_symbol("appkit_hit") fn hit_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, move objc.CgPoint) -> Option<Obj>>
 
     @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(menu: Obj, item: Option<Obj>, move at: objc.CgPoint, v: Obj) -> bool
     @c_symbol("appkit_more") fn more_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>

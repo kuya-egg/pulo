@@ -20,7 +20,8 @@ SHOTS = os.path.abspath(sys.argv[2]) if sys.argv[1:2] == ["--shots"] else None
 W.ENV.update(PULO_FIRST_PORT="45000")
 # As in apps/mac/view.blood.
 NEW, ADD, COPY_PATH, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TRUST, START_STOP, SIDEBAR, PALETTE = 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18
-OPEN_APP, COPY_SERVICE, STOP_PROGRAM = 1000, 3000, 5000
+SETTINGS, HOME, TAB_OVERVIEW, TAB_LOGS, TAB_STATS, DETAILS = 19, 20, 21, 22, 23, 24
+OPEN_APP, COPY_SERVICE, STOP_PROGRAM, ROW_GO = 1000, 3000, 5000, 7000
 
 
 class App:
@@ -142,15 +143,20 @@ def motion_story(app):
     time.sleep(0.4)
 
     app.motions()
-    app.do("click %d" % LOGS)  # a real press and release, over the see-through title bar
+    app.do("click %d" % TAB_LOGS)  # a real press and release
     app.see("Log web:")
     said = app.motions()
-    assert {"press", "release", "drawer"} <= {k for k, _, _ in said}, said
-    assert ("drawer", 250, 0) in said, said
+    assert {"press", "release", "tab"} <= {k for k, _, _ in said}, said
+    assert ("tab", 250, 0) in said, said
     time.sleep(0.6)
-    app.do("key command-l")
+    app.do("menu %d" % TAB_OVERVIEW)
     app.see(without=["Log web"])
-    assert ("drawer", 100, 0) in app.motions(), "⌘L must be quick"
+    time.sleep(0.4)
+    app.motions()
+    app.do("key command-l")
+    app.see("Log web:")
+    assert ("tab", 100, 0) in app.motions(), "⌘L must be quick"
+    app.do("menu %d" % TAB_OVERVIEW)
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     assert ("dialog-in", 160, 0) in app.motions()
@@ -217,12 +223,12 @@ def palette_story(app):
     app.see("Search: re", without=[first])
     app.do("key up")
     app.see(first)
-    app.do("search show logs")
-    app.see("* Show Logs")
+    app.do("search logs")
+    app.see("* Logs")
     app.do("result 0")
     app.see(closed, "Log web:")
     app.do("menu %d" % PALETTE)
-    app.do("search hide logs")
+    app.do("search overview")
     app.do("key return")
     app.see(closed, without=["Log web"])
 
@@ -272,7 +278,7 @@ def story():
     began = time.time()
     app.motions()
     app.do("answer 0")
-    app.see("Creating", "Copy the code", ">1   agent-1")
+    app.see("Creating", "Copy the code", ">2   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
@@ -295,7 +301,7 @@ def story():
     assert address in url and url not in app.tell("screen"), "the password must not be on the screen"
     assert W.psql(url, "select count(*) from notes").strip() == "220000"
 
-    app.do("toolbar %d" % LOGS)
+    app.do("tab %d" % TAB_LOGS)
     app.see("Log web:\n", "listening on port")
     assert "listening on port" in app.tell("logtext")
     W.pulo("run", "agent-1", "--", "echo", "hello from an agent")
@@ -309,8 +315,12 @@ def story():
     app.cannot("toolbar %d" % OPEN_APP)
     app.do("log 3")
     app.see("Log run-", "\nhello from an agent")
-    app.do("menu %d" % LOGS)
+    app.do("tab %d" % TAB_OVERVIEW)
     app.see(without=["Log web", "Log run-"])
+    app.do("press %d" % DETAILS)
+    app.see("Details are open")
+    app.do("press %d" % DETAILS)
+    app.see(without=["Details are open"])
 
     palette_story(app)
     motion_story(app)
@@ -353,6 +363,32 @@ def story():
     app.see("notes · Ready")
     W.say("reset, restart, stop and start work")
 
+    app.do("menu %d" % HOME)
+    app.see("Home  ", "Everything is running.")
+    app.shot("home")
+    app.do("rowclick %d" % ROW_GO)  # the pointer on the row's words
+    app.see("agent-1  notes · Ready")
+    app.do("menu %d" % HOME)
+    app.see("Everything is running.")
+    app.do("press %d" % ROW_GO)  # its Open button
+    app.see("agent-1  notes · Ready")
+    W.say("Home says how everything is and a row opens its workspace")
+
+    # What the daemon measures: a rate after two looks, and the limit it keeps.
+    app.do("menu %d" % HOME)
+    app.see("% CPU", " MB", " allowed")
+    app.shot("home-measured")
+    app.do("row agent-1")
+    app.do("tab %d" % TAB_STATS)
+    app.see("  web  app  ", "  db  service  ", "% CPU")
+    app.shot("stats")
+    app.do("menu %d" % SETTINGS)
+    app.see("Memory for all workspaces: ", " GB", "Stop idle workspaces after: ")
+    app.shot("settings")
+    app.do("row agent-1")
+    app.see("agent-1  notes · Ready")
+    W.say("Home, Stats and Settings show what the daemon measures and keeps")
+
     app.do("menu %d" % NEW)
     app.do("type 1 agent-1")
     app.do("answer 0")
@@ -364,9 +400,9 @@ def story():
     app.do("size 700 460")
     app.do("row agent-1")
     app.shot("small")
-    app.do("toolbar %d" % LOGS)  # behind More at this width
+    app.do("tab %d" % TAB_LOGS)
     app.see("Log web:")
-    app.do("toolbar %d" % LOGS)
+    app.do("tab %d" % TAB_OVERVIEW)
     app.see(without=["Log web"])
     app.do("size 960 640")
     app.do("row This Mac")
@@ -379,6 +415,10 @@ def story():
     app.see("Sheet: Remove agent-1?")
     app.shot("remove")
     app.do("key return")  # removing is never what Return does
+    app.see("Sheet: Remove agent-1?")
+    app.do("click 1")  # the pointer on Cancel
+    app.see("Sheet: \n", "notes · Ready")
+    app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     app.do("key escape")
     app.see("Sheet: \n", "notes · Ready")
@@ -418,12 +458,14 @@ def story():
     assert app.p.wait(5) == 0 and W.NOTES in W.get(port)[1], "quitting the app must not stop workspaces"
 
     app = App()
+    app.see("Everything is running.")
+    app.do("row agent-1")
     app.see("notes · Ready")
     app.do("menu %d" % REMOVE)
     app.see("Sheet: Remove agent-1?")
     app.motions()
     app.do("answer 0")
-    app.see("No workspaces in notes yet.", ">0 notes")
+    app.see("No workspaces in notes yet.", ">1 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")

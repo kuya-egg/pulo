@@ -15,7 +15,7 @@ fn named(names: Vec<str>) -> Vec<Entry> {
 test "the palette finds letters in order and puts the likeliest first" {
     let all = named(["Restart…", "Show in Finder", "Stop", "Start", "Reset Data", "Reset Data and Code…", "agent-1"])
     assert titles(search(all, "")) == titles(all)
-    assert titles(search(all, "sto"))[0] == "Stop"
+    assert titles(search(all, "sto")) == ["Stop"]
     assert titles(search(all, "star"))[0] == "Start"
     assert titles(search(all, "rd"))[0] == "Reset Data"
     assert titles(search(all, "reset code")) == ["Reset Data and Code…"]
@@ -33,10 +33,10 @@ test "the palette offers what the menus would let one do" {
     let s = blank(.Up)
     s.rows = [Row { page: .Project { id: 1 }, title: "notes", detail: "", symbol: "folder", header: true }, Row { page: .Workspace { id: 2 }, title: "agent-1", detail: "Ready", symbol: "checkmark.circle.fill", header: false, status: "ready" }]
     s.apps = [Item { name: "web", value: "http://localhost:1", status: "ready", note: "" }]
-    s.can = Can { create: true, stop: true, logs: true }
+    s.can = Can { create: true, stop: true, logs: true, tabs: true }
     let found = entries(s, true)
     let names = titles(found)
-    assert names.contains("Stop") && names.contains("Show Logs") && names.contains("New Workspace…") && names.contains("Open web")
+    assert names.contains("Stop") && names.contains("Logs") && names.contains("New Workspace…") && names.contains("Open web")
     assert !names.contains("Start") && !names.contains("Remove…") && !names.contains("Restart web")
     assert (found.any { e => e.title == "agent-1" && e.detail == "notes" && e.page == (Page.Workspace { id: 2 }) })
     for e in found {

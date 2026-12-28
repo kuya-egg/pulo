@@ -22,6 +22,8 @@ const LINE: f64 = 0.08
 const LINE_STRONG: f64 = 0.14
 /// The selected row.
 const PICKED: f64 = 0.07
+/// A row under the pointer.
+const HOVER: f64 = 0.04
 
 @derive(Copy, Eq) enum Font { Regular, Medium, Semibold, Mono }
 
@@ -246,14 +248,21 @@ fn paint(button: Obj, over: bool) needs { Raw } {
         "primary" => (solid(if hot { 0xDCDDE0 } else { TEXT }), color(WHITE, 0.0), solid(WINDOW))
         "danger" => (color(BAD, if hot { 0.14 } else { 0.0 }), color(BAD, if hot { 0.6 } else { 0.35 }), solid(BAD))
         "secondary" => (color(WHITE, if hot { 0.06 } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { LINE }), solid(TEXT))
+        // A tab: its words are bright while its page shows; the line under it says so too.
+        "tab" => (color(WHITE, 0.0), color(WHITE, 0.0), solid(if hot || hung_str(button, c"picked") == "1" { TEXT } else { SECONDARY }))
         _ => (color(WHITE, if hot { PICKED } else { 0.0 }), color(WHITE, if hot { LINE_STRONG } else { 0.0 }), solid(if hot { TEXT } else { SECONDARY }))
+    }
+    // What can't be pressed is grey but still readable, in the shape it has.
+    if !on {
+        ink = solid(FAINT)
+        back = if look == "primary" { color(WHITE, LINE) } else { color(WHITE, 0.0) }
+        line = color(WHITE, if look == "ghost" { 0.0 } else { LINE })
     }
     surface(button, back, 6.0)
     edge(button, line)
     let title = hung_str(button, c"title")
     if title.is_empty() { Cocoa.set_tint(button, .Some(ink)) }
     else { Cocoa.set_attributed_title(button, styled(title, font(.Medium, 12.0), ink, 0.0, 1)) }
-    Cocoa.set_alpha(button, if on { 1.0 } else { 0.35 })
 }
 
 fn enable(button: Obj, on: bool) needs { Raw } {

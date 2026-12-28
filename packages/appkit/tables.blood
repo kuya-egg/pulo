@@ -60,6 +60,14 @@ fn new_table(a: App, id: i64) -> Obj needs { Raw } {
     Cocoa.set_window_color(table, color(WHITE, 0.0))
     Cocoa.set_focus_ring(table, 1)
     hang(table, c"me", a.me)
+    let hover = plain_view()
+    surface(hover, color(WHITE, HOVER), 6.0)
+    Cocoa.set_hidden(hover, true)
+    Cocoa.add_subview_below(table, hover, -1, .None)
+    hang(table, c"hover", hover)
+    // Moved and left, while the app is in front, over whatever part of the table shows.
+    let area = auto(Cocoa.init_tracking(Cocoa.alloc(Cocoa.tracking_class()), zero_rect(), 0x243, table, .None))
+    Cocoa.add_tracking(table, area)
     table
 }
 
@@ -146,6 +154,23 @@ fn mark_row(table: Obj, live: bool) needs { Raw } {
         fade(mark, 0.0, 1.0, 0.1, 0.0, "select")
     }
     else { glide(mark, before + offset(mark) - y, "select") }
+}
+
+/// Lights the row under `at`, unless it is the selected one, a header or the room above the
+/// bottom row.
+fn hover_row(table: Obj, move at: objc.CgPoint) needs { Raw } {
+    let .Some(mark) = hung(table, c"hover") else { return }
+    let y = at.y
+    let row = Cocoa.row_at(table, at)
+    if row < 0 || is_header(table, row) || Cocoa.row_selected(table, row) { Cocoa.set_hidden(mark, true); return }
+    let area = Cocoa.row_rect(table, row)
+    let plain = hung(table, c"columns") is .None
+    let high = if plain { row_high(table) } else { area.size.height }
+    let top = area.origin.y + area.size.height - high
+    if y < top { Cocoa.set_hidden(mark, true); return }
+    let wide = if area.size.width > 16.0 { area.size.width - 16.0 } else { 0.0 }
+    Cocoa.set_frame(mark, objc.CgRect.new(8.0, top, wide, high))
+    Cocoa.set_hidden(mark, false)
 }
 
 /// Where the words of a row are.

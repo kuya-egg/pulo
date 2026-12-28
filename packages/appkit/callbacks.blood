@@ -20,13 +20,13 @@ fn class_or(name: std.ffi.CStr, plain: objc.ObjcClass) -> objc.ObjcClass needs {
 
 fn button_class_of_ours() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitButton", Cocoa.button_class()) }
 fn drag_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitDrag", Cocoa.view_class()) }
-fn grip_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitGrip", Cocoa.view_class()) }
 fn shade_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitShade", Cocoa.view_class()) }
 fn columns_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitColumns", Cocoa.header_class()) }
 fn row_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitRow", Cocoa.row_view_class()) }
 fn scroller_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitScroller", Cocoa.plain_scroller_class()) }
 
 fn fit_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitFit", Cocoa.view_class()) }
+fn hover_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitHover", Cocoa.view_class()) }
 
 /// Runs the parent class's own `selector` on `me`, for the few methods that only add to it.
 fn call_super(me: Obj, parent: str, selector: std.ffi.CStr, argument: u64) needs { Raw } {
@@ -67,6 +67,8 @@ fn register() needs { Raw } {
     if Cocoa.new_class(Cocoa.table_class(), c"AppKitTable", 0) is .Some(c) {
         method(c, c"copy:", Cocoa.copy_callback(), c"v@:@")
         method(c, c"menuForEvent:", Cocoa.menu_callback(), c"@@:@")
+        method(c, c"mouseMoved:", Cocoa.moved_callback(), c"v@:@")
+        method(c, c"mouseExited:", Cocoa.left_callback(), c"v@:@")
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.button_class(), c"AppKitButton", 0) is .Some(c) {
@@ -79,10 +81,13 @@ fn register() needs { Raw } {
         method(c, c"mouseDown:", Cocoa.drag_callback(), c"v@:@")
         Cocoa.register_class(c)
     }
-    if Cocoa.new_class(Cocoa.view_class(), c"AppKitGrip", 0) is .Some(c) {
-        method(c, c"mouseDown:", Cocoa.ignore_callback(), c"v@:@")
-        method(c, c"mouseDragged:", Cocoa.resize_callback(), c"v@:@")
-        method(c, c"resetCursorRects", Cocoa.cursor_callback(), c"v@:")
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitHover", 0) is .Some(c) {
+        method(c, c"mouseEntered:", Cocoa.row_entered_callback(), c"v@:@")
+        method(c, c"mouseExited:", Cocoa.row_exited_callback(), c"v@:@")
+        method(c, c"mouseUp:", Cocoa.row_up_callback(), c"v@:@")
+        method(c, c"hitTest:", Cocoa.row_hit_callback(), c"@@:{CGPoint=dd}")
+        // As a button does: the click that brings the window forward counts too.
+        method(c, c"acceptsFirstMouse:", Cocoa.flipped_callback(), c"B@:@")
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.view_class(), c"AppKitShade", 0) is .Some(c) {
@@ -327,7 +332,7 @@ fn register() needs { Raw } {
 }
 
 /// A dialog on its way out lets the pointer through to what is behind it.
-@c_fn("appkit_hit") pub fn on_hit(shade: Obj, _cmd: objc.ObjcSel, at: objc.CgPoint) -> Option<Obj> {
+@c_fn("appkit_hit") pub fn on_hit(shade: Obj, _cmd: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> {
     provide { Cocoa, objc.Runtime } {
         if hung(shade, c"gone") is .Some(_) { return .None }
         let receiver: Vec<u64> = [shade.raw, Cocoa.class_named(ns("NSView")).raw]
@@ -343,12 +348,45 @@ fn register() needs { Raw } {
     }
 }
 
-@c_fn("appkit_resize") pub fn on_resize(grip: Obj, _cmd: objc.ObjcSel, event: Obj) {
-    provide { Cocoa, objc.Runtime } { resize_drawer(grip, Cocoa.delta_y(event)) }
+@c_fn("appkit_row_entered") pub fn on_row_entered(row: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } { surface(row, color(WHITE, HOVER), 8.0) }
 }
 
-@c_fn("appkit_cursor") pub fn on_cursor(grip: Obj, _cmd: objc.ObjcSel) {
-    provide { Cocoa, objc.Runtime } { Cocoa.add_cursor(grip, Cocoa.bounds(grip), Cocoa.resize_cursor(Cocoa.cursor_class())) }
+@c_fn("appkit_row_exited") pub fn on_row_exited(row: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } { surface(row, color(WHITE, 0.0), 8.0) }
+}
+
+/// `move`: a point comes by value, and without it is read as a pointer.
+/// On a row that opens, a click on its words is a click on the row; its buttons stay buttons.
+@c_fn("appkit_row_hit") pub fn on_row_hit(row: Obj, _cmd: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        let receiver: Vec<u64> = [row.raw, Cocoa.class_named(ns("NSView")).raw]
+        let found = Cocoa.send_super_at(receiver, sel(c"hitTest:"), objc.CgPoint.new(at.x, at.y))
+        if number(hung_str(row, c"opens")) <= 0 { return found }
+        if found is .Some(v) && !Cocoa.is_a(v, Cocoa.button_class()) { return .Some(row) }
+        found
+    }
+}
+
+/// The button let go on a row: as a press of the button that opens what the row is about.
+@c_fn("appkit_row_up") pub fn on_row_up(row: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let at = Cocoa.convert_point(row, Cocoa.event_location(event), .None)
+        let size = Cocoa.bounds(row).size
+        let id = number(hung_str(row, c"opens"))
+        if id <= 0 || at.x < 0.0 || at.y < 0.0 || at.x > size.width || at.y > size.height { return }
+        if Cocoa.view_with_tag(row, id) is .Some(button) && Cocoa.is_enabled(button) { Cocoa.perform_click(button, .None) }
+    }
+}
+
+@c_fn("appkit_moved") pub fn on_moved(table: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        hover_row(table, Cocoa.convert_point(table, Cocoa.event_location(event), .None))
+    }
+}
+
+@c_fn("appkit_left") pub fn on_left(table: Obj, _cmd: objc.ObjcSel, _event: Obj) {
+    provide { Cocoa, objc.Runtime } { if hung(table, c"hover") is .Some(v) { Cocoa.set_hidden(v, true) } }
 }
 
 @c_fn("appkit_ignore") pub fn on_ignore(_view: Obj, _cmd: objc.ObjcSel, _event: Obj) {}

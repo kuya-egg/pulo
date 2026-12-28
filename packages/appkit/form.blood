@@ -15,6 +15,8 @@ pub struct Button {
     primary: bool = false,
     /// One of the header's lesser ones: in the More menu when there is no room for its words.
     minor: bool = false,
+    /// In the header's More menu only.
+    menu_only: bool = false,
 }
 
 /// What a symbol's colour says; `Bright` is for what is working. Never the only sign: the symbol
@@ -38,7 +40,43 @@ pub struct Line {
     mono_detail: bool = false,
     /// The detail stands beside the title, at a column of its own, where there is room.
     inline: bool = false,
+    /// Short numbers at the end, one under the other in a column of their own.
+    figures: Vec<str> = [],
     buttons: Vec<Button> = [],
+    /// The id of the button that a click anywhere on the row presses.
+    opens: i64 = 0,
+}
+
+/// A column of a row of columns.
+pub struct Cell {
+    text: str,
+    detail: str = "",
+    width: f64,
+    /// An address: monospaced, and the first to give way.
+    mono: bool = false,
+    /// A number that stays whole while the other columns give way.
+    keeps: bool = false,
+}
+
+/// A symbol, columns that line up from one row to the next, then buttons at the far end.
+pub struct Listing {
+    symbol: str = "",
+    tint: Tint = .Plain,
+    spoken: str = "",
+    cells: Vec<Cell>,
+    buttons: Vec<Button> = [],
+    /// As a `Line`'s.
+    opens: i64 = 0,
+}
+
+/// A bar that says how much of something is taken, with words around it.
+pub struct Meter {
+    label: str,
+    value: str,
+    /// How full, in thousandths; -1 when unknown, which draws no filling.
+    part: i64,
+    detail: str,
+    button: Button,
 }
 
 pub const BUSY: str = "(busy)"
@@ -70,6 +108,10 @@ pub enum FormItem {
     Card(Vec<FormItem>),
     /// A page with nothing on it yet: a symbol, a title, a text and buttons, centred.
     Empty(Line),
+    Cells(Listing),
+    Meter(Meter),
+    /// A quiet button that opens or closes what follows it.
+    Toggle { id: i64, title: str, open: bool },
 }
 
 @derive(Copy)
@@ -237,6 +279,15 @@ fn move_changes(stack: Obj, items: [FormItem], live: bool, settled: bool) needs 
 fn move_change(row: Obj, item: FormItem, was: Obj, now: Obj, settled: bool, mut finished: bool) needs { Raw } {
     let .Some(parts) = hung(row, c"parts") else { return }
     match item {
+        .Cells(x) => {
+            if x.spoken.is_empty() || x.cells.is_empty() { return }
+            let (key, state) = ("cells ${x.cells[0].text} ${x.opens}", "${x.symbol} ${x.spoken}")
+            Cocoa.put(now, ns(state), ns(key))
+            let before = entry(was, key)
+            if before.is_empty() || before == state { return }
+            crossfade(row, 0.15, "status")
+            pulse(Cocoa.at(parts, 0))
+        }
         .Row(line) => {
             if line.spoken.is_empty() { return }
             let (key, state) = ("line ${line.title}", "${line.symbol} ${line.spoken}")
@@ -300,6 +351,15 @@ fn shape_of(item: FormItem) -> str needs { Raw } {
             s
         }
         .Step(_) => "s",
+        .Cells(x) => {
+            let s = if x.symbol == BUSY { "c*" } else { "c!" }
+            for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono}") }
+            for b in x.buttons { s.push(style_of(b)) }
+            if x.opens != 0 { s.push("o") }
+            s
+        }
+        .Meter(_) => "m",
+        .Toggle { .. } => "g",
         .Row(line) => line_shape("r", line),
         .Empty(line) => line_shape("e", line),
         .Card(rows) => {
@@ -318,6 +378,8 @@ fn line_shape(kind: str, line: Line) -> str needs { Raw } {
     if !line.trailing.is_empty() || !line.spoken.is_empty() { s.push("t") }
     if line.inline { s.push("i") }
     if line.strong { s.push("s") }
+    if line.opens != 0 { s.push("o") }
+    for _ in line.figures { s.push("f") }
     if line.mono_title { s.push("m") }
     if line.mono_detail { s.push("n") }
     for b in line.buttons {
@@ -346,7 +408,10 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
         }
         .Pair { mono, buttons, .. } => pair_row(me, parts, mono, buttons),
         .Step(_) => step_row(parts),
-        .Row(line) => line_row(me, parts, line),
+        .Row(line) => hovered(line_row(me, parts, line)),
+        .Cells(x) => hovered(cells_row(me, parts, x)),
+        .Meter(_) => meter_row(me, parts),
+        .Toggle { .. } => toggle_row(me, parts),
         .Card(rows) => card(me, parts, rows),
         .Empty(line) => empty_page(me, parts, line),
     }
@@ -400,7 +465,8 @@ fn card(me: Obj, parts: Obj, rows: Vec<FormItem>) -> Obj needs { Raw } {
         }
         let row = build(me, rows[i])
         if !steps {
-            Cocoa.set_insets(row, objc.CgRect.new(6.0, 16.0, 6.0, 10.0))
+            // A row that lights under the pointer keeps its words in a stack inside.
+            Cocoa.set_insets(hung(row, c"inner") ?? row, objc.CgRect.new(6.0, 16.0, 6.0, 10.0))
             let high = Cocoa.at_least_fixed(Cocoa.height(row), 43.0)
             Cocoa.set_active(high, true)
         }
@@ -450,7 +516,24 @@ fn update(row: Obj, item: FormItem) needs { Raw } {
             for i in 0..buttons.len() { dress_button(Cocoa.at(parts, 2 + i), buttons[i], name) }
         }
         .Step(step) => fill_step(parts, step),
-        .Row(line) => fill_line(parts, line),
+        .Row(line) => {
+            fill_line(parts, line)
+            opens(row, line.opens)
+        }
+        .Cells(x) => {
+            fill_cells(parts, x)
+            opens(row, x.opens)
+        }
+        .Meter(x) => fill_meter(parts, x),
+        .Toggle { id, title, open } => {
+            let button = Cocoa.at(parts, 0)
+            dress_button(button, Button { id: id, title: title.clone() }, "")
+            Cocoa.set_accessibility(button, ns(title))
+            if symbol(if open { "chevron.down" } else { "chevron.right" }, "") is .Some(image) { Cocoa.set_image(button, .Some(image)) }
+            Cocoa.set_image_position(button, 2)
+            Cocoa.set_tint(button, .Some(solid(SECONDARY)))
+            if hung(button, c"wide") is .Some(c) { Cocoa.set_constant(c, Cocoa.intrinsic(button).width + 16.0) }
+        }
         .Empty(line) => fill_line(parts, line),
         .Card(rows) => { for i in 0..rows.len() { update(Cocoa.at(parts, i), rows[i]) } }
     }
@@ -475,6 +558,10 @@ fn fill_line(parts: Obj, line: Line) needs { Raw } {
     }
     if !line.trailing.is_empty() || !line.spoken.is_empty() {
         show_text(Cocoa.at(parts, next), line.trailing)
+        next += 1
+    }
+    for figure in line.figures {
+        put_text(Cocoa.at(parts, next), figure)
         next += 1
     }
     for b in line.buttons {
@@ -514,14 +601,26 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
                 add(mut s, "s $mark ${x.first} ${x.last} ${x.after}"); add(mut s, x.name); add(mut s, x.detail); add(mut s, x.took)
             }
             .Row(line) => { add(mut s, "r"); sign_line(mut s, line) }
+            .Cells(x) => {
+                let shade: u64 = tint_number(x.tint)
+                add(mut s, "c $shade ${x.opens} ${x.symbol}"); add(mut s, x.spoken)
+                for c in x.cells { add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono}") }
+                for b in x.buttons { add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label) }
+            }
+            .Meter(x) => { add(mut s, "m ${x.part}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.detail); add(mut s, x.button.title) }
+            .Toggle { id, title, open } => { add(mut s, "g $id $open"); add(mut s, title) }
             .Empty(line) => { add(mut s, "e"); sign_line(mut s, line) }
             .Card(rows) => { add(mut s, "["); sign(mut s, rows.view_of()); add(mut s, "]") }
         }
     }
 }
 
+fn tint_number(t: Tint) -> u64 { match t { .Plain => 0, .Bright => 1, .Good => 2, .Warning => 3, .Bad => 4, .Quiet => 5 } }
+
 fn sign_line(mut s: std.bytes.Bytes, line: Line) {
-    let shade: u64 = match line.tint { .Plain => 0, .Bright => 1, .Good => 2, .Warning => 3, .Bad => 4, .Quiet => 5 }
+    let shade = tint_number(line.tint)
+    add(mut s, "${line.opens}")
+    for f in line.figures { add(mut s, f) }
     add(mut s, "$shade ${line.strong} ${line.mono_title} ${line.mono_detail} ${line.inline}")
     for part in [line.symbol.clone(), line.spoken.clone(), line.title.clone(), line.detail.clone(), line.trailing.clone()] { add(mut s, part) }
     for b in line.buttons {
@@ -709,10 +808,13 @@ fn line_row(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
     // The insets alone give way when only the texts are tall.
     Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(texts), if line.strong { 28.0 } else { 12.0 }), true)
     let top_line = paragraph("", if line.mono_title { .Mono } else if line.strong || !line.detail.is_empty() { .Medium } else { .Regular }, if line.mono_title { 12.0 } else { 13.0 }, TEXT)
+    // A click on the words of a row that opens has to reach the row.
+    if line.opens != 0 { Cocoa.set_selectable(top_line, false) }
     put_words(texts, top_line, line.inline, c"name")
     Cocoa.push(parts, top_line)
     if !line.detail.is_empty() {
         let under = paragraph("", if line.mono_detail { .Mono } else { .Regular }, 12.0, SECONDARY)
+        if line.opens != 0 { Cocoa.set_selectable(under, false) }
         put_words(texts, under, line.inline, c"detail")
         Cocoa.push(parts, under)
     }
@@ -723,7 +825,150 @@ fn line_row(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
         Cocoa.add_arranged(row, end)
         Cocoa.push(parts, end)
     }
+    if !line.figures.is_empty() {
+        let column = column_stack(1.0)
+        // At the right, as numbers are read.
+        Cocoa.set_alignment(column, 6)
+        Cocoa.set_stack_hugging(column, 750.0, 1)
+        let wide = Cocoa.fixed(Cocoa.width(column), 72.0)
+        Cocoa.set_priority(wide, 490.0)
+        Cocoa.set_active(wide, true)
+        for _ in line.figures {
+            let figure = caption("", .Mono, 12.0, SECONDARY)
+            Cocoa.set_resistance(figure, 900.0, 0)
+            Cocoa.add_arranged(column, figure)
+            Cocoa.push(parts, figure)
+        }
+        Cocoa.add_arranged(row, column)
+    }
     add_buttons(me, parts, row, line.buttons.clone(), if line.strong { "secondary" } else { "ghost" })
+    row
+}
+
+/// A row that lights while the pointer is on it, around the stack that holds its words.
+fn hovered(inner: Obj) -> Obj needs { Raw } {
+    let v = auto(Cocoa.init_frame(Cocoa.alloc(hover_class()), zero_rect()))
+    manual(inner)
+    Cocoa.add_subview(v, inner)
+    cover(inner, v)
+    let _ = layer(v)
+    follow_pointer(v)
+    hang(v, c"inner", inner)
+    v
+}
+
+fn opens(row: Obj, id: i64) needs { Raw } { hang_str(row, c"opens", "$id") }
+
+fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
+    let row = row_stack(10)
+    let picture = if x.symbol == BUSY { spinner() } else { glyph("circle", 13.0, 0.0) }
+    Cocoa.add_arranged(row, picture)
+    if x.symbol != BUSY { pin_size(Cocoa.width(picture), 18.0) }
+    Cocoa.push(parts, picture)
+    for i in 0..x.cells.len() {
+        let c = x.cells[i].clone()
+        let column = column_stack(1.0)
+        let top = caption("", if c.mono { .Mono } else if i == 0 { .Medium } else { .Regular }, if c.mono { 12.0 } else { 13.0 }, if i == 0 { TEXT } else { SECONDARY })
+        Cocoa.add_arranged(column, top)
+        Cocoa.push(parts, top)
+        if !c.detail.is_empty() {
+            let under = caption("", .Regular, 12.0, SECONDARY)
+            Cocoa.add_arranged(column, under)
+            Cocoa.push(parts, under)
+        }
+        Cocoa.set_stack_hugging(column, 750.0, 1)
+        let wide = Cocoa.fixed(Cocoa.width(column), c.width)
+        // Under what keeps a window its size: a narrow one squeezes columns and is left as it is.
+        Cocoa.set_priority(wide, if c.mono { 300.0 } else if c.keeps { 495.0 } else { 480.0 })
+        if c.keeps { Cocoa.set_resistance(top, 496.0, 0) }
+        Cocoa.set_active(wide, true)
+        Cocoa.add_arranged(row, column)
+    }
+    Cocoa.add_arranged(row, slack())
+    Cocoa.set_active(Cocoa.at_least(Cocoa.height(row), Cocoa.height(picture), 12.0), true)
+    add_buttons(me, parts, row, x.buttons.clone(), "ghost")
+    row
+}
+
+fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
+    let picture = Cocoa.at(parts, 0)
+    if x.symbol != BUSY {
+        if symbol(x.symbol, "") is .Some(image) { Cocoa.set_image(picture, .Some(image)) }
+        tint(picture, x.tint)
+    }
+    Cocoa.set_accessibility(picture, ns(x.spoken))
+    let next: u64 = 1
+    let name = ""
+    // The parts `cells_row` made: each column's text, then its second line when it has one.
+    for c in x.cells {
+        if name.is_empty() { name = c.text.clone() }
+        let under = !c.detail.is_empty()
+        put_text(Cocoa.at(parts, next), c.text)
+        Cocoa.set_tooltip(Cocoa.at(parts, next), ns(c.text))
+        next += 1
+        if under {
+            put_text(Cocoa.at(parts, next), c.detail)
+            next += 1
+        }
+    }
+    for b in x.buttons {
+        dress_button(Cocoa.at(parts, next), b, name)
+        next += 1
+    }
+}
+
+const METER: f64 = 6.0
+
+fn meter_row(me: Obj, parts: Obj) -> Obj needs { Raw } {
+    let column = column_stack(8.0)
+    let top = row_stack(10)
+    let label = caption("", .Medium, 13.0, TEXT)
+    let value = caption("", .Mono, 12.0, SECONDARY)
+    Cocoa.add_arranged(top, label)
+    Cocoa.add_arranged(top, slack())
+    Cocoa.add_arranged(top, value)
+    let bar = auto(Cocoa.init_frame(Cocoa.alloc(fit_class()), zero_rect()))
+    manual(bar)
+    surface(bar, color(WHITE, LINE), METER / 2.0)
+    pin_size(Cocoa.height(bar), METER)
+    let filling = plain_view()
+    surface(filling, color(WHITE, 0.72), METER / 2.0)
+    Cocoa.add_subview(bar, filling)
+    hang(bar, c"filling", filling)
+    let under = row_stack(10)
+    let detail = paragraph("", .Regular, 12.0, SECONDARY)
+    Cocoa.add_arranged(under, detail)
+    Cocoa.add_arranged(under, slack())
+    for v in [label, value, bar, detail] { Cocoa.push(parts, v) }
+    let button = new_button(me, "secondary")
+    Cocoa.add_arranged(under, button)
+    Cocoa.push(parts, button)
+    for v in [top, bar, under] {
+        Cocoa.add_arranged(column, v)
+        pin(Cocoa.width(v), Cocoa.width(column), -32.0)
+    }
+    Cocoa.set_insets(column, objc.CgRect.new(12.0, 16.0, 12.0, 16.0))
+    column
+}
+
+fn fill_meter(parts: Obj, x: Meter) needs { Raw } {
+    put_text(Cocoa.at(parts, 0), x.label)
+    put_text(Cocoa.at(parts, 1), x.value)
+    let bar = Cocoa.at(parts, 2)
+    hang_str(bar, c"part", "${x.part}")
+    Cocoa.set_needs_layout(bar, true)
+    Cocoa.set_accessibility_element(bar, true)
+    Cocoa.set_accessibility(bar, ns("${x.label}, ${x.value}"))
+    put_text(Cocoa.at(parts, 3), x.detail)
+    dress_button(Cocoa.at(parts, 4), x.button, x.label)
+}
+
+fn toggle_row(me: Obj, parts: Obj) -> Obj needs { Raw } {
+    let button = new_button(me, "ghost")
+    Cocoa.push(parts, button)
+    let row = padded(button, 8.0, 0.0, 0.0)
+    // Or the button's own width would be the page's.
+    Cocoa.add_arranged(row, slack())
     row
 }
 
@@ -751,6 +996,13 @@ fn put_words(texts: Obj, field: Obj, inline: bool, key: std.ffi.CStr) needs { Ra
 }
 
 fn fit(v: Obj) needs { Raw } {
+    // A meter's bar is filled from the left.
+    if hung(v, c"filling") is .Some(filling) {
+        let size = Cocoa.bounds(v).size
+        let part = std.num.max(number(hung_str(v, c"part")), 0).to_f64()
+        Cocoa.set_frame(filling, objc.CgRect.new(0.0, 0.0, size.width * part / 1000.0, size.height))
+        return
+    }
     let .Some(name) = hung(v, c"name") else { return }
     let .Some(detail) = hung(v, c"detail") else { return }
     let room = Cocoa.bounds(v).size.width
@@ -806,6 +1058,30 @@ fn empty_page(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {
     }
     add_buttons(me, parts, page, line.buttons.clone(), "secondary")
     page
+}
+
+/// The same as a click on the words of the row that opens with this id: true when there is one.
+/// For tests.
+pub fn Form.click_row(f: Form, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(button) = Cocoa.view_with_tag(f.stack, id) else { return false }
+        let row = button
+        for _ in 0..6 {
+            if hung_str(row, c"opens") == "$id" {
+                let size = Cocoa.bounds(row).size
+                let at = Cocoa.convert_to(row, objc.CgPoint.new(60.0, size.height / 2.0), .None)
+                let number = Cocoa.window_number(Cocoa.window_of(row))
+                let c = Cocoa.event_class()
+                let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 0.0)
+                let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 1.0)
+                Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
+                Cocoa.send_window_event(Cocoa.window_of(row), down)
+                return true
+            }
+            row = Cocoa.superview(row)
+        }
+        false
+    }
 }
 
 /// The same as clicking the button with this id; false when missing or disabled. For tests.

@@ -48,3 +48,12 @@ pub fn App.drop_private_clipboard(a: App) needs { Ui } {
         if !hung_str(a.me, c"board").is_empty() { Cocoa.release_pasteboard(board(a.me)) }
     }
 }
+
+/// A yes or no that the Mac keeps for the app between launches. No until it is set.
+pub fn App.recall(_a: App, key: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.default_on(Cocoa.defaults(Cocoa.defaults_class()), ns(key)) }
+}
+
+pub fn App.remember(_a: App, key: str, on: bool) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_default(Cocoa.defaults(Cocoa.defaults_class()), on, ns(key)) }
+}
