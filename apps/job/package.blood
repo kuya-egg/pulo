@@ -4,12 +4,13 @@ Package {
     name: "pulo_job"
     entry: "pulo_job.main"
     caps: [.Clock, .Env, .Fs, .Stdio]
-    deps: [Dep { name: "wire" }]
+    deps: [Dep { name: "wire" }, Dep { name: "tar", source: .Blood }]
     ffi: Ffi {
         symbols: [
-            "accept", "bind", "chdir", "chroot", "clock_settime", "close", "connect", "dup2", "execve", "fork", "getsockopt", "listen", "mkdir",
+            "accept", "bind", "chdir", "chmod", "chroot", "clock_settime", "close", "connect", "dup2", "execve", "fork", "futimens", "getsockname", "getsockopt",
+            "lchown", "link", "listen", "lseek", "mkdir",
             "mount", "open", "pipe", "poll", "read", "reboot", "recvfrom", "sendto", "sethostname", "setsockopt", "shutdown", "signal", "socket",
-            "symlink", "sync", "waitpid", "write", "_exit",
+            "symlink", "sync", "umask", "waitpid", "write", "_exit",
         ]
     }
 }

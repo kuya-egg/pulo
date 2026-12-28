@@ -1,12 +1,13 @@
 /// Runs one command in a Linux VM of its own, made from a base disk and deleted afterwards.
 Package {
     name: "ci"
-    caps: [.Env, .Fs, .Process]
+    caps: [.Clock, .Env, .Fs, .Process]
     deps: [
+        Dep { name: "image", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "outbound", allow_ffi: true }
         Dep { name: "vz", allow_ffi: true }
         Dep { name: "wire" }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["clonefile", "close", "creat", "flock", "open", "poll", "read", "rename", "unlink", "write"] }
+    ffi: Ffi { symbols: ["clonefile", "close", "creat", "flock", "getppid", "open", "poll", "read", "rename", "unlink", "write"] }
 }

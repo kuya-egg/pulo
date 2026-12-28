@@ -12,12 +12,15 @@ const NOTES_KEPT: u64 = 50
 /// What a job may send back as a folder, and the longest line of its events we put together.
 const COLLECTED_MOST: u64 = 2147483648
 const LINE_MOST: u64 = 1048576
+/// The log lines kept of one job.
+const LOG_MOST: u64 = 33554432
 
 pub extern service CiPosix {
     fn creat(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "creat"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
     fn close(fd: i32) -> i32 = "close"
+    fn getppid() -> i32 = "getppid"
     fn flock(fd: i32, what: i32) -> i32 fails { std.os.Errno } = "flock"
     fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
     fn poll(@ptr mut fds: [outbound.PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
@@ -29,7 +32,8 @@ pub extern service CiPosix {
 pub struct Failed { pub why: str }
 
 pub struct Job {
-    /// The base disk, the kernel, and an initramfs whose `/init` is `apps/job`.
+    /// The base disk, the kernel, and an initramfs whose `/init` is `apps/job`. Without a base disk
+    /// the job starts from a blank one, and `input` is the Ubuntu image to put on it (`setup.blood`).
     pub base: str
     pub kernel: str
     pub initramfs: str
@@ -53,6 +57,27 @@ pub struct Job {
     pub out: i32 = 1
     pub err: i32 = 2
     pub console: i32
+    /// Where log lines and notes go, when they are to be kept apart from the other events; -1 for `out`.
+    pub log: i32 = -1
+    /// Values that must not show: every event and line of errors has them replaced by `***`.
+    pub masked: Vec<str> = []
+    /// The process that started us; the job is given up when it is gone. 0 for no matter.
+    pub parent: i32 = 0
+    /// Where `setup: N of TOTAL MB` is written while the VM downloads; -1 for nowhere. `before` is
+    /// what was downloaded already.
+    pub progress: i32 = -1
+    pub progress_json: bool = false
+    pub before: u64 = 0
+    pub total_mb: u64 = 0
+    /// Gives up when nothing has come from the network for this long; 0 never.
+    pub stall_s: u64 = 0
+    /// For tests of what is around the VM: a program that plays it. It gets `input` and the command as
+    /// arguments and the order's variables, and writes what act would.
+    pub stand_in: str = ""
+    /// The legs of a matrix run one at a time, so each job of one is named after its values.
+    pub legs: bool = false
+    /// Cuts the network after this many MB, as a test's stand-in for losing it; 0 never.
+    pub cut_mb: u64 = 0
 }
 
 pub struct Outcome {
@@ -75,6 +100,22 @@ fn remove(path: str) needs { CiPosix } {
         let c = try std.ffi.CStr.from_str(path)
         if c is .Ok(c) { let _ = CiPosix.unlink(c) catch { std.os.Errno { .. } => 0i32 } }
     }
+}
+
+/// A new file of 32 GB that takes no space until it is written.
+fn blank_disk(path: str) needs { std.sys.Fs, std.os.Libc } fails { Failed } {
+    let why = "can't make the disk $path"
+    let file = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => { fail Failed { why: why } } }
+    defer std.os.close_quiet(move file)
+    std.os.ftruncate(mut file, 34359738368) catch { std.os.Errno { .. } => { fail Failed { why: why } } }
+}
+
+/// Before a disk gets the name it is kept under, its bytes must be on the Mac's disk.
+fn flush(path: str) needs { std.sys.Fs, std.os.Libc } fails { Failed } {
+    let why = "can't write $path to disk"
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { fail Failed { why: why } } }
+    defer std.os.close_quiet(move file)
+    std.sys.Fs.sync(file, .Ordered) catch { std.sys.IoError { .. } => { fail Failed { why: why } } }
 }
 
 /// Takes the lock on the folder of clones, and removes the clones nobody holds it for.
@@ -113,25 +154,62 @@ struct Heard {
     /// With `events`: the line not yet ended, and what the translator remembers.
     line: std.bytes.Bytes
     translator: Translator
+    /// The same for `ERR`, so no value is cut in two when it is looked for.
+    errors: std.bytes.Bytes
+    logged: u64 = 0
+}
+
+/// `text` with every masked value, plain or as JSON writes it, replaced.
+fn masked(job: Job, text: str) -> str {
+    let out = text.clone()
+    for value in job.masked {
+        if value == "" { continue }
+        out = out.replace(value, "***")
+        let json = std.json.encode(value)
+        if json.len() > 2 { out = out.replace(json[1..json.len() - 1], "***") }
+    }
+    out
+}
+
+fn write_line(fd: i32, line: str) needs { CiPosix } fails { Failed } { write_all(fd, std.bytes.of_str("$line\n").view_of())? }
+
+fn event(job: Job, mut h: Heard, text: str) needs { CiPosix } fails { Failed } {
+    let shown = masked(job, text)
+    if job.log < 0 || !(shown.starts_with("{\"event\":\"log\"") || shown.starts_with("{\"event\":\"note\"")) {
+        write_line(job.out, shown)?
+        return
+    }
+    if h.logged > LOG_MOST { return }
+    h.logged += shown.len()
+    write_line(job.log, if h.logged > LOG_MOST { "{\"event\":\"note\",\"line\":\"the rest of the log is left out\"}" } else { shown })?
 }
 
 /// Writes the command's output, as it is or as events, one for every whole line.
-fn output(job: Job, mut h: Heard, bytes: [u8]) needs { CiPosix } fails { Failed } {
+fn output(job: Job, mut h: Heard, bytes: [u8]) needs { CiPosix, std.sys.Clock } fails { Failed } {
     if !job.events { write_all(job.out, bytes)?; return }
     for b in bytes {
         if b != 10 {
             if h.line.len() < LINE_MOST { h.line.push_byte(b) }
             continue
         }
-        for event in Translator.line(mut h.translator, std.text.from_utf8_lossy(h.line.view_of())) {
-            write_all(job.out, std.bytes.of_str("$event\n").view_of())?
-        }
+        h.translator.now = std.sys.Clock.wall().ns / 1_000_000
+        for said in Translator.line(mut h.translator, std.text.from_utf8_lossy(h.line.view_of())) { event(job, mut h, said)? }
         h.line.clear()
     }
 }
 
+/// Passes on the job's errors, whole lines at a time when something must not show in them.
+fn errors(job: Job, mut h: Heard, bytes: [u8]) needs { CiPosix } fails { Failed } {
+    if job.masked.is_empty() { write_all(job.err, bytes)?; return }
+    for b in bytes {
+        if b != 10 && h.errors.len() < LINE_MOST { h.errors.push_byte(b); continue }
+        write_line(job.err, masked(job, std.text.from_utf8_lossy(h.errors.view_of())))?
+        h.errors.clear()
+    }
+}
+
 /// Passes on what arrived from the job.
-fn hear(job: Job, mut h: Heard, bytes: [u8], begin: u64) needs { CiPosix } fails { Failed, wire.Bad } {
+fn hear(job: Job, mut h: Heard, bytes: [u8], begin: u64) needs { CiPosix, std.sys.Clock } fails { Failed, wire.Bad } {
     wire.Reader.push(mut h.reader, bytes)
     while h.code.is_none() {
         let .Some(f) = wire.Reader.next(mut h.reader)? else { break }
@@ -153,13 +231,13 @@ fn hear(job: Job, mut h: Heard, bytes: [u8], begin: u64) needs { CiPosix } fails
             h.running = true
             h.command_ms = (std.perf.now_ns() - begin) / 1_000_000
         } else if f.kind == wire.OUT { output(job, mut h, f.data.view_of())? }
-        else { write_all(job.err, f.data.view_of())? }
+        else { errors(job, mut h, f.data.view_of())? }
     }
 }
 
 /// The VM, from its start until the command ends. Removes the clone once the VM has it open.
 fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, mut refusals: Vec<str>, mut more: u64, mut heard: Heard)
-    needs { CiPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Fs, std.sys.Stdio, objc.BlockRuntime }
+    needs { CiPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, objc.BlockRuntime }
     fails { Failed, vz.Failed, std.os.Errno, wire.Bad } {
     let begin = std.perf.now_ns()
     let deadline = begin + job.timeout_s * 1_000_000_000
@@ -168,6 +246,11 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
     let control: i32 = -1
     let asked = false
     let ask_at: u64 = 0
+    let told = job.before / 1_000_000
+    let told_at = begin
+    let cut = false
+    let got: u64 = 0
+    let got_at = begin
     let part: Vec<u8> = Vec.filled<u8>(65536, 0)
     defer {
         if control >= 0 { let _ = CiPosix.close(control) }
@@ -175,6 +258,21 @@ fn drive(job: Job, vm: vz.Vm, clone: str, lock: i32, mut proxy: outbound.Proxy, 
     while heard.code.is_none() {
         let now = std.perf.now_ns()
         if now >= deadline { fail Failed { why: "the job took longer than ${job.timeout_s} s" } }
+        if job.parent != 0 && CiPosix.getppid() != job.parent { fail Failed { why: "Pulo's daemon stopped while this was running" } }
+        if proxy.received != got { got = proxy.received; got_at = now }
+        if job.stall_s != 0 && now - got_at >= job.stall_s * 1_000_000_000 {
+            fail Failed { why: "nothing arrived from the network for ${job.stall_s} s. Check it and try again" }
+        }
+        if job.cut_mb != 0 && !cut && proxy.received >= job.cut_mb * 1_000_000 { outbound.Proxy.cut(mut proxy); cut = true }
+        if job.progress >= 0 && now - told_at >= 2_000_000_000 {
+            let mb = std.num.min((job.before + proxy.received) / 1_000_000, job.total_mb)
+            if mb > told {
+                let line = "$mb of ${job.total_mb} MB"
+                write_line(job.progress, if job.progress_json { setup_event(line) } else { "setup: $line" })?
+                told = mb
+            }
+            told_at = now
+        }
         if started {
             if control < 0 && !asked && now >= ask_at { vz.Vm.connect(vm, wire.PORT, CONTROL); asked = true }
             while outbound.Proxy.wants(mut proxy, now) { vz.Vm.connect(vm, outbound.PORT, 0) }
@@ -244,25 +342,71 @@ fn stop(vm: vz.Vm) needs { vz.Vz, CiPosix, objc.BlockRuntime } {
 
 fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
+/// `job` with its stand-in in the VM's place: the same events, hiding and watch on our parent.
+fn pretend(job: Job) -> Outcome needs { CiPosix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let gone = "the stand-in could not be run"
+    let said = "${job.input}.said"
+    let cmd = std.sys.command(job.stand_in.clone())
+    cmd.args.push(job.input.clone())
+    for word in job.order.command { cmd.args.push(word.clone()) }
+    let env = job.order.env.clone()
+    env.push("PULO_BASE=${job.base}")
+    env.push("PULO_KEEP=${job.keep}")
+    cmd.env = .Some(env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: std.sys.Stream.File { path: said.clone(), append: true }, stderr: .MergeStdout, detached: false, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { fail Failed { why: gone } }
+    }
+    let heard = Heard { reader: wire.Reader.new(), line: std.bytes.Bytes.new(), translator: Translator.new(), errors: std.bytes.Bytes.new() }
+    heard.translator.legs = job.legs
+    let at: u64 = 0
+    let done = false
+    let why: str = ""
+    while !done && why == "" {
+        done = (child.try_wait() ?? .None) is .Some(_)
+        match try std.sys.Fs.read(said) {
+            .Err(_) => { why = gone.clone() }
+            .Ok(all) => {
+                if all.len() > at {
+                    remove(job.input)
+                    if (try output(job, mut heard, all.view_of()[at..all.len()])) is .Err(e) { why = e.why.clone() }
+                    at = all.len()
+                }
+            }
+        }
+        if job.parent != 0 && CiPosix.getppid() != job.parent { why = "Pulo's daemon stopped while this was running" }
+        if !done { std.time.sleep(std.time.millis(20)) }
+    }
+    if why != "" { child.abort(); fail Failed { why: why.clone() } }
+    let exit = child.wait() catch { std.sys.IoError { .. } => { fail Failed { why: gone } } }
+    let code: u32 = match exit { .Code { code } => code.to_u32(), _ => 125u32 }
+    if code == 0 && heard.translator.unsupported { code = 1 }
+    if code == 0 && job.keep != "" { std.sys.write_text(job.keep.clone(), "warm") catch { std.sys.IoError { .. } => { fail Failed { why: gone } } } }
+    Outcome { code: code, clone_ms: 0, command_ms: 0, total_ms: 0, refusals: [], more_refusals: 0 }
+}
+
 /// Runs the job to its end. The clone and the VM are gone when this returns, or fails.
 pub fn run(job: Job) -> Outcome
-    needs { CiPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, objc.BlockRuntime }
+    needs { CiPosix, vz.Vz, outbound.Posix, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime }
     fails { Failed } {
+    if job.stand_in != "" { return pretend(job)? }
     let begin = std.perf.now_ns()
     let lock = lock_clones(job.clones)?
     // A disk to be kept is made next to where it is to be, where the next job's sweep leaves it alone.
     let clone = if job.keep == "" { "${job.clones}/job-$begin.ext4" } else { "${job.keep}.part-$begin" }
     errdefer { remove(clone); let _ = CiPosix.close(lock) }
-    provide { std.mem.Arena } {
-        let from = c_path(job.base)?
-        let to = c_path(clone)?
-        let _ = CiPosix.clonefile(from, to, 0) catch { std.os.Errno { code } => { fail Failed { why: "clone ${job.base}: errno $code" } } }
+    if job.base == "" { blank_disk(clone)? }
+    else {
+        provide { std.mem.Arena } {
+            let from = c_path(job.base)?
+            let to = c_path(clone)?
+            let _ = CiPosix.clonefile(from, to, 0) catch { std.os.Errno { code } => { fail Failed { why: "clone ${job.base}: errno $code" } } }
+        }
     }
     let clone_ms = (std.perf.now_ns() - begin) / 1_000_000
     let config = vz.Config {
         kernel: job.kernel.clone(), initramfs: job.initramfs.clone(), cpus: job.cpus, memory_mb: job.memory_mb
         console: job.console, rosetta: job.rosetta
-        command_line: "ci_disk=1 ci_time=${now_seconds()}${if job.rosetta { " ci_rosetta=1" } else { "" }}"
+        command_line: "ci_disk=1 ci_time=${now_seconds()}${if job.rosetta { " ci_rosetta=1" } else { "" }}${if job.base == "" { " ci_setup=1" } else { "" }}"
     }
     config.disks.push(vz.Disk { path: clone.clone(), read_only: false })
     if job.input != "" { config.disks.push(vz.Disk { path: job.input.clone(), read_only: true }) }
@@ -272,7 +416,8 @@ pub fn run(job: Job) -> Outcome
     defer outbound.Proxy.close(mut proxy)
     let refusals: Vec<str> = []
     let more: u64 = 0
-    let heard = Heard { reader: wire.Reader.new(), line: std.bytes.Bytes.new(), translator: Translator.new() }
+    let heard = Heard { reader: wire.Reader.new(), line: std.bytes.Bytes.new(), translator: Translator.new(), errors: std.bytes.Bytes.new() }
+    heard.translator.legs = job.legs
     defer { if heard.file >= 0 { let _ = CiPosix.close(heard.file) } }
     drive(job, vm, clone, lock, mut proxy, mut refusals, mut more, mut heard) catch {
         Failed { why } => { fail Failed { why: why } }
@@ -281,12 +426,14 @@ pub fn run(job: Job) -> Outcome
         wire.Bad { .. } => { fail Failed { why: "the VM sent what makes no sense" } }
     }
     stop(vm)
+    if heard.errors.len() > 0 { write_line(job.err, masked(job, std.text.from_utf8_lossy(heard.errors.view_of())))? }
     let code = heard.code ?? 0
     // act leaves out a job for a runner we don't have and calls the run a success; we don't.
     if code == 0 && heard.translator.unsupported { code = 1 }
     if job.keep != "" {
         if code != 0 { remove(clone) }
         else {
+            flush(clone)?
             provide { std.mem.Arena } {
                 let from = c_path(clone)?
                 let to = c_path(job.keep)?

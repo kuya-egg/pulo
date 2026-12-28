@@ -207,6 +207,8 @@ Every command accepts `--json`.
 | `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links an island to an app of another; see [Links](#links) |
 | `pulo disconnect <name> <VAR>` | Removes a link |
 | `pulo ports` | Shows every listening port on the Mac and who owns it |
+| `pulo ci [name] [--job <job>] [--workflow <file>]` | Runs the GitHub workflows on an island's code, or the project's folder, in a throwaway Linux VM |
+| `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, or removes the warm disks |
 | `pulo seed` | Rebuilds the seed disk |
 | `pulo export compose` | Writes a Compose file for deployment, with a test |
 | `pulo doctor` | Checks the setup and prints a fix for each problem |
@@ -341,6 +343,7 @@ Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` 
 | `restart` | Restarts an app, or the services together, and returns their health |
 | `run` and `stop` | Start and stop a long-running command that Pulo tracks |
 | `connect` and `disconnect` | Link the session's own island to an app of any island on the Mac, or remove the link |
+| `ci_run`, `ci_status`, `ci_logs` and `ci_stop` | Run the project's workflows on the session's own island, and follow or stop those runs |
 
 No tool destroys an island. That stays with you.
 
@@ -438,6 +441,7 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 ├── secrets.json            # generated passwords, mode 0600
 ├── images/                 # downloaded layers, by digest
 ├── vm/                     # kernel and guest
+├── ci/                     # the disk CI jobs start from, warm disks and each run's logs
 ├── boxes/                  # one folder per VM: settings, disk and service logs
 ├── seeds/<project>/        # seed disks
 ├── logs/<island>/          # setup, seed and app logs
@@ -459,6 +463,9 @@ pulo/
 ├── packages/daemon/        # the API, lifecycle, processes, ports, recovery, SQLite
 ├── packages/manifest/      # pulo.yaml
 ├── packages/boxes/         # boxes: a VM's settings, disk and services
+├── apps/job/               # pulo-job: the first program in a CI job's VM
+├── packages/ci/            # CI jobs: their VM, its setup and act's events
+├── packages/outbound/      # the network of a VM without a network card
 ├── packages/engine/        # the process that runs one VM
 ├── packages/image/         # downloads and keeps container images
 ├── packages/vz/            # Apple's Virtualization framework

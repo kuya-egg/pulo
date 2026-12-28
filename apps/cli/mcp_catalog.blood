@@ -12,6 +12,10 @@ const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer"
 const CONNECT_INPUT: str = r#"{"type":"object","properties":{"to":{"type":"string","minLength":1,"description":"The island whose app yours should use: `island`, or `project/island`. It may be any island on this Mac."},"app":{"type":"string","description":"Which of its apps. Leave out when it has one."},"name":{"type":"string","description":"The variable that gets the address, in capitals. Leave out for <APP>_URL, such as API_URL."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["to"],"additionalProperties":false}"#
 const DISCONNECT_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The link's variable, as listed by island_info."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
 
+const CI_RUN_INPUT: str = r#"{"type":"object","properties":{"job":{"type":"string","description":"One job of the workflows. Leave out for all."},"workflow":{"type":"string","description":"One file of .github/workflows, such as ci.yml. Leave out for all."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
+const CI_STATUS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"integer","minimum":1,"description":"The run's number. Leave out for your island's latest."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
+const CI_LOGS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"integer","minimum":1,"description":"The run's number. Leave out for your island's latest."},"job":{"type":"string","description":"One job. Leave out for all."},"lines":{"type":"integer","minimum":1,"maximum":500,"default":100,"description":"How many of the newest lines to return."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
+
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct NoArgs {}
 @derive(std.Json) @std.Json(deny_unknown_fields) struct IslandArgs { island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CreateArgs { name: str, from: str = "" }
@@ -20,6 +24,9 @@ const DISCONNECT_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"
 @derive(std.Json) @std.Json(deny_unknown_fields) struct ConnectArgs { to: str, app: str = "", name: str = "", island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct DisconnectArgs { name: str, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct RunArgs { command: str, island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CiRunArgs { job: str = "", workflow: str = "", island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CiStatusArgs { run: i64 = 0, island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CiLogsArgs { run: i64 = 0, job: str = "", lines: u64 = 100, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct StopArgs { id: u64, island: str = "" }
 
 /// What a tool may do, as clients are told.
@@ -89,6 +96,22 @@ fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp_tool(Offer {
             name: "disconnect", title: "Remove a link", input: DISCONNECT_INPUT
             description: "Remove a link of your island by its variable name, and restart your apps without it."
+        })?,
+        mcp_tool(Offer {
+            name: "ci_run", title: "Run the CI workflows", input: CI_RUN_INPUT
+            description: "Run the project's GitHub workflows (.github/workflows) on your island's code as it is now, uncommitted changes included, in a throwaway Linux VM on this Mac. Use it to check your work before you call it done. Nothing is pushed or sent to GitHub. It answers when the run ends, or after a while with the run's number: then ask ci_status."
+        })?,
+        mcp_tool(Offer {
+            name: "ci_status", title: "CI run", input: CI_STATUS_INPUT, effect: .Reads
+            description: "Show a CI run of your island: its jobs and steps, the log of what failed, and why it waits."
+        })?,
+        mcp_tool(Offer {
+            name: "ci_logs", title: "CI logs", input: CI_LOGS_INPUT, effect: .Reads
+            description: "Read the newest log lines of a CI run of your island."
+        })?,
+        mcp_tool(Offer {
+            name: "ci_stop", title: "Stop a CI run", input: CI_STATUS_INPUT, effect: .Destroys
+            description: "Stop a CI run of your island that is waiting or under way, by its number."
         })?,
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?

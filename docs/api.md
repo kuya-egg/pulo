@@ -8,7 +8,7 @@ HTTP and JSON on `$PULO_HOME/pulo.sock` (`~/.pulo` by default). Only your user c
 {"error": {"code": "workspace_busy", "message": "agent-1 is already resetting.", "hint": "Wait for that to finish, then try again."}}
 ```
 
-Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exists`, `workspace_busy`, `uncommitted_changes`, `dependency_missing`, `image_failed`, `engine_failed`, `step_failed`, `internal`, `invalid_request`, `invalid_name`, `over_limit`.
+Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exists`, `workspace_busy`, `uncommitted_changes`, `dependency_missing`, `image_failed`, `engine_failed`, `step_failed`, `internal`, `invalid_request`, `invalid_name`, `over_limit`, `no_workflows`, `ci_secrets`, `unsupported`, `interrupted`.
 
 ## Calls
 
@@ -43,6 +43,15 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `DELETE /v1/workspaces/{id}/links/{name}` | | 202 Operation |
 | `GET /v1/operations/{id}` | | Operation |
 | `GET /v1/ports` | | `{"ports": [Port]}`: every listening port on the Mac |
+| `POST /v1/workspaces/{id}/ci` | `{"job": "", "workflow": ""}` | 202 Run; see [CI](#ci) |
+| `POST /v1/projects/{p}/ci` | `{"job": "", "workflow": ""}` | 202 Run, of the project's own folder |
+| `GET /v1/ci?workspace=ID` | | `{"runs": [Run]}`, newest first; `?project=ID` narrows by project |
+| `GET /v1/ci/{run}` | | Run |
+| `GET /v1/ci/{run}/logs?job=&after=` | | `{"lines": [{"job", "step", "line"}], "next"}` |
+| `POST /v1/ci/{run}/stop` | | Run; one that has ended is left as it was |
+| `GET /v1/ci-setup` | | `{"ready", "base_bytes", "warm": [{"project", "bytes", "made_ms"}], "making"}` |
+| `POST /v1/ci-setup` | | 202 Run of project `0`, which only prepares the machine |
+| `DELETE /v1/ci-setup/warm` | | Removes the warm disks; answers as the `GET` |
 
 Opening a folder registers its project; a new project needs a readable `pulo.yaml`. `trust`, `new`, `start`, `reset`, `env` and `run` read `pulo.yaml` from the main checkout, and `new`, `start` and `reset` need its current commands approved. `destroy` answers `uncommitted_changes` unless `force` is set, naming up to five things it found. It counts changed and untracked files, copied files someone has edited, and commits no branch, tag or remote holds. It also refuses when it can't tell, for example when the folder has lost its `.git`. It looks again after stopping programs, so the operation itself can fail with the same code.
 
@@ -122,6 +131,29 @@ An island's VM holds its databases and services, and has limits. Its apps and pr
 
 `new`, `start`, `reset` and restarting a service fail with `over_limit` before anything is made or changed when the VM doesn't fit. The message has the numbers, and the hint names what takes the room, largest first. A starting island holds its room from the moment the call is accepted, so two starts can't both take the last of it. The room is looked up from the running operations and boxes each time, so nothing is left held when the daemon or a worker dies. A `new` is also refused with `over_limit` when the disk has less than `keep_free_mb` free. `pulo box` isn't limited, but its VMs count.
 
+
+## CI
+
+Runs the `.github/workflows` of a folder, as it is now with uncommitted changes, in a throwaway Linux VM with no network card (`packages/ci`). Nothing is sent to GitHub. `workflow` is one file of `.github/workflows`, `job` one job of the workflows; `""` for all.
+
+```json
+{"id": 3, "workspace": 1, "project": 1, "job": "", "workflow": "", "status": "failed", "started_ms": 1765880000000, "ms": 48100,
+ "jobs": [{"name": "ci/test", "arch": "arm64", "matrix": "", "status": "failed", "ms": 45700, "note": "", "id": "test", "workflow": "ci.yml",
+           "steps": [{"name": "Set up job", "status": "passed", "ms": 45200}, {"name": "go test", "status": "failed", "ms": 400}]}],
+ "missing_secrets": ["DEPLOY_KEY"], "error": null, "waiting_for": ""}
+```
+
+- `job` and `workflow` are what was asked for, so it can be asked again. A run is `waiting`, `preparing`, `running`, `passed`, `failed` or `stopped`. It passes only when every job did. `workspace` is `0` for the project's own folder. `error` says why when no job does: the machine couldn't be prepared, the workflows couldn't be read, or the daemon or the run's process ended.
+- A job is `waiting`, `running`, `passed`, `failed`, `skipped` or `unsupported` (macOS, Windows and other runners). `note` says in a sentence why one didn't run, such as ``Needs `test`, which failed.`` A job whose name is made by an expression is listed only once it starts. `ms` of a job is from its start. To run one job again, send its `id` and `workflow` as `job` and `workflow`; both are `""` when its name doesn't settle which it is. The `ms` of a run, its running jobs and their running steps goes on while they run.
+- A `runs-on` of `${{ matrix.KEY }}` runs each value by itself, and each leg is a job of its own, such as `ci/test (ubuntu-latest)`. The values must be a plain list, without `include` or `exclude`, and no other job may need that one; otherwise the run fails with why. What such a job needs runs again with each leg.
+- One run at a time on the Mac, the rest wait in order. A run's VM has 4 GB and counts in `memory_mb`; without room the run waits, and `waiting_for` says for what. The disk floor `keep_free_mb` applies.
+- After a run, when nothing runs or waits, the daemon makes the project's warm disk: the base disk with the runner images, the `image:` and `container:` images and the public actions named in the workflows of the project's main folder. It gets only those names, and jobs start from clones of it. It is made again when they change or after 14 days, holds 4 GB of memory while being made and gives way to runs and islands. Warm disks go oldest first when the disk floor is near, and with their project.
+- The first run on a Mac prepares the machine: about 170 MB to download, then 0.5 GB on disk. The log says how far it is, on lines with the step `setup`.
+- Starting needs the project's approval (`trust`), as other commands do.
+- Secrets come only from `.pulo/ci-secrets` in the project's main folder, one `NAME=value` a line. It must be ignored by Git and have mode 600, else the run is refused with `ci_secrets`. A job gets only those its workflows name; `missing_secrets` lists the rest of the names. Their values are replaced by `***` in all a run says, though a workflow can still send them out, or print them changed.
+- `after` is the last answer's `next`; an answer with the same `next` has nothing new. `job` takes a job's full name or the part after the `/`.
+- The last 20 runs of a project are kept, with their logs in `$PULO_HOME/ci/runs/`. The copy of the code a run starts from is removed once its VM has it, and when the daemon starts.
+- Removing an island stops its runs. When the daemon goes, a run that is under way ends and is `failed`; a waiting one still waits.
 
 ## Shapes
 

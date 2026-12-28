@@ -7,7 +7,7 @@ fn health_ms() -> i64 needs { std.sys.Env } { std.num.parse_i64(std.sys.Env.var(
 
 /// `pulo daemon work OP`
 pub fn work(home: str, lib: str, op: i64) -> u8
-    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
     let at = resolved(home) ?? home.clone()
     operate(at, lib, op) catch {
@@ -17,7 +17,7 @@ pub fn work(home: str, lib: str, op: i64) -> u8
 }
 
 fn operate(home: str, lib: str, id: i64)
-    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     let .Some(op) = find_op(home, id)? else { return }
     // Only the process the daemon wrote down may run it, so there is never a second one.
     if op.status != "running" || op.pid != Sys.getpid().to_i64() { return }
@@ -32,7 +32,7 @@ fn operate(home: str, lib: str, id: i64)
 }
 
 fn run_kind(home: str, lib: str, mut op: Op, w: Ws)
-    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     if op.abandon { fail step_failed("The operation was interrupted.", "Run 'pulo start ${w.name}' to continue it.") }
     let p = project(home, w.project)?
     if op.kind == "create" { create(home, lib, mut op, p, w)? }
@@ -140,7 +140,7 @@ fn run_command(w: Ws, what: str, command: str, env: Vec<str>, log: str)
 }
 
 /// The box may be bigger than what room was taken for, if pulo.yaml changed in between.
-fn hold_box(home: str, op: Op, p: Project, w: Ws) needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+fn hold_box(home: str, op: Op, p: Project, w: Ws) needs { boxes.Sys, engine.Posix, ci.CiPosix, Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let spec = box_spec(home, box_id(w.id))?
     if spec.services.is_empty() { return }
     let mb = spec.memory_mb.to_i64()
@@ -400,7 +400,7 @@ fn require_box(home: str, w: Ws) needs { std.sys.Fs } fails { Oops } {
 }
 
 fn create(home: str, lib: str, mut op: Op, p: Project, w: Ws)
-    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     let m = load_manifest(p.root)?
     require_trust(p, m)?
     begin(home, mut op, "reserve")?
@@ -566,11 +566,12 @@ fn reset(home: str, mut op: Op, p: Project, w: Ws)
 }
 
 fn destroy(home: str, mut op: Op, p: Project, w: Ws)
-    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     begin(home, mut op, "check")?
     if !op.arg { require_clean(home, p, w)? }
     done(home, mut op, "check", "")?
     begin(home, mut op, "stop")?
+    stop_runs_of(home, w.id)?
     stop_programs(home, w)?
     // Stopping took a while, and programs may have written as they ended. This is the last moment to
     // refuse: after it, the data goes.

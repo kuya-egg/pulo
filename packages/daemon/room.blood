@@ -50,6 +50,9 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
         }
         out.push(Holder { island: 0, project: 0, name: move name, mb: mb })
     }
+    let runs = query(home, "SELECT id FROM ci_runs WHERE $BUSY", [])?
+    for i in 0..runs.len() { out.push(Holder { island: 0, project: 0, name: "CI run ${int_at(runs, i, 0)}", mb: CI_MB }) }
+    if warm_maker(home)? is .Some(_) { out.push(Holder { island: 0, project: 0, name: "a CI warm disk", mb: CI_MB }) }
     out
 }
 
@@ -85,13 +88,15 @@ fn island_mb(home: str, w: Ws, m: manifest.Manifest) -> i64 needs { std.sys.Fs }
 /// Fails unless a VM of `mb` fits for island `ws`, 0 for one not made yet. One that already runs
 /// with that much takes nothing new, so a lowered limit leaves it alone.
 fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
-    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    needs { boxes.Sys, engine.Posix, ci.CiPosix, Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     if mb <= 0 || (ws != 0 && mb <= running_mb(home, box_id(ws))) { return }
     let others = holders(home)?
     others.retain { h => h.island == 0 || h.island != ws }
     let used = taken_mb(others)
     let limit = settings(home)?.memory_mb
     if used + mb <= limit { return }
+    // A warm disk being made gives way.
+    if end_warm(home)? { require_room(home, ws, project, name, mb)?; return }
     let top = most(mac()).memory_mb
     let enough = (used + mb + 1023) / 1024
     let more = if enough * 1024 <= top { "'pulo settings set memory ${enough}g'" } else { "" }
@@ -119,6 +124,7 @@ fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
 
 /// Making an island fills the disk, so it needs room there too.
 fn require_disk(home: str) needs { Sys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    trim_warm(home, 0)?
     let keep = settings(home)?.keep_free_mb
     let free = free_bytes(home)
     // 0 is for when it can't be told.

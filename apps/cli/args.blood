@@ -24,9 +24,12 @@ In your project:
   pulo settings [--json]        what Pulo may use of this Mac
   pulo settings set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never
   pulo ports
+  pulo ci [NAME] [--job JOB] [--workflow FILE]
+                             run the GitHub workflows here, on an island's code or the project's folder
+  pulo ci ls|logs RUN [--job JOB]|stop RUN|setup
   pulo daemon start|stop|status
   pulo mcp                   the MCP server your coding agent starts
-Every command takes --json. In an island's folder, show and env need no NAME.
+Every command takes --json. In an island's folder, show, env and ci need no NAME.
 
 Single containers, without a project:
 

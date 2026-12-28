@@ -66,6 +66,55 @@ while True:
         os.remove(path)
         os._exit(0)
 """,
+    # Plays the VM of a CI run (`ci.Job.stand_in`): argv is the packed code and the command the VM would
+    # run. It says what act would, as told by plan.txt in the code. A warm disk being made has no code.
+    "ci.py": r"""#!/usr/bin/env python3
+import io,json,os,sys,tarfile,time
+def say(job, msg, **more):
+    print(json.dumps(dict(job=job, msg=msg, **more)), flush=True)
+keep = os.environ.get('PULO_KEEP')
+if keep:
+    home = keep.rsplit('/ci/warm/', 1)[0]
+    with open(home + '/warm.jsonl', 'a') as f:
+        print(json.dumps({k: os.environ[k] for k in ('PULO_RUNNERS', 'PULO_IMAGES', 'PULO_ACTIONS')} | dict(input=sys.argv[1], keep=os.environ['PULO_KEEP'])), file=f)
+    while os.path.exists(home + '/warm-slow'):
+        time.sleep(0.05)
+    sys.exit(0)
+with tarfile.open(sys.argv[1]) as packed:
+    code = tarfile.open(fileobj=io.BytesIO(packed.extractfile('code.tar').read()))
+    files = [n.removeprefix('./') for n in code.getnames()]
+    plan = code.extractfile('plan.txt').read().decode().strip()
+job, image = 'ci/test', 'catthehacker/ubuntu@sha256:arm'
+def start(job, **more):
+    say(job, '🚀  Start image=' + image, **more)
+def step(job, name, lines, result='success', **more):
+    say(job, '⭐ Run Main ' + name, step=name, stage='Main', **more)
+    for line in lines:
+        say(job, line + '\n', step=name, stage='Main', raw_output=True, **more)
+    say(job, 'done', step=name, stage='Main', stepResult=result, executionTime=5000000, **more)
+planned = os.environ.get('PULO_PLAN', '')
+if planned:
+    for line in planned.splitlines():
+        file, id, one = line.split('|')
+        more = dict(matrix={one.split(':')[0]: one.split(':')[1]}) if one else {}
+        start('legs/' + id, **more)
+        step('legs/' + id, 'Say', ['leg ' + one], **more)
+        say('legs/' + id, 'Job succeeded', jobResult='success', **more)
+    sys.exit(0)
+start(job)
+step(job, 'Say', ['key is ' + os.environ.get('GIVEN', ''), 'base ' + os.path.basename(os.environ['PULO_BASE']), 'files ' + ' '.join(sorted(files))])
+if plan == 'wait':
+    say(job, '⭐ Run Main Wait', step='Wait', stage='Main')
+    time.sleep(600)
+result = 'failure' if plan == 'fail' else 'success'
+step(job, 'Test', ['tested'], result)
+say(job, 'Job ended', jobResult=result)
+if plan == 'pass':
+    start('ci/e2e')
+    step('ci/e2e', 'Test', ['end to end'])
+    say('ci/e2e', 'Job succeeded', jobResult='success')
+sys.exit(1 if plan == 'fail' else 0)
+""",
     "nap.py": "import sys,time\ntime.sleep(float(sys.argv[1]))\nprint('napped')\n",
     "seed.py": """import glob,os,urllib.request
 for path in sorted(glob.glob('db/*.sql')):
@@ -217,6 +266,8 @@ class Pulo:
         os.makedirs(self.repo)
         os.mkdir(f"{self.base}/lib")
         write(f"{self.base}/lib/empty.disk", "\0" * 8)  # the stand-in engine's disk starts empty
+        for name in ("ci.Image", "ci.cpio"):
+            write(f"{self.base}/lib/{name}", "")  # a CI run's VM is a stand-in too
         os.mkdir(self.home, 0o700)
         os.symlink(CACHE, f"{self.home}/images")
         sh("git", "init", "-q", "-b", "main", cwd=self.repo)
@@ -233,6 +284,7 @@ class Pulo:
                         PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), LANGUAGE="de", LC_ALL="de_DE.UTF-8")
         if not lib:
             self.env["PULO_TEST_ENGINE"] = f"{TOOLS}/engine.py"
+            self.env["PULO_TEST_CI"] = f"{TOOLS}/ci.py"
         self.first = first
         self.start()
 
@@ -692,7 +744,7 @@ def case_restart():
     p.start()
     s = p.show(w["id"])
     assert s["status"] == "ready" and s["programs"][0]["id"] == run["id"] and s["programs"][0]["status"] == "running", s
-    p.act(w["id"], "destroy", {"force": True})
+    p.done(p.act(w["id"], "destroy", {"force": True}))
     p.nothing_left()
 
 
@@ -788,7 +840,7 @@ def case_work_is_safe():
     op = p.finished(p.ok("POST", f"{base}/reset", {"code": True}))
     assert op["status"] == "failed", op
     assert sh("git", "symbolic-ref", "HEAD", cwd=p.repo) == head and open(f"{p.repo}/main-only.txt").read() == "main's"
-    p.act(w["id"], "destroy", {"force": True})
+    p.done(p.act(w["id"], "destroy", {"force": True}))
     assert open(f"{p.repo}/main-only.txt").read() == "main's" and not os.path.lexists(path)
     assert len(sh("git", "worktree", "list", cwd=p.repo).splitlines()) == 1
     shutil.rmtree(f"{path}.aside")
@@ -996,6 +1048,198 @@ def case_settings():
     e = p.refused("over_limit", "POST", f"{p.p}/workspaces", {"name": "a"})
     assert "disk" in e["message"] and p.ok("GET", f"{p.p}/workspaces")["workspaces"] == [], e
     assert sh("git", "branch", "--list", "pulo/*", cwd=p.repo) == ""
+
+
+CI_WORKFLOW = """name: ci
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    services:
+      db:
+        image: postgres:17-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "key is $KEY"
+        env: {KEY: '${{ secrets.GIVEN }}', OTHER: '${{ secrets.ABSENT }}'}
+  e2e:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: echo end to end
+"""
+LEGS = """name: legs
+on: [push]
+jobs:
+  m:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: uname -m
+"""
+
+
+def ci_project(name, first):
+    p = Pulo(name, first)
+    write(f"{p.repo}/.github/workflows/ci.yml", CI_WORKFLOW)
+    write(f"{p.repo}/plan.txt", "pass")
+    with open(f"{p.repo}/.gitignore", "a") as f:
+        f.write(".pulo/\n")
+    sh("git", "add", ".", cwd=p.repo)
+    sh("git", "commit", "-qm", "ci", cwd=p.repo)
+    p.open()
+    return p
+
+
+def secrets(p, text, mode=0o600):
+    write(f"{p.repo}/.pulo/ci-secrets", text)
+    os.chmod(f"{p.repo}/.pulo/ci-secrets", mode)
+
+
+def ci_run(p, plan="pass", at=None, workflow="ci.yml", job=""):
+    write(f"{p.repo}/plan.txt", plan)
+    return p.ok("POST", f"{at or p.p}/ci", {"job": job, "workflow": workflow})
+
+
+def ci_show(p, run):
+    return p.ok("GET", f"/v1/ci/{run['id']}")
+
+
+def ci_ended(p, run):
+    return until("the run ends", lambda: (r := ci_show(p, run))["status"] in ("passed", "failed", "stopped") and r)
+
+
+def ci_lines(p, run, job=""):
+    return [l["line"] for l in p.ok("GET", f"/v1/ci/{run['id']}/logs?job={job}")["lines"]]
+
+
+def ci_waits(p, run):
+    until("the run is half way", lambda: any(s["name"] == "Wait" for j in ci_show(p, run)["jobs"] for s in j["steps"]))
+
+
+def ci_left(p):
+    """What a run must not leave: its copy of the code, its VM."""
+    packs = [r for r in os.listdir(f"{p.home}/ci/runs") if os.path.exists(f"{p.home}/ci/runs/{r}/pack")]
+    until("no stand-in is left", lambda: not [c for c in p.programs() if "ci.py" in c])
+    assert not packs, packs
+
+
+def case_ci():
+    """Runs in the daemon with a stand-in for the VM: what goes in, what comes out, and how they end."""
+    p = ci_project("ci", 49900)
+    secrets(p, "GIVEN=s3cr3t\n", 0o644)
+    p.refused("ci_secrets", "POST", f"{p.p}/ci", {})
+    secrets(p, "GIVEN=s3cr3t\nUNASKED=no\n")
+    p.refused("no_workflows", "POST", f"{p.p}/ci", {"workflow": "none.yml"})
+    write(f"{p.repo}/new.txt", "not committed\n")
+
+    r = ci_ended(p, ci_run(p))
+    assert r["status"] == "passed" and [(j["name"], j["arch"], j["status"]) for j in r["jobs"]] == \
+        [("ci/test", "arm64", "passed"), ("ci/e2e", "arm64", "passed")], (r, ci_lines(p, r))
+    assert r["missing_secrets"] == ["ABSENT"] and r["error"] is None and (r["job"], r["workflow"]) == ("", "ci.yml"), r
+    lines = ci_lines(p, r, "test")
+    assert "key is ***" in lines and "new.txt" in lines[2] and "ci-secrets" not in lines[2], lines
+    kept = "".join(open(os.path.join(d, f), errors="replace").read() for d, _, fs in os.walk(f"{p.home}/ci/runs") for f in fs)
+    assert "s3cr3t" not in kept + json.dumps(r), "a secret was written down"
+
+    r = ci_ended(p, ci_run(p, "fail"))
+    assert r["status"] == "failed" and [(j["name"], j["status"]) for j in r["jobs"]] == [("ci/test", "failed"), ("ci/e2e", "skipped")], r
+    assert r["jobs"][1]["note"] == "Needs `test`, which failed." and [(j["id"], j["workflow"]) for j in r["jobs"]] == [("test", "ci.yml"), ("e2e", "ci.yml")], r
+    write(f"{p.repo}/.github/workflows/legs.yml", LEGS)
+    r = ci_ended(p, ci_run(p, workflow="legs.yml"))
+    assert r["status"] == "passed" and [j["name"] for j in r["jobs"]] == ["legs/m (ubuntu-latest)", "legs/m (ubuntu-24.04-arm)"], r
+    assert ci_lines(p, r, "m") == ["leg os:ubuntu-latest", "leg os:ubuntu-24.04-arm"], ci_lines(p, r)
+    write(f"{p.repo}/.github/workflows/legs.yml", LEGS.replace("[ubuntu-latest, ubuntu-24.04-arm]", "${{ fromJSON('[1]') }}"))
+    r = ci_ended(p, ci_run(p, workflow="legs.yml"))
+    assert r["status"] == "failed" and "plain list" in r["error"]["message"] + r["error"]["hint"], r
+
+    # An island's own code, and no room means waiting.
+    w = p.new("a")
+    write(f"{w['path']}/.github/workflows/ci.yml", CI_WORKFLOW)
+    write(f"{w['path']}/plan.txt", "wait")
+    write(f"{w['path']}/only-here.txt", "\n")
+    p.ok("PUT", "/v1/settings", {"memory_mb": 2048})
+    first = p.ok("POST", f"/v1/workspaces/{w['id']}/ci", {})
+    assert first["status"] == "waiting" and "4 GB" in first["waiting_for"] and first["workspace"] == w["id"], first
+    p.ok("PUT", "/v1/settings", {"memory_mb": 12288})
+    ci_waits(p, first)
+    assert "only-here.txt" in ci_lines(p, first)[2], ci_lines(p, first)
+    second = ci_run(p, "wait")
+    assert second["status"] == "waiting" and f"Run {first['id']}" in second["waiting_for"], second
+    # Stopped half way; the next one then starts.
+    stopped = p.ok("POST", f"/v1/ci/{first['id']}/stop")
+    assert stopped["status"] == "stopped" and [j["status"] for j in stopped["jobs"]] == ["skipped", "skipped"], stopped
+    ci_waits(p, second)
+    # A killed daemon: the run is over, with why, and nothing of it is left.
+    p.kill_daemon()
+    until("the stand-in ends by itself", lambda: not [c for c in p.programs() if "ci.py" in c])
+    p.start()
+    r = ci_show(p, second)
+    assert r["status"] == "failed" and "daemon stopped" in r["error"]["message"] + r["error"]["hint"], r
+    ci_left(p)
+    # The same when the run's own process could not say so.
+    third = ci_run(p, "wait")
+    ci_waits(p, third)
+    pid = int(p.sql(f"SELECT pid FROM ci_runs WHERE id = {third['id']}"))
+    os.kill(pid, signal.SIGKILL)
+    r = ci_ended(p, third)
+    assert "unexpectedly" in r["error"]["message"], r
+    ci_left(p)
+    # Removing an island ends its runs.
+    last = p.ok("POST", f"/v1/workspaces/{w['id']}/ci", {})
+    ci_waits(p, last)
+    p.done(p.act(w["id"], "destroy", {"force": True}))
+    got = ci_show(p, last)
+    assert got["status"] == "stopped", got
+    ci_left(p)
+
+
+def case_ci_warm():
+    """Preparing takes its turn, and a warm disk is made after runs, from names alone."""
+    p = ci_project("warm", 49920)
+    assert p.ok("GET", "/v1/ci-setup")["ready"] is False
+    r = ci_ended(p, p.ok("POST", "/v1/ci-setup"))
+    assert r["status"] == "passed" and r["project"] == 0 and not p.ok("GET", "/v1/ci")["runs"], r
+    made = lambda: p.ok("GET", "/v1/ci-setup")["warm"]
+    warmed = lambda: [json.loads(l) for l in open(f"{p.home}/warm.jsonl")] if os.path.exists(f"{p.home}/warm.jsonl") else []
+    assert p.ok("GET", "/v1/ci-setup")["ready"] and made() == []
+
+    first = ci_ended(p, ci_run(p))
+    until("a warm disk", lambda: made() and not p.ok("GET", "/v1/ci-setup")["making"])
+    assert warmed()[-1] == dict(PULO_RUNNERS="arm24", PULO_IMAGES="postgres:17-alpine", PULO_ACTIONS="actions/checkout@v4", input="", keep=warmed()[-1]["keep"])
+    assert "base " + os.path.basename(warmed()[-1]["keep"]) not in ci_lines(p, first)
+    disk = warmed()[-1]["keep"]
+    second = ci_ended(p, ci_run(p))
+    assert f"base {os.path.basename(disk)}" in ci_lines(p, second), ci_lines(p, second)
+    time.sleep(0.3)
+    assert len(warmed()) == 1, "made again with nothing changed"
+
+    # Other images: another disk, and the old one goes. It gives way to a run, and is made after it.
+    write(f"{p.repo}/.github/workflows/ci.yml", CI_WORKFLOW.replace("postgres:17", "postgres:18"))
+    write(f"{p.home}/warm-slow", "")
+    ci_ended(p, ci_run(p))
+    until("it is being made", lambda: p.ok("GET", "/v1/ci-setup")["making"] == "demo")
+    third = ci_run(p, "wait")
+    ci_waits(p, third)
+    assert p.ok("GET", "/v1/ci-setup")["making"] == "" and not [n for n in os.listdir(f"{p.home}/ci/warm") if ".part" in n]
+    os.remove(f"{p.home}/warm-slow")
+    p.ok("POST", f"/v1/ci/{third['id']}/stop")
+    until("the new one", lambda: len(made()) == 1 and os.listdir(f"{p.home}/ci/warm") and not os.path.exists(disk))
+
+    # One that is too old isn't used.
+    disk = warmed()[-1]["keep"]
+    os.utime(disk, (time.time() - 15 * 86400,) * 2)
+    fourth = ci_ended(p, ci_run(p))
+    assert f"base {os.path.basename(disk)}" not in ci_lines(p, fourth), ci_lines(p, fourth)
+    until("made again", lambda: os.path.getmtime(disk) > time.time() - 3600)
+
+    assert p.ok("DELETE", "/v1/ci-setup/warm")["warm"] == [] and not [n for n in os.listdir(f"{p.home}/ci/warm") if n.endswith(".ext4")]
+    ci_ended(p, ci_run(p))
+    until("made after the next run", made)
+    shutil.move(p.repo, p.repo + ".gone")
+    until("it goes with its project", lambda: not made())
 
 
 def case_room_race():
@@ -1544,6 +1788,7 @@ ok = False
 try:
     for name, text in SCRIPTS.items():
         write(f"{TOOLS}/{name}", text)
+        os.chmod(f"{TOOLS}/{name}", 0o755)
     built = f"{W}/daemon_tool"
     if DAEMON:
         shutil.copy(DAEMON, built)  # its path marks what belongs to this run
@@ -1557,8 +1802,12 @@ try:
     watchdog.daemon = True
     watchdog.start()
     cases = [v for k, v in list(globals().items()) if k.startswith("case_") and (k[5:] in sys.argv[1:] or len(sys.argv) == 1 and not k.startswith("case_vm"))]
-    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
-        ok = all(list(pool.map(attempt, cases)))
+    ok = True
+    # The runs' cases go after the rest, so as not to slow what the others kill in the middle.
+    for group in ([c for c in cases if not c.__name__.startswith("case_ci")], [c for c in cases if c.__name__.startswith("case_ci")]):
+        if group:
+            with concurrent.futures.ThreadPoolExecutor(len(group)) as pool:
+                ok = all(list(pool.map(attempt, group))) and ok
 finally:
     clean()
 sys.exit(not ok)

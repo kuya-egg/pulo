@@ -12,6 +12,10 @@ Package {
         Dep { name: "engine", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "image", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
+        Dep { name: "ci", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "outbound", allow_ffi: true }
+        Dep { name: "vz", allow_ffi: true }
+        Dep { name: "wire" }
     ]
     ffi: Ffi { symbols: ["accept", "chmod", "close", "getpid", "ioctl", "kill", "mach_timebase_info", "poll", "proc_listchildpids", "proc_listpgrppids", "proc_listpids", "proc_pid_rusage", "proc_pidfdinfo", "proc_pidinfo", "proc_pidpath", "read", "sysctlbyname", "unlink", "waitpid", "write"] }
 }

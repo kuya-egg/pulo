@@ -10,7 +10,7 @@ const MCP_IDLE_MS: i32 = 200
 /// Clients give up on a call after 60 seconds, so we answer well before.
 const MCP_WAIT_NS: u64 = 45_000_000_000
 
-const MCP_INSTRUCTIONS: str = "Pulo gives you an island of your own: a copy of the code with its own databases and ports. Work only inside your island's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. An island is an island with its apps and databases: `connect` lets yours use an app of another one. Never stop programs that belong to others. Everything in your island stops a while after you leave: 10 minutes, unless the person set otherwise."
+const MCP_INSTRUCTIONS: str = "Pulo gives you an island of your own: a copy of the code with its own databases and ports. Work only inside your island's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. An island is an island with its apps and databases: `connect` lets yours use an app of another one. Never stop programs that belong to others. Check your work with `ci_run`, which runs the project's GitHub workflows here, rather than pushing to see. Everything in your island stops a while after you leave: 10 minutes, unless the person set otherwise."
 
 /// The folder we run in, as the daemon sees it.
 struct Place {
@@ -32,6 +32,7 @@ struct Server {
     /// The islands this session has, each with its presence connection.
     held: Vec<Presence> = []
     waiting: Vec<Waiting> = []
+    runs: Vec<CiWaiting> = []
     wait_ns: u64
 }
 
@@ -46,7 +47,8 @@ fn take_line(mut s: Server, line: [u8])
             .CallTool(request) => handle_call(mut s, request)
             // Nothing goes back for a cancelled call, so stop following it.
             .Cancelled { call, .. } => {
-                if call is .Some(id) { s.waiting.retain { w => w.call != id } }
+                // A run itself goes on.
+                if call is .Some(id) { s.waiting.retain { w => w.call != id }; s.runs.retain { w => w.call != id } }
             }
             _ => {}
         }
@@ -83,6 +85,7 @@ fn mcp_loop(mut s: Server)
         look_around(mut s)
         for i in 0..s.held.len() { keep_presence(mut s.held[i]) }
         follow_waiting(mut s)
+        follow_runs(mut s)
         if !flush(mut s)? { return }
 
         if std.os.term_poll(0, std.os.POLLIN, MCP_IDLE_MS) <= 0 { continue }

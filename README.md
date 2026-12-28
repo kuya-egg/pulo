@@ -49,6 +49,24 @@ pulo disconnect web-fix API_URL
 
 The variable replaces whatever `pulo.yaml` set under that name, and Pulo restarts `web-fix`'s apps. The other island isn't touched, and its databases stay its own.
 
+## Run your CI here
+
+```sh
+pulo ci web-fix            # the GitHub workflows, on the code in web-fix as it is now
+pulo ci                    # in an island's folder, or for the project's own
+pulo ci ls
+pulo ci logs 3 --job test
+pulo ci stop 3
+```
+
+The jobs run with [act](https://github.com/nektos/act) in a throwaway Linux VM with its own Docker and no network card: your Mac connects for it and refuses everything on your network. Nothing is pushed, and there is no account or runner to register. You get a line for every step, the log of whatever failed, and exit code 0 only when every job passed. Runs go one at a time and go on if you close the terminal.
+
+The first run prepares the machine (about 170 MB to download and 0.5 GB of disk; `pulo ci setup` does it ahead). After a run, when nothing is waiting, Pulo keeps a warm disk for the project with the runner images, images and actions its workflows name, never your code, secrets or caches. It takes some gigabytes; `pulo ci setup` says how much and `pulo ci setup --clear` removes it. On the sample workflows that took a run from 221 s to 72 s. Tools a step installs, such as with `setup-go`, are still downloaded each time.
+
+A job gets a secret only from `.pulo/ci-secrets` in your project, `NAME=value` lines, ignored by Git and with mode 600. Workflows run code, so they need `pulo trust` like other commands.
+
+Linux jobs run, `ubuntu-latest` through Rosetta. A `runs-on` from a matrix works when the values are a plain list. macOS and Windows jobs are shown as unsupported. There is no GitHub behind them: `GITHUB_TOKEN` is empty, and caches last one run.
+
 ## The app
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
@@ -86,6 +104,7 @@ Then ask for something like *"make an island called fix-login and fix the login 
 - see every port on your Mac and who uses it, and reserve a free one
 - start and stop programs, restart apps and databases, and read their logs
 - link its island to another island's app, and remove the link
+- run the project's GitHub workflows on its own code, and read what failed
 
 It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
@@ -135,6 +154,7 @@ Building the app needs Xcode, for its icon. Building the Linux side also needs [
 
 ```sh
 guest/kernel/build.sh    # builds the Linux kernel, once
+spike/ci-linux/kernel.sh # builds the kernel of CI jobs, once
 tools/empty-disk.sh      # makes an empty Linux disk, once
 tools/build.sh           # builds dist/pulo
 tools/build-app.sh       # builds dist/Pulo.app, with dist/pulo inside
@@ -143,6 +163,8 @@ tests/workspaces.py      # the demo: three agents, one wrecked database, one res
 tests/agents.py          # agents that crash, come back and leave (--claude uses Claude Code)
 tests/app.py             # the app, worked through its own buttons, from first launch to a crash
 tests/commands.py        # what the commands say, with a pretend daemon
+tests/ci.py              # `pulo ci` and the daemon's runs, with real VMs
+packages/ci/test.py      # a CI job's VM, its setup and the sample workflows
 tests/mcp.py             # the agents' tools, with a pretend daemon
 packages/daemon/test.py  # keeps your work safe, even when Pulo is killed (add "vm" for real VMs)
 tests/pulo.py            # `pulo box`, from run to rm

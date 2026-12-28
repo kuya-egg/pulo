@@ -77,3 +77,37 @@ namespace client
 @derive(std.Json) pub struct DestroyOrder { pub force: bool }
 @derive(std.Json) pub struct RestartOrder { pub name: str }
 @derive(std.Json) pub struct LinkOrder { pub to: i64, pub app: str, pub name: str }
+
+// A run of a project's workflows. `status` is waiting, preparing, running, passed, failed or
+// stopped; a job's is running, passed, failed, skipped or unsupported.
+@derive(std.Json) pub struct CiStep { pub name: str, pub status: str, pub ms: i64 = 0 }
+/// `matrix` is the leg's values as JSON, or "". `note` says why a job didn't run. `id` and
+/// `workflow` (the file) are what to ask for to run this job alone, "" when they can't be told.
+@derive(std.Json) pub struct CiJob { pub name: str, pub arch: str, pub matrix: str, pub status: str, pub ms: i64, pub steps: Vec<CiStep>, pub note: str = "", pub id: str = "", pub workflow: str = "" }
+/// `workspace` is 0 for a run of the project's own folder. `waiting_for` says what a waiting run
+/// waits for.
+@derive(std.Json) pub struct CiRun {
+    pub id: i64
+    pub workspace: i64
+    pub project: i64
+    /// What was asked for, so it can be asked again: one job or one workflow file, "" for all.
+    pub job: str
+    pub workflow: str
+    pub status: str
+    pub started_ms: i64
+    pub ms: i64
+    pub jobs: Vec<CiJob>
+    pub missing_secrets: Vec<str>
+    pub error: Option<Problem>
+    pub waiting_for: str = ""
+}
+@derive(std.Json) pub struct CiRuns { pub runs: Vec<CiRun> }
+/// `job` and `step` are "" for what belongs to none. `next` is what to send as `after`.
+@derive(std.Json) pub struct CiLine { pub job: str, pub step: str, pub line: str }
+@derive(std.Json) pub struct CiLog { pub lines: Vec<CiLine>, pub next: i64 }
+@derive(std.Json) pub struct CiOrder { pub job: str, pub workflow: str }
+
+/// A project's warm disk: its jobs' images and actions, ready on the Mac.
+@derive(std.Json) pub struct CiWarm { pub project: str, pub bytes: i64, pub made_ms: i64 }
+/// What this Mac has ready for CI. `making` names the project whose warm disk is being made, or "".
+@derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "" }

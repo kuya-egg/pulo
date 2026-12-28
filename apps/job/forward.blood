@@ -1,5 +1,5 @@
 /// Carries the job's TCP connections and DNS questions to the Mac. nftables sends everything that
-/// would leave the VM to these ports; each then goes over one of the vsock connections the Mac keeps
+/// would leave the VM to these ports (setting up has its own way, `ubuntu.blood`); each then goes over one of the vsock connections the Mac keeps
 /// open to us, with where it wanted to go. See `packages/outbound` for what is written on them.
 ///
 /// Nothing here protects anything: the job is root and may replace this. The Mac checks every request.
@@ -47,31 +47,50 @@ fn listen_on(family: i32, kind: i32, address: [u8]) -> i32 needs { Lx } fails { 
     fd
 }
 
-/// What the Mac's vsock connections and the job's clients arrive on.
-struct Doors { vsock: i32, tcp4: i32, tcp6: i32, names4: i32, names6: i32, udp4: i32, udp6: i32 }
+/// A port the job's clients arrive on, and how they ask: `TCP`, or a question by `DNS_UDP` or `DNS_TCP`.
+struct Door { fd: i32, kind: u8, six: bool }
 
-fn open_doors() -> Doors needs { Lx } fails { std.os.Errno } {
+/// Where the Mac's vsock connections and the job's clients arrive. With `direct`, a client says where
+/// it wants to go by the address it connects to; else nftables has sent it here.
+struct Doors { vsock: i32, all: Vec<Door>, direct: bool }
+
+fn door(kind: u8, address: [u8], port: u16) -> Door needs { Lx } fails { std.os.Errno } {
+    let six = address.len() == 16
+    let at = socket_address(address, port)
+    let fd = listen_on(if six { AF_INET6 } else { AF_INET }, if kind == DNS_UDP { DGRAM } else { STREAM }, at.view_of())?
+    Door { fd: fd, kind: kind, six: six }
+}
+
+/// `direct` is for setting up, when every address is the VM's own (`ubuntu.blood`): ports 80 and 443
+/// on all of them, and names on `127.0.0.1`.
+fn open_doors(direct: bool) -> Doors needs { Lx } fails { std.os.Errno } {
     let vsock = std.bytes.Bytes.new() // struct sockaddr_vm, any peer
     vsock.push_u16_le(40)
     vsock.push_u16_le(0)
     vsock.push_u32_le(SPARE_PORT)
     vsock.push_u32_le(0xFFFF_FFFF)
     vsock.push_u32_le(0)
-    let four = here(false)
-    let six = here(true)
-    Doors {
-        vsock: listen_on(AF_VSOCK, STREAM, vsock.view_of())?
-        tcp4: listen_on(AF_INET, STREAM, socket_address(four.view_of(), OUT_PORT).view_of())?
-        tcp6: listen_on(AF_INET6, STREAM, socket_address(six.view_of(), OUT_PORT).view_of())?
-        names4: listen_on(AF_INET, STREAM, socket_address(four.view_of(), 53).view_of())?
-        names6: listen_on(AF_INET6, STREAM, socket_address(six.view_of(), 53).view_of())?
-        udp4: listen_on(AF_INET, DGRAM, socket_address(four.view_of(), 53).view_of())?
-        udp6: listen_on(AF_INET6, DGRAM, socket_address(six.view_of(), 53).view_of())?
+    let all: Vec<Door> = []
+    if direct {
+        let any: Vec<u8> = [0, 0, 0, 0]
+        all.push(door(TCP, any.view_of(), 80)?)
+        all.push(door(TCP, any.view_of(), 443)?)
+        let lo: Vec<u8> = [127, 0, 0, 1]
+        all.push(door(DNS_TCP, lo.view_of(), 53)?)
+        all.push(door(DNS_UDP, lo.view_of(), 53)?)
+    } else {
+        for address in [here(false), here(true)] {
+            all.push(door(TCP, address.view_of(), OUT_PORT)?)
+            all.push(door(DNS_TCP, address.view_of(), 53)?)
+            all.push(door(DNS_UDP, address.view_of(), 53)?)
+        }
     }
+    Doors { vsock: listen_on(AF_VSOCK, STREAM, vsock.view_of())?, all: all, direct: direct }
 }
 
-/// A client waiting for a connection to the Mac: a TCP connection (`fd`), or one UDP question.
-struct Want { fd: i32, kind: u8, six: bool, from: Vec<u8>, question: Vec<u8> }
+/// A client waiting for a connection to the Mac: a TCP connection (`fd`), or one UDP question, which
+/// is answered through `door`.
+struct Want { fd: i32, door: i32, kind: u8, six: bool, from: Vec<u8>, question: Vec<u8> }
 
 const TCP: u8 = 1
 const DNS_UDP: u8 = 2
@@ -90,12 +109,13 @@ fn copy(from: i32, to: i32) needs { Lx } fails { std.os.Errno } {
     let _ = Lx.shutdown(to, 1)
 }
 
-/// A redirected TCP connection: ask where it was going and tell the Mac.
-fn carry_tcp(mac: i32, client: i32, six: bool) needs { Lx } fails { std.os.Errno } {
+/// A TCP connection: ask where it was going and tell the Mac.
+fn carry_tcp(mac: i32, client: i32, six: bool, direct: bool) needs { Lx } fails { std.os.Errno } {
     let original: Vec<u8> = Vec.filled<u8>(28, 0)
     let size: Vec<u32> = [28]
     // SO_ORIGINAL_DST (IP6T_SO_ORIGINAL_DST) at SOL_IP or SOL_IPV6
-    let _ = Lx.getsockopt(client, if six { 41 } else { 0 }, 80, mut original, mut size)?
+    if direct { let _ = Lx.getsockname(client, mut original, mut size)? }
+    else { let _ = Lx.getsockopt(client, if six { 41 } else { 0 }, 80, mut original, mut size)? }
     let ask = std.bytes.Bytes.new()
     ask.push_byte(TCP)
     ask.push_byte(if six { 6 } else { 4 })
@@ -126,7 +146,7 @@ fn ask(mac: i32, kind: u8, question: [u8]) needs { Lx } fails { std.os.Errno } {
 }
 
 fn serve(mac: i32, w: Want, d: Doors) needs { Lx } fails { std.os.Errno } {
-    if w.kind == TCP { carry_tcp(mac, w.fd, w.six)?; return }
+    if w.kind == TCP { carry_tcp(mac, w.fd, w.six, d.direct)?; return }
     if w.kind == DNS_UDP {
         ask(mac, DNS_UDP, w.question.view_of())?
         let head: Vec<u8> = [0, 0]
@@ -135,7 +155,7 @@ fn serve(mac: i32, w: Want, d: Doors) needs { Lx } fails { std.os.Errno } {
         if length > 4096 { return }
         let reply: Vec<u8> = Vec.filled<u8>(length, 0)
         if read_full(mac, mut reply)? != length { return }
-        let _ = Lx.sendto(if w.six { d.udp6 } else { d.udp4 }, reply.view_of(), 0, w.from.view_of(), w.from.len().to_u32())?
+        let _ = Lx.sendto(w.door, reply.view_of(), 0, w.from.view_of(), w.from.len().to_u32())?
         return
     }
     let head: Vec<u8> = [0, 0]
@@ -158,10 +178,9 @@ fn forward(d: Doors) needs { Lx } fails { std.os.Errno } {
     while true {
         // While too many wait, new clients stay in the kernel's queue.
         let room = waiting.len() < WAITING
-        let fds: Vec<PollFd> = []
-        for door in [d.vsock, d.tcp4, d.tcp6, d.names4, d.names6, d.udp4, d.udp6] {
-            fds.push(PollFd { fd: if room || door == d.vsock { door } else { -1 }, events: 1, revents: 0 })
-        }
+        let fds: Vec<PollFd> = [PollFd { fd: d.vsock, events: 1, revents: 0 }]
+        for one in d.all { fds.push(PollFd { fd: if room { one.fd } else { -1 }, events: 1, revents: 0 }) }
+        let first = fds.len()
         // The Mac says nothing before we do, so anything on a spare connection means it is gone.
         for fd in spare { fds.push(PollFd { fd: fd, events: 1, revents: 0 }) }
         let count = fds.len()
@@ -169,34 +188,37 @@ fn forward(d: Doors) needs { Lx } fails { std.os.Errno } {
         if n <= 0 { continue }
         let still: Vec<i32> = []
         for i in 0..spare.len() {
-            if fds[7 + i].revents != 0 { let _ = Lx.close(spare[i]) } else { still.push(spare[i]) }
+            if fds[first + i].revents != 0 { let _ = Lx.close(spare[i]) } else { still.push(spare[i]) }
         }
         spare = still
         if fds[0].revents != 0 {
             let fd = accept_from(d.vsock)
             if fd >= 0 { spare.push(fd) }
         }
-        for i in 1u64..5 {
-            if fds[i].revents == 0 { continue }
-            let fd = accept_from(fds[i].fd)
-            if fd >= 0 { waiting.push(Want { fd: fd, kind: if i < 3 { TCP } else { DNS_TCP }, six: i == 2 || i == 4, from: [], question: [] }) }
-        }
-        for i in 5u64..7 {
-            if fds[i].revents == 0 { continue }
+        for i in 0..d.all.len() {
+            if fds[1 + i].revents == 0 { continue }
+            let one = d.all[i]
+            if one.kind != DNS_UDP {
+                let fd = accept_from(one.fd)
+                if fd >= 0 { waiting.push(Want { fd: fd, door: one.fd, kind: one.kind, six: one.six, from: [], question: [] }) }
+                continue
+            }
             let question: Vec<u8> = Vec.filled<u8>(4096, 0)
             let from: Vec<u8> = Vec.filled<u8>(28, 0)
             let size: Vec<u32> = [28]
-            let got = Lx.recvfrom(fds[i].fd, mut question, 0, mut from, mut size) catch { std.os.Errno { .. } => -1i64 }
+            let got = Lx.recvfrom(one.fd, mut question, 0, mut from, mut size) catch { std.os.Errno { .. } => -1i64 }
             if got <= 0 { continue }
             question.truncate(got.to_u64())
             from.truncate(size[0].to_u64())
-            waiting.push(Want { fd: -1, kind: DNS_UDP, six: i == 6, from: from, question: question })
+            waiting.push(Want { fd: -1, door: one.fd, kind: DNS_UDP, six: one.six, from: from, question: question })
         }
         let next: u64 = 0
         while next < waiting.len() && !spare.is_empty() {
             let mac = spare.pop() catch { std.NotFound { .. } => -1i32 }
             if Lx.fork()? == 0 {
-                for door in [d.vsock, d.tcp4, d.tcp6, d.names4, d.names6] { let _ = Lx.close(door) }
+                let _ = Lx.close(d.vsock)
+                // The UDP ports stay: an answer goes back through one.
+                for one in d.all { if one.kind != DNS_UDP { let _ = Lx.close(one.fd) } }
                 for fd in spare { let _ = Lx.close(fd) }
                 for i in 0..waiting.len() { if i != next && waiting[i].fd >= 0 { let _ = Lx.close(waiting[i].fd) } }
                 let _ = try serve(mac, waiting[next], d)

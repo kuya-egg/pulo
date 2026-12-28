@@ -41,7 +41,12 @@ set -- --json --concurrent-jobs 1 --env RUNNER_TOOL_CACHE=/tmp/tool-cache --pull
     --secret-file /dev/null --env-file /dev/null --var-file /dev/null --input-file /dev/null \
     -P ubuntu-latest=$amd24 -P ubuntu-24.04=$amd24 -P ubuntu-22.04=$amd22 -P ubuntu-24.04-arm=$arm24 -P ubuntu-22.04-arm=$arm22 "$@"
 status=0
-if [ -z "${PULO_MATRICES:-}" ]; then
+if [ -n "${PULO_PLAN:-}" ]; then
+    # A `file|job|key:value` a line: a matrix that chooses the runner, one value at a time.
+    while IFS='|' read -r file job one; do
+        act "$@" -W ".github/workflows/$file" ${job:+--job "$job"} ${one:+--matrix "$one"} 2>&1 </dev/null || status=$?
+    done <<< "$PULO_PLAN"
+elif [ -z "${PULO_MATRICES:-}" ]; then
     act "$@" 2>&1 || status=$?
 else
     while IFS= read -r one; do act "$@" --matrix "$one" 2>&1 </dev/null || status=$?; done <<< "$PULO_MATRICES"
@@ -49,32 +54,86 @@ fi
 exit $status
 "#
 
-/// What makes the disk the next jobs start from: the images, pulled, never run, with those the
-/// workflows name (`image:`, `container:`), and their actions, which a dry run of act fetches. Nothing
-/// of the folder runs, and it is removed again.
+/// What makes the disk the next jobs start from: the runner images, the images the workflows name
+/// (`image:`, `container:`) and their public actions, which a dry run of act fetches. It is given only
+/// those names: no code, secrets or caches of a job can end up on the disk.
 const WARM: str = r#"
 set -eu
-name=$1
-in=/tmp/pulo-input
-mkdir -p $in
-sudo cat /dev/vdb | tar -xf - -C $in
-mkdir $in/code && tar -xf $in/code.tar -C $in/code
-for image in $amd24 $arm24; do docker pull -q $image; done
-sed -nE "s/^[[:space:]-]*(image|container):[[:space:]]*[\"']?([A-Za-z0-9._\/-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?)[\"']?[[:space:]]*(#.*)?\$/\2/p" \
-    $in/code/.github/workflows/*.y*ml | sort -u | while read -r image; do docker pull -q "$image" || echo "not pulled: $image"; done
-# A dry run of the workflows themselves crashes act on a service with a health check, so the actions
-# are named in a workflow of our own, with nothing else in it.
-mkdir -p $in/fetch/.github/workflows && git -C $in/fetch init -q
+for one in $PULO_RUNNERS; do docker pull -q "${!one}"; done
+for image in $PULO_IMAGES; do docker pull -q "$image" || echo "not pulled: $image"; done
+dir=/tmp/pulo-warm
+mkdir -p $dir/.github/workflows && git -C $dir init -q
 {
     printf 'on: push\njobs:\n  fetch:\n    runs-on: ubuntu-24.04-arm\n    steps:\n'
-    sed -nE "s/^[[:space:]-]*uses:[[:space:]]*[\"']?([A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+@[A-Za-z0-9._\/-]+).*/      - uses: \1/p" \
-        $in/code/.github/workflows/*.y*ml | sort -u
-} > $in/fetch/.github/workflows/fetch.yml
-(cd $in/fetch && act -n -P ubuntu-24.04-arm=$arm24 >$in/act.log 2>&1) || { echo "not every action was fetched:"; grep -v '^$' $in/act.log | tail -5; }
-rm -rf $in
-du -sh $HOME/.cache/act 2>/dev/null
+    for action in $PULO_ACTIONS; do printf '      - uses: %s\n' "$action"; done
+} > $dir/.github/workflows/fetch.yml
+if [ -n "$PULO_ACTIONS" ]; then
+    (cd $dir && act -n -P ubuntu-24.04-arm=$arm24 >$dir/act.log 2>&1) || { echo "not every action was fetched:"; grep -v '^$' $dir/act.log | tail -5; }
+fi
+rm -rf $dir
+du -sh $HOME/.cache/act 2>/dev/null || true
 docker system df
 "#
+
+/// The names a warm disk is made from, each list sorted and separated by spaces.
+pub struct Wanted {
+    /// Of `PLATFORMS`: `amd24`, `arm24`, `amd22`, `arm22`.
+    pub runners: str
+    pub images: str
+    pub actions: str
+}
+
+fn is_plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_name(b) || b == 45 || b == 46 || b == 47 || b == 58 || b == 64) { return false }
+    }
+    s != "" && !s.starts_with("-") && !s.starts_with(".")
+}
+
+fn listed(mut found: Vec<str>) -> str {
+    found.sort()
+    std.text.join(found, " ")
+}
+
+/// Read from the workflows' text, leaving out what isn't written plainly.
+pub fn wanted(text: str) -> Wanted {
+    let images: Vec<str> = []
+    let actions: Vec<str> = []
+    let runners: Vec<str> = []
+    for raw in text.lines() {
+        let line = uncommented(raw).trim().clone()
+        if line.starts_with("- ") { line = line[2..line.len()].trim().clone() }
+        for (key, label) in [("ubuntu-latest", "amd24"), ("ubuntu-24.04", "amd24"), ("ubuntu-22.04", "amd22")] {
+            if says(line, key) && !runners.contains(label.clone()) { runners.push(label.clone()) }
+        }
+        for (key, label) in [("ubuntu-24.04-arm", "arm24"), ("ubuntu-22.04-arm", "arm22")] {
+            if says(line, key) && !runners.contains(label.clone()) { runners.push(label.clone()) }
+        }
+        for key in ["image:", "container:", "uses:"] {
+            if !line.starts_with(key) { continue }
+            let value = unquoted(line[key.len()..line.len()].trim())
+            if !is_plain(value) { continue }
+            if key == "uses:" {
+                if value.contains("/") && value.contains("@") && !value.starts_with("docker:") && !actions.contains(value.clone()) { actions.push(value.clone()) }
+            } else if !images.contains(value.clone()) { images.push(value.clone()) }
+        }
+    }
+    Wanted { runners: listed(mut runners), images: listed(mut images), actions: listed(mut actions) }
+}
+
+/// Whether `label` is in the line as a whole word.
+fn says(line: str, label: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = line.find_from(label, from) catch { std.NotFound { .. } => { return false } }
+        let end = at + label.len()
+        let after = if end < line.len() { line.byte(end) } else { 32u8 }
+        if !(is_name(after) || after == 45 || after == 46) { return true }
+        from = end
+    }
+    false
+}
 
 pub struct Workflow {
     /// The folder; its `.github/workflows` are run.
@@ -83,8 +142,12 @@ pub struct Workflow {
     pub secrets: Vec<str> = []
     /// One job of the workflows (act's `--job`), or all.
     pub job: str = ""
+    /// One file of `.github/workflows` (act's `-W`), or all.
+    pub file: str = ""
     /// `key:value` of a matrix (act's `--matrix`), each run by itself.
     pub matrices: Vec<str> = []
+    /// What `plan` made of a matrix that chooses the runner; empty to run everything at once.
+    pub plan: Vec<str> = []
 }
 
 fn ok() -> std.sys.Exit { .Code { code: 0 } }
@@ -121,7 +184,8 @@ pub fn pack(folder: str, staging: str) -> str needs { std.sys.Fs, std.sys.Proces
         // Files deleted but not yet committed are still listed.
         let names = std.bytes.Bytes.new()
         for name in listed.stdout.split("\0") {
-            if name != "" && (std.sys.Fs.exists("$folder/$name") catch { std.sys.IoError { .. } => false }) {
+            // A project's secrets for its jobs are given by name, never as a file.
+            if name != "" && name != ".pulo/ci-secrets" && (std.sys.Fs.exists("$folder/$name") catch { std.sys.IoError { .. } => false }) {
                 names.push_str(name)
                 names.push_byte(0)
             }
@@ -140,21 +204,30 @@ pub fn pack(folder: str, staging: str) -> str needs { std.sys.Fs, std.sys.Proces
     let args: Vec<str> = ["-C", staging.clone(), "-cf", "$staging/input.tar"]
     for p in parts { args.push(p.clone()) }
     tar(args)?
+    // Only what the VM reads stays, so there is one copy of the code to remove.
+    for part in ["names", "code.tar", "repo.bundle"] { let _ = try std.sys.Fs.remove("$staging/$part") }
     "$staging/input.tar"
 }
 
-/// The text of every workflow file.
-pub fn workflows(folder: str) -> str needs { std.sys.Fs } fails { Failed } {
+/// The text of every workflow file, or of `file` alone.
+pub fn workflows(folder: str, file: str = "") -> str needs { std.sys.Fs } fails { Failed } {
+    let all = ""
+    for (_, text) in workflow_files(folder, file)? { all = "$all\n$text" }
+    all
+}
+
+/// Each workflow file's name and text, or `file`'s alone.
+pub fn workflow_files(folder: str, file: str = "") -> Vec<(str, str)> needs { std.sys.Fs } fails { Failed } {
     let dir = "$folder/.github/workflows"
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { fail Failed { why: "no .github/workflows in $folder" } } }
     let names: Vec<str> = []
-    for e in entries { if e.name.ends_with(".yml") || e.name.ends_with(".yaml") { names.push(e.name.clone()) } }
-    if names.is_empty() { fail Failed { why: "no workflow files in $dir" } }
+    for e in entries { if (e.name.ends_with(".yml") || e.name.ends_with(".yaml")) && (file == "" || e.name == file) { names.push(e.name.clone()) } }
+    if names.is_empty() { fail Failed { why: if file == "" { "no workflow files in $dir" } else { "there is no workflow $file in $dir" } } }
     names.sort()
-    let all = ""
+    let all: Vec<(str, str)> = []
     for n in names {
         let text = std.sys.Fs.read_text("$dir/$n") catch { _ => { fail Failed { why: "can't read $dir/$n" } } }
-        all = "$all\n$text"
+        all.push((n.clone(), move text))
     }
     all
 }
@@ -200,10 +273,28 @@ pub fn unrunnable(text: str, matrices: Vec<str>) -> Vec<str> {
     keys
 }
 
+/// The last part of the folder's path, as a name `act` and Git accept.
+pub fn name_of(folder: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in folder.split("/") {
+        if part == "" || part == "." || part == ".." { continue }
+        out.clear()
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let fine = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+            out.push_byte(if fine { b } else { 45 })
+        }
+    }
+    if out.len() == 0 { return "project" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Sets up `job` to run the workflows.
 pub fn run_workflows(mut job: Job, w: Workflow, name: str) {
     let command: Vec<str> = ["bash", "-c", "$PLATFORMS$RUN", "workflow", name.clone()]
-    if w.job != "" { command.push("--job"); command.push(w.job.clone()) }
+    // With a plan, each of its lines says which file and job.
+    if w.plan.is_empty() && w.file != "" { command.push("-W"); command.push(".github/workflows/${w.file}") }
+    if w.plan.is_empty() && w.job != "" { command.push("--job"); command.push(w.job.clone()) }
     let env: Vec<str> = []
     for s in w.secrets {
         env.push(s.clone())
@@ -211,14 +302,16 @@ pub fn run_workflows(mut job: Job, w: Workflow, name: str) {
         command.push(s[0..(s.find("=") ?? s.len())].clone())
     }
     env.push("PULO_MATRICES=${std.text.join(w.matrices.clone(), "\n")}")
+    env.push("PULO_PLAN=${std.text.join(w.plan.clone(), "\n")}")
     let collect = if job.collected == "" { "" } else { "/home/runner/artifacts" }
     job.order = wire.Order { command: command, env: env, root: false, collect: collect, save: false }
     job.events = true
 }
 
-/// Sets up `job` to fill the disk that later jobs of this folder start from.
-pub fn warm_up(mut job: Job, name: str) {
-    job.order = wire.Order { command: ["bash", "-c", "$PLATFORMS$WARM", "warm", name.clone()], env: [], root: false, collect: "", save: true }
+/// Sets up `job` to fill the disk that later jobs of a project start from.
+pub fn warm_up(mut job: Job, w: Wanted) {
+    let env: Vec<str> = ["PULO_RUNNERS=${w.runners}", "PULO_IMAGES=${w.images}", "PULO_ACTIONS=${w.actions}"]
+    job.order = wire.Order { command: ["bash", "-c", "$PLATFORMS$WARM"], env: env, root: false, collect: "", save: true }
 }
 
 test "missing secrets and matrix runners are seen" {

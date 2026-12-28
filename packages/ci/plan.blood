@@ -1,0 +1,211 @@
+/// What the daemon needs to know of a workflow before act runs it: its jobs, what each needs, and the
+/// values of a matrix that chooses the runner. Read from the plain forms of YAML people write; what
+/// is written otherwise is said to be unreadable rather than guessed at.
+namespace ci
+
+pub struct JobSpec {
+    /// The workflow's file, the job's id, and its name as act shows it, or "" when an expression
+    /// makes it.
+    pub file: str
+    pub id: str
+    pub name: str
+    pub needs: Vec<str>
+    /// The matrix key that chooses the runner and the values it takes; "" when none does.
+    pub key: str
+    pub values: Vec<str>
+    /// Why the values couldn't be read; "" when they could.
+    pub unread: str
+}
+
+/// A line without its comment.
+fn uncommented(line: str) -> str {
+    if line.trim().starts_with("#") { return "" }
+    let at = line.find(" #") catch { std.NotFound { .. } => { return line.clone() } }
+    line[0..at].clone()
+}
+
+fn unquoted(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) { return t[1..t.len() - 1].clone() }
+    t.clone()
+}
+
+/// `a`, `[a, b]` or nothing.
+fn flow(value: str) -> Vec<str> {
+    let v = value.trim()
+    let out: Vec<str> = []
+    let inner = if v.starts_with("[") && v.ends_with("]") { v[1..v.len() - 1].clone() } else { v.clone() }
+    for part in inner.split(",") {
+        let one = unquoted(part)
+        if one != "" { out.push(one) }
+    }
+    out
+}
+
+/// The `KEY` of `$${{ matrix.KEY }}`, or "" for anything else.
+fn matrix_key(value: str) -> str {
+    let v = unquoted(value)
+    if !v.starts_with("$${{") || !v.ends_with("}}") { return "" }
+    let inner = v[3..v.len() - 2].trim()
+    if !inner.starts_with("matrix.") { return "" }
+    let key = inner[7..inner.len()].clone()
+    for i in 0..key.len() { if !(is_name(key.byte(i)) || key.byte(i) == 45) { return "" } }
+    key
+}
+
+/// A job while its lines are read.
+struct Reading { id: str, name: str, needs: Vec<str>, runs_on: str, matrix: Map<str, Vec<str>>, extra: bool, computed: bool }
+
+fn done(file: str, workflow: str, r: Reading) -> JobSpec {
+    let key = matrix_key(r.runs_on)
+    let spec = JobSpec {
+        file: file.clone(), id: r.id.clone(), name: "", needs: r.needs.clone(), key: key.clone(), values: [], unread: ""
+    }
+    let shown = if r.name == "" { r.id.clone() } else { r.name.clone() }
+    if !shown.contains("$${{") { spec.name = "$workflow/$shown" }
+    if key == "" {
+        if r.runs_on.contains("matrix.") { spec.unread = "its runs-on is more than $${{ matrix.KEY }}" }
+        return spec
+    }
+    spec.values = r.matrix.lookup(key) ?? []
+    let plain = spec.values.all { v => is_plain(v) }
+    if r.computed || spec.values.is_empty() || !plain { spec.unread = "matrix.$key isn't a plain list" }
+    else if r.extra { spec.unread = "its matrix has include or exclude" }
+    spec
+}
+
+/// The jobs of one workflow file.
+pub fn jobs_in(file: str, text: str) -> Vec<JobSpec> {
+    let found: Vec<Reading> = []
+    let workflow = file.clone()
+    let in_jobs = false
+    let job_at: u64 = 0
+    let prop_at: u64 = 0
+    // The list being read on the lines below its key: "needs", or a matrix key.
+    let list = ""
+    let list_at: u64 = 0
+    let matrix_at: u64 = 0
+    let value_at: u64 = 0
+    for raw in text.lines() {
+        let line = uncommented(raw)
+        let body = line.trim().clone()
+        if body == "" { continue }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) == 32 { at += 1 }
+        let colon = body.find(":") catch { std.NotFound { .. } => body.len() }
+        let key = unquoted(body[0..colon])
+        let value = if colon < body.len() { body[colon + 1..body.len()].trim().clone() } else { "" }
+        if at == 0 {
+            if key == "name" { workflow = unquoted(value) }
+            in_jobs = key == "jobs"
+            job_at = 0
+            continue
+        }
+        if !in_jobs { continue }
+        if job_at == 0 { job_at = at }
+        if at == job_at && !body.starts_with("-") {
+            found.push(Reading { id: move key, name: "", needs: [], runs_on: "", matrix: Map.new<str, Vec<str>>(), extra: false, computed: false })
+            prop_at = 0
+            list = ""
+            matrix_at = 0
+            continue
+        }
+        if found.is_empty() { continue }
+        let i = found.len() - 1
+        if list != "" && body.starts_with("- ") && at >= list_at {
+            let item = unquoted(body[2..body.len()])
+            if list == "needs" { found[i].needs.push(item) }
+            else {
+                let values = found[i].matrix.lookup(list) ?? []
+                values.push(item)
+                found[i].matrix.insert(list.clone(), move values)
+            }
+            continue
+        }
+        list = ""
+        if prop_at == 0 { prop_at = at }
+        if at == prop_at {
+            matrix_at = 0
+            if key == "name" { found[i].name = unquoted(value) }
+            else if key == "needs" { if value == "" { list = "needs"; list_at = at } else { found[i].needs = flow(value) } }
+            else if key == "runs-on" { found[i].runs_on = value.clone() }
+            continue
+        }
+        if key == "matrix" && matrix_at == 0 {
+            matrix_at = at
+            value_at = 0
+            if value != "" { found[i].computed = true }
+            continue
+        }
+        if matrix_at == 0 || at <= matrix_at { matrix_at = 0; continue }
+        if value_at == 0 { value_at = at }
+        if at != value_at { continue }
+        if key == "include" || key == "exclude" { found[i].extra = true }
+        else if value == "" { list = key.clone(); list_at = at }
+        else if value.starts_with("[") && value.ends_with("]") { found[i].matrix.insert(key.clone(), flow(value)) }
+    }
+    let out: Vec<JobSpec> = []
+    for r in found { out.push(done(file, workflow, r)) }
+    out
+}
+
+/// The jobs asked for and what they need, or all of them for "".
+pub fn chosen(specs: Vec<JobSpec>, job: str) -> Vec<JobSpec> {
+    if job == "" { return specs.clone() }
+    let want: Vec<str> = [job.clone()]
+    let at: u64 = 0
+    while at < want.len() {
+        for s in specs { if s.id == want[at] { for n in s.needs { if !want.contains(n) { want.push(n.clone()) } } } }
+        at += 1
+    }
+    let out: Vec<JobSpec> = []
+    for s in specs { if want.contains(s.id) { out.push(s.clone()) } }
+    out
+}
+
+pub struct Unplanned { pub why: str }
+
+/// How to run `specs` when a matrix chooses a runner: act gives every leg the same one, so each
+/// value runs by itself. A `file|job|key:value` a line; nothing when no matrix does. `job` is the one
+/// asked for, or "".
+pub fn plan(specs: Vec<JobSpec>, job: str) -> Vec<str> fails { Unplanned } {
+    if !(specs.any { s => s.key != "" || s.unread != "" }) { return [] }
+    let out: Vec<str> = []
+    for s in specs {
+        let needed = specs.any { other => other.file == s.file && other.needs.contains(s.id) }
+        // act runs what a job needs along with it.
+        if job == "" && needed {
+            if s.key != "" || s.unread != "" { fail Unplanned { why: "job ${s.id} chooses its runner from the matrix and other jobs need it" } }
+            continue
+        }
+        if job != "" && s.id != job {
+            if s.key != "" || s.unread != "" { fail Unplanned { why: "job ${s.id} chooses its runner from the matrix and $job needs it" } }
+            continue
+        }
+        if s.unread != "" { fail Unplanned { why: "job ${s.id}: ${s.unread}" } }
+        if s.key == "" { out.push("${s.file}|${s.id}|") }
+        for v in s.values { out.push("${s.file}|${s.id}|${s.key}:$v") }
+    }
+    out
+}
+
+test "jobs, what they need and the runners a matrix chooses" {
+    let text = "name: ci # the name\non: [push]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n  test:\n    name: Test\n    needs: [lint]\n    strategy:\n      matrix:\n        os: [ubuntu-latest, 'ubuntu-24.04-arm']\n        go:\n        - '1.23'\n    runs-on: $${{ matrix.os }}\n    steps:\n      - run: |\n          jobs: not one\n"
+    let specs = jobs_in("ci.yml", text)
+    assert specs.len() == 2 && specs[0].name == "ci/lint" && specs[1].name == "ci/Test" && specs[1].needs == ["lint"]
+    assert specs[1].key == "os" && specs[1].values == ["ubuntu-latest", "ubuntu-24.04-arm"] && specs[1].unread == ""
+    assert plan(specs, "")? == ["ci.yml|test|os:ubuntu-latest", "ci.yml|test|os:ubuntu-24.04-arm"]
+    assert plan(chosen(specs, "lint"), "lint")?.is_empty()
+    assert chosen(specs, "test").len() == 2
+    for bad in ["        os: $${{ fromJSON(needs.x.outputs.y) }}", "        os: [ubuntu-latest]\n        include: [{os: x}]", "        other: [a]"] {
+        let one = jobs_in("a.yml", "jobs:\n  j:\n    runs-on: $${{ matrix.os }}\n    strategy:\n      matrix:\n$bad\n")
+        assert one[0].unread != "" && (try plan(one, "")).is_err()
+    }
+    let block = jobs_in("a.yml", "jobs:\n  j:\n    needs:\n      - a\n    runs-on: x\n")
+    assert block[0].needs == ["a"] && block[0].name == "a.yml/j" && plan(block, "")?.is_empty()
+}
+
+test "only plain names are fetched ahead" {
+    let w = wanted("    runs-on: ubuntu-24.04-arm\n    container: node:22\n    services:\n      db:\n        image: 'postgres:17-alpine' # db\n        image: $${{ x }}\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ./local\n      - uses: docker://alpine\n")
+    assert w.runners == "arm24" && w.images == "node:22 postgres:17-alpine" && w.actions == "actions/checkout@v4"
+}

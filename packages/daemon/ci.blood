@@ -1,0 +1,435 @@
+/// Runs of a project's workflows (`packages/ci`), one at a time on the Mac, the rest in order. Each
+/// has a worker process of its own, which gives up when the daemon goes, and a folder
+/// `ci/runs/ID` for what it says. Nothing of the code or the VM's disk outlives it.
+namespace daemon
+
+/// What a run's VM may use. 2 GB was seen to stall.
+const CI_MB: i64 = 4096
+/// Finished runs kept of a project.
+const CI_KEPT: i64 = 20
+const ACTIVE: str = "status IN ('waiting', 'preparing', 'running')"
+const BUSY: str = "status IN ('preparing', 'running')"
+/// The most of a run's log in one answer.
+const CI_ANSWER_MAX: u64 = 1_048_576
+
+@derive(std.Json) @std.Json(deny_unknown_fields) struct CiBody { job: str = "", workflow: str = "" }
+
+struct CiRow {
+    id: i64
+    project: i64
+    workspace: i64
+    job: str
+    workflow: str
+    status: str
+    started_ms: i64
+    ms: i64
+    pid: i64
+    started: i64
+    waiting: str
+    error: str
+    secrets: str
+}
+
+fn ci_rows(home: str, clause: str, params: Vec<bsqlite.OwnedVal>) -> Vec<CiRow> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, project, workspace, job, workflow, status, started_ms, ms, pid, started, waiting, error, secrets FROM ci_runs $clause", params)?
+    let out: Vec<CiRow> = []
+    for i in 0..rows.len() {
+        out.push(CiRow {
+            id: int_at(rows, i, 0), project: int_at(rows, i, 1), workspace: int_at(rows, i, 2), job: text_at(rows, i, 3), workflow: text_at(rows, i, 4)
+            status: text_at(rows, i, 5), started_ms: int_at(rows, i, 6), ms: int_at(rows, i, 7), pid: int_at(rows, i, 8), started: int_at(rows, i, 9)
+            waiting: text_at(rows, i, 10), error: text_at(rows, i, 11), secrets: text_at(rows, i, 12)
+        })
+    }
+    out
+}
+
+fn ci_row(home: str, id: i64) -> CiRow needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in move ci_rows(home, "WHERE id = ?", [num(id)])? { return move r }
+    fail oops(404, "not_found", "There is no run number $id.", "'pulo ci ls' lists the recent ones.")
+}
+
+fn run_dir(home: str, id: i64) -> str { "$home/ci/runs/$id" }
+
+/// Ends a run that hasn't ended, once: whoever says so first is believed.
+fn finish_run(home: str, id: i64, status: str, problem: Option<client.Problem>) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let error = if problem is .Some(p) { std.json.encode(p) } else { "" }
+    let ended = change(home, "UPDATE ci_runs SET status = ?, error = ?, waiting = '', ms = CASE WHEN status = 'waiting' THEN 0 ELSE ? - started_ms END WHERE id = ? AND $ACTIVE", [txt(status), txt(error), num(now_ms()), num(id)])?
+    if ended == 0 { return }
+    // Its project's warm disk is looked at once nothing runs.
+    let _ = change(home, "INSERT OR IGNORE INTO ci_warm (project) SELECT project FROM ci_runs WHERE id = ? AND project <> 0", [num(id)])?
+    let _ = change(home, "UPDATE ci_warm SET wanted = 1 WHERE project = (SELECT project FROM ci_runs WHERE id = ?)", [num(id)])?
+}
+
+fn ci_problem(code: str, message: str, hint: str) -> Option<client.Problem> {
+    .Some(client.Problem { code: code.clone(), message: message.clone(), hint: hint.clone() })
+}
+
+/// The copy of the code a run was packed into, if it is still there.
+fn drop_pack(home: str, id: i64) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree("${run_dir(home, id)}/pack") }
+
+/// Kills a worker and all it started, and waits until they are gone: its VM goes with it.
+fn kill_group(pid: i64, started: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock } {
+    if group_members(pid, started).is_empty() { return }
+    let _ = Sys.kill((0 - pid).to_i32(), SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    for _ in 0..200 {
+        if group_members(pid, started).is_empty() { break }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+/// Ends a run now, its VM with it: they go when its process does, and then what it left is removed.
+fn end_run(home: str, r: CiRow, status: str, problem: Option<client.Problem>)
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    // Written first: the daemon must not take a worker we killed for one that broke.
+    finish_run(home, r.id, status, problem)?
+    kill_group(r.pid, r.started)
+    drop_pack(home, r.id)
+    ci.clean("$home/ci")
+}
+
+/// The runs of an island that is going stop with it.
+fn stop_runs_of(home: str, ws: i64) needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in ci_rows(home, "WHERE workspace = ? AND $ACTIVE", [num(ws)])? { end_run(home, r, "stopped", .None)? }
+}
+
+/// What a daemon that is gone left: its runs ended with it, and nothing of them may stay. Runs that
+/// were waiting still are.
+fn recover_runs(home: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, ci.CiPosix } fails { Oops } {
+    for r in ci_rows(home, "WHERE $BUSY", [])? {
+        end_run(home, r, "failed", ci_problem("interrupted", "Pulo's daemon stopped while this was running.", "Run it again."))?
+    }
+    let left = std.sys.Fs.list("$home/ci/runs") catch { std.sys.IoError { .. } => [] }
+    for e in left { let _ = try std.sys.Fs.remove_tree("$home/ci/runs/${e.name}/pack") }
+    let _ = end_warm(home)?
+    drop_parts(home)
+    ci.clean("$home/ci")
+}
+
+/// Ends the run whose worker is gone, and starts the next one when nothing runs and there is room.
+fn check_runs(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let active = ci_rows(home, "WHERE $ACTIVE ORDER BY id", [])?
+    for r in active {
+        if r.status == "waiting" { continue }
+        if look(r.pid) is .Some(s) && s.started == r.started { return }
+        end_run(home, r, "failed", ci_problem("internal", "The program running it ended unexpectedly.", "Run it again. If it keeps happening, see daemon.log in Pulo's folder."))?
+    }
+    for r in active {
+        if r.status != "waiting" { continue }
+        start_run(home, lib, r)?
+        return
+    }
+}
+
+fn start_run(home: str, lib: str, r: CiRow) needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    // A run comes before a warm disk.
+    let _ = end_warm(home)?
+    trim_warm(home, 2048)?
+    let lock = lock_room(home)?
+    defer lock.release()
+    let room = try require_room(home, 0, r.project, if r.project == 0 { "Preparing the machine for CI" } else { "A CI run" }, CI_MB)
+    if room is .Err(e) {
+        let why: str = "${e.message} ${e.hint}"
+        if why != r.waiting { let _ = change(home, "UPDATE ci_runs SET waiting = ? WHERE id = ? AND status = 'waiting'", [txt(why), num(r.id)])? }
+        return
+    }
+    let _ = change(home, "UPDATE ci_runs SET status = 'preparing', waiting = '', started_ms = ? WHERE id = ? AND status = 'waiting'", [num(now_ms()), num(r.id)])?
+    spawn_gated(home, lib, "ci", r.id, "UPDATE ci_runs SET pid = ?, started = ? WHERE id = ?")?
+}
+
+// ----- Asking for one -----
+
+/// The project's `.pulo/ci-secrets` as `NAME=value`. Only a file that is yours alone and that Git
+/// ignores is read, and nothing else is ever a source.
+fn ci_secrets(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    let path = "$root/.pulo/ci-secrets"
+    let .Some(st) = lstat(path)? else { return [] }
+    let refused = "The secrets in $path aren't used"
+    if !(st.kind is .File) || st.mode % 512 != 384 {
+        fail oops(409, "ci_secrets", "$refused: others could read the file.", "Run 'chmod 600 $path'.")
+    }
+    if !git(root, ["check-ignore", "-q", ".pulo/ci-secrets"])?.ok {
+        fail oops(409, "ci_secrets", "$refused: Git doesn't ignore the file.", "Add .pulo/ci-secrets to .gitignore, and if it was committed, remove it from Git and change the values.")
+    }
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for line in read_text(path)?.lines() {
+        n += 1
+        if line.trim() == "" || line.trim().starts_with("#") { continue }
+        let eq = line.find("=") catch { std.NotFound { .. } => 0u64 }
+        // Never the line itself in a message: it may be a value.
+        if eq == 0 || !is_secret_name(line[0..eq]) { fail oops(422, "ci_secrets", "$refused: line $n isn't NAME=value.", "A name has letters, digits and '_'.") }
+        out.push(line.clone())
+    }
+    out
+}
+
+fn is_secret_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (i > 0 && b >= 48 && b <= 57)) { return false }
+    }
+    s.len() > 0
+}
+
+/// The name of a workflow file, however it was written; "" for all.
+fn workflow_file(given: str) -> str fails { Oops } {
+    let name = if given.starts_with(".github/workflows/") { given[18..given.len()].clone() } else { given.clone() }
+    if name != "" && (name.contains("/") || !(name.ends_with(".yml") || name.ends_with(".yaml"))) {
+        fail oops(422, "invalid_request", "\"$given\" isn't a workflow file.", "Give the name of a file in .github/workflows, such as ci.yml.")
+    }
+    name
+}
+
+/// The text of the workflows, or the reason there is nothing to run.
+fn workflow_text(folder: str, file: str) -> str needs { std.sys.Fs } fails { Oops } {
+    ci.workflows(folder, file) catch { ci.Failed { why } => { fail oops(422, "no_workflows", "Nothing to run: $why.", "Workflows are .yml files in .github/workflows.") } }
+}
+
+/// `POST …/ci`: writes the run down and starts it if it can. `w` is the island, or none for the
+/// project's own folder.
+fn ask_run(home: str, lib: str, p: Project, w: Option<Ws>, b: CiBody) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let folder = p.root.clone()
+    let ws: i64 = 0
+    if w is .Some(island) {
+        if latest_op(home, island.id)? is .Some(o) && o.status == "running" && (o.kind == "create" || o.kind == "destroy") { fail busy_with(home, island.id)? }
+        require_worktree(p, island)?
+        folder = island.path.clone()
+        ws = island.id
+    }
+    require_trust(p, load_manifest(p.root)?)?
+    let file = workflow_file(b.workflow)?
+    let _ = workflow_text(folder, file)?
+    let _ = ci_secrets(p.root)?
+    require_kernel(lib)?
+    require_disk(home)?
+    queue_run(home, lib, p.id, ws, b.job, file)?
+}
+
+/// `POST /v1/ci-setup`: preparing the machine takes its turn like a run, of project 0.
+fn ask_setup(home: str, lib: str) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    require_kernel(lib)?
+    queue_run(home, lib, 0, 0, "", "")?
+}
+
+fn require_kernel(lib: str) needs { std.sys.Fs } fails { Oops } {
+    if !exists("$lib/ci.Image") || !exists("$lib/ci.cpio") {
+        fail oops(500, "internal", "This Pulo has no kernel for CI jobs in $lib.", "Install Pulo again, or build it with tools/build.sh.")
+    }
+}
+
+fn queue_run(home: str, lib: str, project: i64, ws: i64, job: str, file: str) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let id = db.transaction_immediate { tx =>
+        let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM ci_runs")?
+        let id = int_at(next, 0, 0)
+        let _ = tx.exec_params("INSERT INTO ci_runs (id, project, workspace, job, workflow, status, started_ms) VALUES (?, ?, ?, ?, ?, 'waiting', ?)", [num(id), num(project), num(ws), txt(job), txt(file), num(now_ms())])?
+        id
+    } catch { e => { fail records(e) } }
+    prune_runs(home, project)?
+    check_runs(home, lib)?
+    http.Response.json(202, run_shown(home, ci_row(home, id)?)?)
+}
+
+fn prune_runs(home: str, project: i64) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let all = ci_rows(home, "WHERE project = ? ORDER BY id DESC", [num(project)])?
+    let kept: i64 = 0
+    for r in all {
+        kept += 1
+        if kept <= CI_KEPT || r.status == "waiting" || r.status == "preparing" || r.status == "running" { continue }
+        remove_tree(run_dir(home, r.id))?
+        let _ = change(home, "DELETE FROM ci_runs WHERE id = ?", [num(r.id)])?
+    }
+}
+
+fn stop_run(home: str, id: i64) -> http.Response needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let r = ci_row(home, id)?
+    if r.status == "waiting" || r.status == "preparing" || r.status == "running" { end_run(home, r, "stopped", .None)? }
+    http.Response.json(200, run_shown(home, ci_row(home, id)?)?)
+}
+
+/// `?workspace=ID` or `?project=ID` narrows the list.
+fn list_runs(home: str, query: str) -> http.Response needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let ws = std.num.parse_i64(query_value(query, "workspace") ?? "") catch { _ => 0i64 }
+    let project = std.num.parse_i64(query_value(query, "project") ?? "") catch { _ => 0i64 }
+    let rows = ci_rows(home, "WHERE project <> 0 AND (? = 0 OR workspace = ?) AND (? = 0 OR project = ?) ORDER BY id DESC", [num(ws), num(ws), num(project), num(project)])?
+    let out: Vec<client.CiRun> = []
+    for r in rows { out.push(run_shown(home, r)?) }
+    http.Response.json(200, client.CiRuns { runs: move out })
+}
+
+// ----- What it said -----
+
+/// One line of a run's files, as `packages/ci` writes them.
+@derive(std.Json) struct CiEvent {
+    event: str
+    job: str = ""
+    matrix: str = ""
+    stage: str = ""
+    step: str = ""
+    state: str = ""
+    ms: Option<i64> = .None
+    line: str = ""
+    at: Option<i64> = .None
+    arch: str = ""
+}
+
+fn parse_event(line: str) -> Option<CiEvent> {
+    let e = std.json.decode<CiEvent>(line) catch { std.json.Bad { .. } => { return .None } }
+    .Some(move e)
+}
+
+/// A job as it is put together from its events.
+struct Told { job: client.CiJob, from: i64, stages: Vec<str>, since: Vec<i64> }
+
+/// The jobs and their steps. In a run that has ended nothing is still running.
+fn jobs_of(text: str, ended: str, now: i64) -> Vec<client.CiJob> {
+    let told: Vec<Told> = []
+    for line in text.lines() {
+        let .Some(e) = parse_event(line) else { continue }
+        if e.job == "" || (e.event != "job" && e.event != "step") { continue }
+        let at = e.at ?? 0
+        let i: u64 = 0
+        while i < told.len() && told[i].job.name != e.job { i += 1 }
+        if i == told.len() {
+            told.push(Told { job: client.CiJob { name: e.job.clone(), arch: "", matrix: e.matrix.clone(), status: "running", ms: 0, steps: [] }, from: at, stages: [], since: [] })
+        }
+        if e.matrix != "" { told[i].job.matrix = e.matrix.clone() }
+        if e.event == "job" {
+            if e.arch != "" { told[i].job.arch = e.arch.clone() }
+            told[i].job.status = e.state.clone()
+            if e.state != "running" { told[i].job.ms = at - told[i].from }
+            if e.state == "unsupported" { told[i].job.note = "Only ubuntu-latest, ubuntu-24.04 and ubuntu-22.04 jobs run here, not macOS, Windows or other runners yet." }
+            continue
+        }
+        let name = if e.stage == "Post" || e.stage == "Pre" { "${e.stage} ${e.step}" } else { e.step.clone() }
+        let n: u64 = 0
+        while n < told[i].stages.len() && !(told[i].stages[n] == name && (told[i].job.steps[n].status == "running" || e.state != "running")) { n += 1 }
+        if n == told[i].stages.len() {
+            told[i].stages.push(name.clone())
+            told[i].since.push(at)
+            told[i].job.steps.push(client.CiStep { name: move name, status: "running" })
+        }
+        told[i].job.steps[n].status = e.state.clone()
+        told[i].job.steps[n].ms = e.ms ?? (at - told[i].since[n])
+    }
+    let out: Vec<client.CiJob> = []
+    for t in told {
+        let job = t.job.clone()
+        if job.status == "running" {
+            job.status = if ended == "" { "running" } else if ended == "stopped" { "skipped" } else { "failed" }
+            job.ms = if ended == "" { now - t.from } else { job.ms }
+        }
+        for n in 0..job.steps.len() {
+            if job.steps[n].status != "running" { continue }
+            if ended == "" && job.status == "running" { job.steps[n].ms = now - t.since[n] }
+            else { job.steps[n].status = if ended == "stopped" { "skipped" } else { "failed" }; job.steps[n].ms = 0 }
+        }
+        out.push(move job)
+    }
+    out
+}
+
+fn run_shown(home: str, r: CiRow) -> client.CiRun needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let active = r.status == "waiting" || r.status == "preparing" || r.status == "running"
+    let events = std.sys.Fs.read_text("${run_dir(home, r.id)}/events.jsonl") catch { _ => "" }
+    let now = now_ms()
+    let error: Option<client.Problem> = .None
+    if r.error != "" { error = .Some(std.json.decode<client.Problem>(r.error) catch { std.json.Bad { .. } => { fail internal("A run's record is damaged.") } }) }
+    let waiting = r.waiting.clone()
+    if r.status == "waiting" && waiting == "" {
+        for other in ci_rows(home, "WHERE $BUSY", [])? { waiting = "Run ${other.id}, which is under way: one runs at a time." }
+    }
+    let ended = if active { "" } else { r.status.clone() }
+    let jobs = jobs_of(events, ended, now)
+    let planned = std.sys.Fs.read_text("${run_dir(home, r.id)}/jobs.json") catch { _ => "[]" }
+    let planned = std.json.decode<Vec<Planned>>(planned) catch { std.json.Bad { .. } => { let none: Vec<Planned> = []; none } }
+    for j in not_started(planned, jobs, ended) { jobs.push(j.clone()) }
+    named(planned, mut jobs)
+    client.CiRun {
+        id: r.id, workspace: r.workspace, project: r.project, job: r.job.clone(), workflow: r.workflow.clone(), status: r.status.clone(), started_ms: r.started_ms
+        ms: if r.status == "waiting" { 0 } else if active { now - r.started_ms } else { r.ms }
+        jobs: move jobs
+        missing_secrets: std.json.decode<Vec<str>>(r.secrets) catch { std.json.Bad { .. } => { let none: Vec<str> = []; none } }
+        error: move error, waiting_for: move waiting
+    }
+}
+
+/// `%XX` in a query is that byte; job names have slashes and spaces.
+fn unescaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let high = digit_of(s.byte(i + 1))
+            let low = digit_of(s.byte(i + 2))
+            if high < 16 && low < 16 { out.push_byte((high * 16 + low).to_u8()); i += 3; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn digit_of(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { b.to_u64() - 48 } else if b >= 65 && b <= 70 { b.to_u64() - 55 } else if b >= 97 && b <= 102 { b.to_u64() - 87 } else { 16 }
+}
+
+/// A job asked for by its name, or by the part after the workflow's.
+fn is_job(name: str, wanted: str) -> bool {
+    if wanted == "" || name == wanted || name.ends_with("/$wanted") { return true }
+    // A leg of a matrix that chose its runner is named after it.
+    let leg = name.find(" (") catch { std.NotFound { .. } => { return false } }
+    is_job(name[0..leg].clone(), wanted)
+}
+
+/// `GET /v1/ci/{run}/logs?job=&after=`: whole lines from byte `after` of the run's log.
+fn run_log(home: str, id: i64, query: str) -> http.Response needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let _ = ci_row(home, id)?
+    let bad = oops(422, "invalid_request", "after isn't a place in this log.", "Send what the last answer had in next, or leave it out.")
+    let after = std.num.parse_u64(query_value(query, "after") ?? "0") catch { _ => { fail bad } }
+    let wanted = unescaped(query_value(query, "job") ?? "")
+    let lines: Vec<client.CiLine> = []
+    let next = after
+    let found = try std.sys.Fs.open("${run_dir(home, id)}/log.jsonl", .Read)
+    match move found {
+        .Err(_) => {}
+        .Ok(fd) => {
+        defer std.os.close_quiet(move fd)
+        let size = fd.lseek(0, std.os.SEEK_END) ?? 0
+        let want = if size > after { std.num.min(size - after, CI_ANSWER_MAX) } else { 0 }
+        let buf: Vec<u8> = Vec.filled<u8>(want, 0)
+        let n = if buf.is_empty() { 0 } else { fd.pread(mut buf, after) ?? 0 }
+        let at: u64 = 0
+        for end in 0..n {
+            if buf[end] != 10 { continue }
+            let text = std.text.from_utf8_lossy(buf[at..end])
+            at = end + 1
+            let .Some(e) = parse_event(text) else { continue }
+            if !is_job(e.job, wanted) { continue }
+            lines.push(client.CiLine { job: e.job.clone(), step: e.step.clone(), line: client.clean(e.line.clone(), true) })
+        }
+        // A line longer than one answer is passed over rather than asked for for good.
+        next = after + if at == 0 && n == CI_ANSWER_MAX { n } else { at }
+    } }
+    http.Response.json(200, client.CiLog { lines: move lines, next: next.to_i64() })
+}
+
+test "jobs are put together from their events" {
+    let text = r#"{"event":"job","job":"ci/a","state":"running","at":100,"arch":"amd64"}
+{"event":"step","job":"ci/a","stage":"Main","step":"x","state":"running","at":110}
+{"event":"step","job":"ci/a","stage":"Main","step":"x","state":"passed","ms":5,"at":120}
+{"event":"step","job":"ci/a","stage":"Post","step":"x","state":"running","at":130}
+"#
+    let running = jobs_of(text, "", 200)
+    assert running.len() == 1 && running[0].arch == "amd64" && running[0].status == "running" && running[0].ms == 100
+    assert running[0].steps.len() == 2 && running[0].steps[0].ms == 5 && running[0].steps[1].name == "Post x" && running[0].steps[1].ms == 70
+    let stopped = jobs_of(text, "stopped", 200)
+    assert stopped[0].status == "skipped" && stopped[0].steps[1].status == "skipped" && stopped[0].steps[0].status == "passed"
+    assert is_job("ci/a", "a") && is_job("ci/a", "ci/a") && !is_job("ci/ab", "a")
+    assert unescaped("ci%2Fa%20b%") == "ci/a b%"
+}

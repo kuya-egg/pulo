@@ -4,8 +4,9 @@ Package {
     entry: "ci_tool.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     deps: [
-        Dep { name: "ci", source: .Path { path: ".." }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "ci", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "wire" }
+        Dep { name: "image", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "outbound", allow_ffi: true }
         Dep { name: "vz", allow_ffi: true }
         Dep { name: "objc", source: .Blood, allow_ffi: true }

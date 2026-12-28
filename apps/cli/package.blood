@@ -13,6 +13,8 @@ Package {
         Dep { name: "engine", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "image", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "vz", allow_ffi: true }
+        Dep { name: "ci", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "outbound", allow_ffi: true }
         Dep { name: "objc", source: .Blood, allow_ffi: true }
     ]
     ffi: Ffi { symbols: [] }

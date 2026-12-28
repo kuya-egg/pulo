@@ -31,22 +31,30 @@ fi
 sync
 "#
 
-/// The disk becomes `/`; the initramfs stays behind, out of reach.
-fn enter_disk() needs { Lx, std.mem.Arena } fails { std.os.Errno } {
+fn device_files() needs { Lx, std.mem.Arena } {
     let _ = Lx.mkdir(c"/dev", 493) catch { std.os.Errno { .. } => 0i32 }
     let _ = Lx.mount(c"devtmpfs", c"/dev", .Some(c"devtmpfs"), 0, .None) catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// While setting up, Linux must not fill in the rest of a new filesystem in the background: the
+/// zeros would take space on the Mac in the disk every job starts from.
+fn mount_disk(installing: bool) needs { Lx, std.mem.Arena } fails { std.os.Errno } {
     let _ = Lx.mkdir(c"/disk", 493)?
-    let _ = Lx.mount(c"/dev/vda", c"/disk", .Some(c"ext4"), 0, .None)?
+    let _ = Lx.mount(c"/dev/vda", c"/disk", .Some(c"ext4"), 0, if installing { .Some(c"noinit_itable") } else { .None })?
+}
+
+/// The disk becomes `/`; the initramfs stays behind, out of reach.
+fn enter_disk() needs { Lx, std.mem.Arena } fails { std.os.Errno } {
     let _ = Lx.chdir(c"/disk")?
     let _ = Lx.mount(c".", c"/", .None, 8192, .None)? // MS_MOVE
     let _ = Lx.chroot(c".")?
     let _ = Lx.chdir(c"/")?
 }
 
-fn prepare_disk(mut at: str)
+fn prepare_disk(mut at: str, installing: bool)
     needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena }
     fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
-    set_up(mut at)?
+    set_up(mut at, installing)?
     at = "write /etc/hosts"
     std.sys.write_text("/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 ci\n::1 localhost\n")?
     if (std.os.env("ci_rosetta") catch { _ => "" }) != "" {
@@ -82,7 +90,7 @@ fn read_order(conn: i32) -> wire.Order needs { Lx } fails { std.os.Errno, std.Ma
 
 /// In the command's process: its standard files, then the command, as `runner` unless asked otherwise.
 fn become_command(o: wire.Order, output: i32, errors: i32) needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
-    let nothing = Lx.open(c"/dev/null", 0)?
+    let nothing = Lx.open(c"/dev/null", 0, 0)?
     let _ = Lx.dup2(nothing, 0)?
     let _ = Lx.dup2(output, 1)?
     let _ = Lx.dup2(errors, 2)?
@@ -184,11 +192,22 @@ fn obey(conn: i32, o: wire.Order) -> u32 needs { Lx, std.sys.Env, std.sys.Fs, st
 fn run_disk() needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.mem.Arena } {
     let at: str = "mount the disk"
     let why: str = ""
-    let entered = try enter_disk()
-    if entered is .Err(e) { std.sys.Stdio.eprintln("pulo_job: $at: errno ${e.code}"); return }
+    let installing = (std.os.env("ci_setup") catch { _ => "" }) != ""
+    device_files()
+    try {
+        if installing {
+            at = "put Ubuntu on the disk"
+            make_disk()?
+        } else { mount_disk(false)? }
+        enter_disk()?
+    } catch {
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("pulo_job: $at: errno $code"); return }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("pulo_job: $at: the image is not valid"); return }
+        Failed { .. } => { std.sys.Stdio.eprintln("pulo_job: $at: a command failed"); return }
+    }
     // Writing to something that has ended must be an error, not the end of us.
     let _ = Lx.signal(13, 1)
-    try { prepare_disk(mut at)? } catch {
+    try { prepare_disk(mut at, installing)? } catch {
         std.os.Errno { code } => { why = "$at: errno $code" }
         std.Malformed { .. } => { why = "$at: not valid" }
         std.sys.IoError { kind: _, path } => { why = "$at: could not use $path" }

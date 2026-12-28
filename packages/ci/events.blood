@@ -18,9 +18,13 @@ pub struct Translator {
     priv ran: Vec<str>
     /// A job was left out because nothing here can run it.
     pub unsupported: bool
+    /// The Mac's time in ms, put on every event as `at`; 0 to leave it out.
+    pub now: i64
+    /// As `Job.legs`.
+    pub legs: bool
 }
 
-pub fn Translator.new() -> Translator { Translator { failed: [], ran: [], unsupported: false } }
+pub fn Translator.new() -> Translator { Translator { failed: [], ran: [], unsupported: false, now: 0, legs: false } }
 
 @derive(std.Json)
 struct Event {
@@ -33,6 +37,9 @@ struct Event {
     @std.Json(omit_empty) ms: Option<i64>
     @std.Json(omit_empty) line: str
     @std.Json(omit_empty) time: str
+    @std.Json(omit_empty) at: Option<i64>
+    /// `arm64` or `amd64`, told when a job starts.
+    @std.Json(omit_empty) arch: str
 }
 
 fn text_of(v: std.json.Value, key: str) -> str {
@@ -46,7 +53,7 @@ fn number_of(v: std.json.Value, key: str) -> i64 {
 }
 
 fn blank(event: str) -> Event {
-    Event { event: event.clone(), job: "", matrix: "", stage: "", step: "", state: "", ms: .None, line: "", time: "" }
+    Event { event: event.clone(), job: "", matrix: "", stage: "", step: "", state: "", ms: .None, line: "", time: "", at: .None, arch: "" }
 }
 
 fn note_of(line: str) -> Vec<str> {
@@ -70,15 +77,18 @@ pub fn Translator.line(mut t: Translator, line: str) -> Vec<str> {
         let level = text_of(v, "level")
         return if level == "error" || level == "warning" { note_of(message) } else { [] }
     }
+    let matrix = ""
+    if std.json.Value.get_view(v, "matrix") is .Some(m) {
+        let shown = "$m"
+        if shown != "{}" { matrix = shown }
+        if t.legs && shown != "{}" { job = "$job (${values_of(m)})" }
+    }
     let e = blank("log")
     e.job = job.clone()
     e.time = text_of(v, "time")
     e.step = text_of(v, "step")
     e.stage = text_of(v, "stage")
-    if std.json.Value.get_view(v, "matrix") is .Some(m) {
-        let shown = "$m"
-        if shown != "{}" { e.matrix = shown }
-    }
+    e.matrix = matrix.clone()
     let raw = if std.json.Value.get_view(v, "raw_output") is .Some(r) { std.json.Value.as_bool(r) ?? false } else { false }
     let result = text_of(v, "stepResult")
     let ended = text_of(v, "jobResult")
@@ -93,6 +103,7 @@ pub fn Translator.line(mut t: Translator, line: str) -> Vec<str> {
     } else if ended != "" {
         e = blank("job")
         e.job = job.clone()
+        e.matrix = matrix.clone()
         e.time = text_of(v, "time")
         e.state = if t.failed.contains(job.clone()) || (ended == "failure" && !t.ran.contains(job.clone())) { "failed" } else { "passed" }
     } else if message.contains("Skipping unsupported platform") {
@@ -101,6 +112,13 @@ pub fn Translator.line(mut t: Translator, line: str) -> Vec<str> {
         e.state = "unsupported"
         e.line = message.trim().clone()
         e.step = ""
+    } else if message.contains("Start image=") {
+        let at = message.find("Start image=") catch { std.NotFound { .. } => 0u64 }
+        e = blank("job")
+        e.job = job.clone()
+        e.matrix = matrix.clone()
+        e.state = "running"
+        e.arch = arch_of(message[at + 12..message.len()].trim())
     } else if message.starts_with("⭐ Run ") {
         e.event = "step"
         e.state = "running"
@@ -109,7 +127,26 @@ pub fn Translator.line(mut t: Translator, line: str) -> Vec<str> {
     } else {
         return []
     }
+    if t.now > 0 { e.at = .Some(t.now) }
     [std.json.encode(e)]
+}
+
+/// A leg's matrix values, as in `ubuntu-latest, 1.23`.
+fn values_of(matrix: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for part in "$matrix".replace("{", "").replace("}", "").replace("\"", "").split(",") {
+        let at = part.find(":") catch { std.NotFound { .. } => 0u64 }
+        out.push(part[if at == 0 { 0 } else { at + 1 }..part.len()].clone())
+    }
+    std.text.join(out, ", ")
+}
+
+/// Which of our images is for x86-64.
+fn arch_of(image: str) -> str {
+    for line in PLATFORMS.lines() {
+        if line.starts_with("amd") && image != "" && line.ends_with("=$image") { return "amd64" }
+    }
+    "arm64"
 }
 
 test "act's log becomes events" {

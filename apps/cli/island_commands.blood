@@ -64,7 +64,14 @@ enum Action {
     Daemon { what: str }
     Serve
     Mcp
+    CiStart { name: str, job: str, workflow: str }
+    CiList
+    CiLogs { run: i64, job: str }
+    CiStop { run: i64 }
+    CiSetup { clear: bool }
     Work { op: i64 }
+    Ci { run: i64 }
+    Warm { project: i64 }
     Wrong { why: str }
 }
 
@@ -76,6 +83,7 @@ fn wrong(why: str) -> Action { .Wrong { why: why.clone() } }
 fn parse_island(a: [str]) -> Option<IslandCommand> {
     if a.is_empty() { return .None }
     let verb = a[0].clone()
+    if verb == "ci" { return .Some(parse_ci(a[1..a.len()])) }
     let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
@@ -166,6 +174,12 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
             } else if words.len() == 2 && first == "work" {
                 let op = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon work OP") } }
                 .Work { op: op }
+            } else if words.len() == 2 && first == "ci" {
+                let run = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon ci RUN") } }
+                .Ci { run: run }
+            } else if words.len() == 2 && first == "warm" {
+                let project = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon warm PROJECT") } }
+                .Warm { project: project }
             } else {
                 wrong("pulo daemon start|stop|status")
             }
@@ -674,15 +688,25 @@ fn lib_folder() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { clie
 }
 
 fn perform(action: Action, json: bool) -> u8
-    needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    needs { daemon.Sys, ci.CiPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
     fails { client.Trouble, std.sys.IoError } {
     let began = std.perf.now_ns()
     match action {
         .Wrong { why } => { fail client.Trouble { code: 2, why: "$why. Run 'pulo' for help." } }
         .Init { yes } => init(yes, json)?
+        .CiStart { name, job, workflow } => { return ci_start(open_project(client.pulo_home()?)?, name, job, workflow, json)? }
+        .CiList => ci_list(open_project(client.pulo_home()?)?, json)?
+        .CiLogs { run, job } => ci_show_logs(reach_daemon(client.pulo_home()?)?, run, job, json)?
+        .CiStop { run } => {
+            let body = client.call(reach_daemon(client.pulo_home()?)?, "POST", "/v1/ci/$run/stop", "")?
+            if json { tell_json(body)? } else { tell(ci_ending(client.decode<client.CiRun>(body)?))? }
+        }
+        .CiSetup { clear } => { return ci_prepare(reach_daemon(client.pulo_home()?)?, clear, json)? }
+        .Warm { project } => { return daemon.warm_work(client.pulo_home()?, lib_folder()?, project, "") }
         .Mcp => { return serve_mcp()? }
         .Serve => { return daemon.serve(client.pulo_home()?, lib_folder()?) }
         .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
+        .Ci { run } => { return daemon.ci_work(client.pulo_home()?, lib_folder()?, run, "") }
         .Daemon { what } => daemon_command(client.pulo_home()?, what, json)?
         .Ports => {
             let socket = reach_daemon(client.pulo_home()?)?
@@ -838,7 +862,7 @@ fn at_risk(s: Session, id: i64) -> str needs { std.os.Libc } {
 
 /// Runs an island command and returns the exit code.
 fn run_island(command: IslandCommand) -> u8
-    needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    needs { daemon.Sys, ci.CiPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
     let json = command.json
     perform(command.action, json) catch {
         client.Trouble { code, why, body } => {

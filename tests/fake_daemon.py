@@ -50,6 +50,11 @@ class Fake:
         self.notes = []
         self.vanish_after = None    # operation reads before the daemon goes away
         self.ports = []
+        self.runs = []              # CI runs, newest last, in the shape of docs/api.md
+        self.run_ends = "passed"    # "passed", "failed", or "" for one that goes on
+        self.run_waits = ""         # why the next run waits, "" when it doesn't
+        self.warm = []              # warm disks: {"project", "bytes", "made_ms"}
+        self.ci_ready = True
         self.logs = {}              # name -> (lines, path)
         self.started = time.monotonic()
         self.cpus = 12
@@ -242,6 +247,23 @@ class Fake:
                     return None, None
                 self.vanish_after -= 1
             return 200, self.progress(int(m[1]))
+        m = re.fullmatch(r"/v1/projects/1/ci|/v1/workspaces/(\d+)/ci", path)
+        if m and method == "POST":
+            return 202, self.ci_ask(int(m[1] or 0), self.want(body, job=str, workflow=str))
+        if path == "/v1/ci" and method == "GET":
+            ws, project = (int(query.get(k, [0])[0]) for k in ("workspace", "project"))
+            return 200, {"runs": [r for r in reversed(self.runs) if r["project"] and (not ws or r["workspace"] == ws)
+                                  and (not project or r["project"] == project)]}
+        if (method, path) == ("POST", "/v1/ci-setup"):
+            return 202, self.add_run(project=0, jobs=[])
+        if (method, path) == ("GET", "/v1/ci-setup"):
+            return 200, self.machine()
+        if (method, path) == ("DELETE", "/v1/ci-setup/warm"):
+            self.warm = []
+            return 200, self.machine()
+        m = re.fullmatch(r"/v1/ci/(\d+)(/logs|/stop)?", path)
+        if m:
+            return self.ci(method, int(m[1]), m[2] or "", query)
         m = re.fullmatch(r"/v1/workspaces/(\d+)(/.*)?", path)
         if m:
             w = self.workspaces.get(int(m[1]))
@@ -249,6 +271,58 @@ class Fake:
                 raise Refused("not_found", "There is no such island.")
             return self.island(method, w, m[2] or "", query, body)
         raise Refused("not_found", "There is nothing at this address.")
+
+    def machine(self):
+        return {"ready": self.ci_ready, "base_bytes": 512000000 if self.ci_ready else 0, "warm": self.warm, "making": ""}
+
+    def ci_ask(self, workspace, order):
+        steps = [{"name": "Set up job", "status": "passed", "ms": 900}, {"name": "Test", "status": "running", "ms": 0}]
+        jobs = [{"name": "ci/test", "arch": "arm64", "matrix": "", "status": "running", "ms": 0, "steps": steps, "note": "", "id": "test", "workflow": "ci.yml"},
+                {"name": "ci/e2e", "arch": "", "matrix": "", "status": "waiting", "ms": 0, "steps": [], "note": "", "id": "e2e", "workflow": "ci.yml"}]
+        return self.add_run(workspace=workspace, jobs=jobs, **order)
+
+    def add_run(self, **changes):
+        """A run, as it is when asked for: waiting if `run_waits` says why, else preparing."""
+        run = {"id": len(self.runs) + 1, "workspace": 0, "project": 1, "job": "", "workflow": "", "status": "waiting" if self.run_waits else "preparing",
+               "started_ms": 1765880000000, "ms": 0, "jobs": [], "missing_secrets": [], "error": None,
+               "waiting_for": self.run_waits}
+        run.update(changes)
+        self.runs.append(run)
+        return run
+
+    def ci_log(self, run):
+        setup = [{"job": "", "step": "setup", "line": "29 of 170 MB"}]
+        if not run["project"]:
+            return setup
+        return setup + [{"job": "ci/test", "step": "Test", "line": line} for line in ("go test ./...", "boom\x1b[31m")]
+
+    def ci(self, method, number, rest, query):
+        if not 0 < number <= len(self.runs):
+            raise Refused("not_found", "There is no such run.")
+        run = self.runs[number - 1]
+        if rest == "/stop" and method == "POST":
+            if run["status"] in ("waiting", "preparing", "running"):
+                run.update(status="stopped", waiting_for="")
+                for job in run["jobs"]:
+                    job["status"] = "skipped"
+                    job["note"] = "The run was stopped." if not job["steps"] else ""
+            return 200, run
+        if rest == "/logs":
+            after = int(query.get("after", [0])[0])
+            job = query.get("job", [""])[0]
+            lines = self.ci_log(run)
+            return 200, {"lines": [x for x in lines[after:] if not job or x["job"].endswith(job)], "next": len(lines)}
+        if run["status"] == "waiting" and not self.run_waits:
+            run.update(status="preparing", waiting_for="")
+        elif run["status"] == "preparing" and self.run_ends:
+            run.update(status=self.run_ends, ms=2500)
+            if run["jobs"]:
+                test, then = run["jobs"]
+                test.update(status=self.run_ends, ms=2400)
+                test["steps"][1].update(status=self.run_ends, ms=1200)
+                then.update(status="passed" if self.run_ends == "passed" else "skipped",
+                            note="" if self.run_ends == "passed" else "Needs `test`, which failed.")
+        return 200, run
 
     def most(self):
         return {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus}

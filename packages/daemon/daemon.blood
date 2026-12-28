@@ -10,22 +10,27 @@ const FIOCLEX: u64 = 0x20006601
 /// An agent's open connection. It ends when the agent does, however that happens.
 struct Agent { fd: i32, island: i64, heard: std.bytes.Bytes }
 
-/// Starts `pulo daemon work OP`. Like any program it waits at a gate until it has been written down.
 fn spawn_worker(home: str, lib: str, op: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    spawn_gated(home, lib, "work", op, "UPDATE operations SET pid = ?, started = ? WHERE id = ?")?
+}
+
+/// Starts `pulo daemon VERB ID`. Like any program it waits at a gate until it has been written down,
+/// which `record` does.
+fn spawn_gated(home: str, lib: str, verb: str, id: i64, record: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let program = boxes.self_path() catch { boxes.Failed { why, .. } => { fail internal(why) } }
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", "IFS= read -r go && [ \"$$go\" = go ] && PULO_HOME=\"$$2\" PULO_LIB=\"$$3\" exec \"$$0\" daemon work \"$$1\"", program, "$op", home.clone(), lib.clone()]
+    cmd.args = ["-c", "IFS= read -r go && [ \"$$go\" = go ] && PULO_HOME=\"$$2\" PULO_LIB=\"$$3\" exec \"$$0\" daemon \"$$4\" \"$$1\"", program, "$id", home.clone(), lib.clone(), verb.clone()]
     // Not wherever the daemon happened to be started: what a worker starts inherits this, and a
     // program listening from inside a worktree is stopped with that island.
     cmd.cwd = home.clone()
     let log = std.sys.Stream.File { path: "$home/daemon.log", append: true }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
         // The operation stays unstarted, and is tried again.
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("operation $op could not be started; trying again"); return }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$verb $id could not be started"); return }
     }
     let pid = child.pid().to_i64()
     let started = if look(pid) is .Some(s) { s.started } else { 0 }
-    let saved = try change(home, "UPDATE operations SET pid = ?, started = ? WHERE id = ?", [num(pid), num(started), num(op)])
+    let saved = try change(home, record, [num(pid), num(started), num(id)])
     // A worker that has already gone is noticed on the next look.
     if saved is .Ok(_) { let _ = try child.write_all(b"go\n") }
     match move child.detach() {
@@ -162,7 +167,7 @@ fn prepare_home(home: str) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.L
 
 /// `pulo daemon serve`: returns when asked to with SIGTERM or SIGINT, leaving everything running.
 pub fn serve(home: str, lib: str) -> u8
-    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
     let grace: Option<i64> = try std.num.parse_i64(std.sys.Env.var("PULO_GRACE_MS") ?? "")
     run(home, lib, grace) catch {
@@ -177,7 +182,7 @@ pub fn serve(home: str, lib: str) -> u8
 }
 
 fn run(home: str, lib: str, grace: Option<i64>)
-    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { Oops, http.RouteConflict, std.Malformed, std.os.Errno, std.sys.IoError } {
     let at = prepare_home(home)?
     // Two daemons must never both look after the same records; the lock goes when this one does.
@@ -194,6 +199,7 @@ fn run(home: str, lib: str, grace: Option<i64>)
     // What happened while no daemon was looking is dealt with before the first request.
     let running = check_programs(at)?
     let operations = check_operations(at, lib)?
+    recover_runs(at)?
     // What the logs hold already was written at a time nobody knows.
     let watched: Vec<Watched> = []
     note_log_times(at, running, operations, mut watched, true)
@@ -216,6 +222,8 @@ fn run(home: str, lib: str, grace: Option<i64>)
                     if std.perf.now_ns() - links_looked >= 200_000_000 {
                         links_looked = std.perf.now_ns()
                         check_links(at, lib)?
+                        check_runs(at, lib)?
+                        check_warm(at, lib)?
                     }
                     // Minutes pass before anything is idle enough, so once a second will do; a test's
                     // few milliseconds are looked at every time.

@@ -44,7 +44,7 @@ const DNS_UDP: u8 = 2
 const DNS_TCP: u8 = 3
 
 /// One direction of a connection.
-struct Flow { from: i32, to: i32, buf: Vec<u8> = [], at: u64 = 0, end: u64 = 0, ended: bool = false, told: bool = false }
+struct Flow { from: i32, to: i32, buf: Vec<u8> = [], at: u64 = 0, end: u64 = 0, ended: bool = false, told: bool = false, moved: u64 = 0 }
 
 struct Conn {
     guest: i32
@@ -68,11 +68,14 @@ pub struct Proxy {
     pub mail: bool
     /// What was turned away, for the job's log. The caller takes the lines.
     pub notes: Vec<str>
+    /// How many bytes have gone to the job.
+    pub received: u64
+    priv gone: bool
 }
 
 pub fn Proxy.new() -> Proxy needs { Posix } {
     allow_descriptors()
-    Proxy { conns: [], asked: 0, tokens: BURST, filled: 0, wait_until: 0, server: 0, cache: Cache.new(), mail: false, notes: [] }
+    Proxy { conns: [], asked: 0, tokens: BURST, filled: 0, wait_until: 0, server: 0, cache: Cache.new(), mail: false, notes: [], received: 0, gone: false }
 }
 
 fn note(mut p: Proxy, line: str) { if p.notes.len() < 100 { p.notes.push(line.clone()) } }
@@ -86,7 +89,7 @@ pub fn Proxy.wants(mut p: Proxy, now: u64) -> bool {
         p.tokens = std.num.min(p.tokens + std.num.min(earned, BURST), BURST)
         p.filled = now
     }
-    if now < p.wait_until || p.tokens == 0 || p.conns.len() + p.asked >= MOST { return false }
+    if now < p.wait_until || p.tokens == 0 || (p.gone && p.asked + p.conns.len() >= SPARE) || p.conns.len() + p.asked >= MOST { return false }
     let spare = p.asked
     for c in p.conns { if c.stage == HEAD && c.head.len() == 0 { spare += 1 } }
     if spare >= SPARE { return false }
@@ -115,6 +118,12 @@ pub fn Proxy.unanswered(mut p: Proxy, now: u64) {
 fn close_conn(c: Conn) needs { Posix } {
     if c.remote >= 0 { let _ = Posix.close(c.remote) }
     let _ = Posix.close(c.guest)
+}
+
+/// Drops every connection and makes no more, as when the Mac loses its network. For tests.
+pub fn Proxy.cut(mut p: Proxy) needs { Posix } {
+    p.gone = true
+    Proxy.close(mut p)
 }
 
 /// Closes everything.
@@ -167,6 +176,7 @@ fn move_bytes(mut f: Flow) -> bool needs { Posix } {
             std.os.Errno { code } => { if code != EAGAIN { return false }; 0i64 }
         }
         f.at += n.to_u64()
+        f.moved += n.to_u64()
     }
     if f.ended && f.at == f.end && !f.told {
         let _ = Posix.shutdown(f.to, 1)
@@ -242,6 +252,10 @@ fn has_ipv6() -> bool needs { Posix } {
 /// The header is in: connect where it says, if that is allowed. False to drop the connection.
 fn begin(mut p: Proxy, mut c: Conn, now: u64) -> bool needs { Posix, std.os.Libc, std.sys.Fs, std.Unsafe } {
     let head = c.head.view_of()
+    if p.gone {
+        if head[0] == TCP { answer(c, [2]) }
+        return false
+    }
     if head[0] == TCP {
         let port = head[2].to_u16() * 256 + head[3].to_u16()
         let to = head[4..head.len()]
@@ -371,7 +385,9 @@ fn advance(mut p: Proxy, mut c: Conn, guest: PollFd, remote: PollFd, now: u64) -
         if stirred { relay_answer(mut p, c, now); return false }
     } else {
         if stirred {
+            let before = c.back.moved
             if !move_bytes(mut c.out) || !move_bytes(mut c.back) { return false }
+            p.received += c.back.moved - before
             if kind_of(c) == TCP { c.until = now + if c.out.ended || c.back.ended { HALF_NS } else { IDLE_NS } }
         }
         if c.out.told && c.back.told { return false }

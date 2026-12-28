@@ -2,7 +2,7 @@ namespace daemon_tool
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, daemon.Sys, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
+        std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, daemon.Sys, ci.CiPosix, outbound.Posix, std.Unsafe, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
         objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
     } {
         std.sys.Process.ignore_sigpipe()
@@ -20,7 +20,9 @@ pub fn main() -> u8 {
         }
         if !home.is_empty() && a.len() == 2 && a[0] == "daemon" && a[1] == "serve" { return daemon.serve(home, lib) }
         if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "work" { return daemon.work(home, lib, std.num.parse_i64(a[2]) ?? 0) }
-        std.sys.Stdio.eprintln("usage: PULO_HOME=DIR daemon_tool daemon serve|work OP")
+        if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "ci" { return daemon.ci_work(home, lib, std.num.parse_i64(a[2]) ?? 0, std.sys.Env.var("PULO_TEST_CI") ?? "") }
+        if !home.is_empty() && a.len() == 3 && a[0] == "daemon" && a[1] == "warm" { return daemon.warm_work(home, lib, std.num.parse_i64(a[2]) ?? 0, std.sys.Env.var("PULO_TEST_CI") ?? "") }
+        std.sys.Stdio.eprintln("usage: PULO_HOME=DIR daemon_tool daemon serve|work OP|ci RUN")
         2
     }
 }

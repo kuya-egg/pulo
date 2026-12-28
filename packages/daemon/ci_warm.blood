@@ -1,0 +1,178 @@
+/// A warm disk for each project: the base disk with the runner images, the images and the public
+/// actions its workflows name, so a run needn't fetch them. It is made after a run, only while
+/// nothing waits, from names alone (`ci.warm_up`); jobs start from clones and can't change it. It
+/// gives way to anything that needs its room, and goes first when the disk runs short.
+namespace daemon
+
+const WARM_DAYS: i64 = 14
+/// What making one may take of the disk.
+const WARM_NEEDS_MB: i64 = 8192
+
+fn warm_dir(home: str) -> str { "$home/ci/warm" }
+
+/// The disks there are, as `(file, project, made_ms)`. One being made isn't among them.
+fn warm_files(home: str) -> Vec<(str, i64, i64)> needs { std.sys.Fs } {
+    let out: Vec<(str, i64, i64)> = []
+    let entries = std.sys.Fs.list(warm_dir(home)) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if !e.name.ends_with(".ext4") { continue }
+        let file = "${warm_dir(home)}/${e.name}"
+        let st = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => { continue } }
+        out.push((file, std.num.parse_i64(e.name.split("-")[0]) catch { _ => 0i64 }, st.modified.ns / 1_000_000))
+    }
+    out
+}
+
+fn warm_prefix(home: str, project: i64) -> str { "$project-${ci.hash(ci.base_disk("$home/ci"))}-" }
+
+fn warm_young(made_ms: i64) -> bool needs { std.sys.Clock } { now_ms() - made_ms < WARM_DAYS * 86_400_000 }
+
+/// The disk a run of the project starts from instead of the base one, or "".
+fn warm_disk(home: str, project: i64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let prefix = "${warm_dir(home)}/${warm_prefix(home, project)}"
+    for (file, _, made) in warm_files(home) { if file.starts_with(prefix) && warm_young(made) { return file.clone() } }
+    ""
+}
+
+fn drop_parts(home: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(warm_dir(home)) catch { std.sys.IoError { .. } => [] }
+    for e in entries { if e.name.contains(".ext4.part-") { let _ = try std.sys.Fs.remove("${warm_dir(home)}/${e.name}") } }
+}
+
+/// Removes the oldest warm disks until `need` MB would still leave what is to be kept free.
+fn trim_warm(home: str, need: i64) needs { Sys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let keep = settings(home)?.keep_free_mb
+    let left = warm_files(home)
+    while !left.is_empty() {
+        let free = free_bytes(home) / MIB
+        // 0 is for when it can't be told.
+        if free <= 0 || free >= keep + need { return }
+        let oldest: u64 = 0
+        for i in 1..left.len() { if left[i].2 < left[oldest].2 { oldest = i } }
+        let _ = try std.sys.Fs.remove(left[oldest].0)
+        let _ = try left.swap_remove(oldest)
+    }
+}
+
+/// The project whose warm disk is being made, with its process.
+fn warm_maker(home: str) -> Option<(i64, i64, i64)> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT project, pid, started FROM ci_warm WHERE pid <> 0", [])?
+    if rows.len() == 0 { return .None }
+    .Some((int_at(rows, 0, 0), int_at(rows, 0, 1), int_at(rows, 0, 2)))
+}
+
+/// Stops the warm disk being made, to be made another time. Whether there was one.
+fn end_warm(home: str) -> bool needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some((project, pid, started)) = warm_maker(home)? else { return false }
+    kill_group(pid, started)
+    let _ = change(home, "UPDATE ci_warm SET pid = 0, started = 0, wanted = 1 WHERE project = ? AND pid = ?", [num(project), num(pid)])?
+    drop_parts(home)
+    ci.clean("$home/ci")
+    true
+}
+
+/// Looks after the warm disks: drops those of projects that are gone, notices a maker that ended,
+/// and starts the next one when nothing else runs or waits and there is room.
+fn check_warm(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let files = warm_files(home)
+    if !files.is_empty() {
+        let owners = projects(home)?
+        for (file, project, _) in files {
+            if !(owners.any { p => p.id == project && exists(p.root) }) { let _ = try std.sys.Fs.remove(file) }
+        }
+    }
+    let busy = !ci_rows(home, "WHERE $ACTIVE LIMIT 1", [])?.is_empty()
+    if warm_maker(home)? is .Some((project, pid, started)) {
+        if !(look(pid) is .Some(s) && s.started == started) {
+            let _ = change(home, "UPDATE ci_warm SET pid = 0, started = 0 WHERE project = ?", [num(project)])?
+            drop_parts(home)
+        } else if busy { let _ = end_warm(home)? }
+        return
+    }
+    if busy { return }
+    let rows = query(home, "SELECT project FROM ci_warm WHERE wanted = 1 ORDER BY project LIMIT 1", [])?
+    if rows.len() == 0 { return }
+    let project = int_at(rows, 0, 0)
+    let lock = lock_room(home)?
+    defer lock.release()
+    if (try require_room(home, 0, project, "A warm disk", CI_MB)) is .Err(_) { return }
+    let _ = change(home, "UPDATE ci_warm SET wanted = 0 WHERE project = ?", [num(project)])?
+    spawn_gated(home, lib, "warm", project, "UPDATE ci_warm SET pid = ?, started = ? WHERE project = ?")?
+}
+
+/// `pulo daemon warm PROJECT`: makes the project's disk if it has none that fits its workflows.
+pub fn warm_work(home: str, lib: str, id: i64, stand_in: str) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    let parent = ci.CiPosix.getppid()
+    let done = try {
+        if warm_maker(at)? is .Some((project, pid, _)) && project == id && pid == Sys.getpid().to_i64() {
+            let made = try make_warm(at, lib, id, parent, stand_in)
+            let _ = change(at, "UPDATE ci_warm SET pid = 0, started = 0 WHERE project = ? AND pid = ?", [num(id), num(pid)])?
+            drop_parts(at)
+            if made is .Err(e) { fail e }
+        }
+    }
+    if done is .Err(e) { std.sys.Stdio.eprintln("warm disk of project $id: ${e.message}"); return 1 }
+    0
+}
+
+fn make_warm(home: str, lib: str, id: i64, parent: i32, stand_in: str)
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, objc.Runtime, objc.BlockRuntime, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let p = project(home, id)?
+    if !exists("${p.root}/.github/workflows") { return }
+    let wanted = ci.wanted(workflow_text(p.root, "")?)
+    let base = ci.base_disk("$home/ci")
+    if wanted.runners == "" || !exists(base) { return }
+    let prefix = "${warm_dir(home)}/${warm_prefix(home, id)}"
+    let disk = "$prefix${ci.hash("${wanted.runners}|${wanted.images}|${wanted.actions}")}.ext4"
+    for (file, _, made) in warm_files(home) { if file == disk && warm_young(made) { return } }
+    make_dirs(warm_dir(home))?
+    trim_warm(home, WARM_NEEDS_MB)?
+    let free = free_bytes(home) / MIB
+    if free > 0 && free < settings(home)?.keep_free_mb + WARM_NEEDS_MB { return }
+    let said = "${warm_dir(home)}/$id.log"
+    let _ = try std.sys.Fs.remove(said)
+    let log = create_file(said)?
+    defer std.os.close_quiet(move log)
+    let nothing = std.sys.Fs.open("/dev/null", .ReadWrite) catch { std.sys.IoError { .. } => { fail internal("/dev/null can't be opened.") } }
+    defer std.os.close_quiet(move nothing)
+    let job = ci.Job {
+        base: base, kernel: "$lib/ci.Image", initramfs: "$lib/ci.cpio", clones: "$home/ci/jobs", keep: disk.clone()
+        order: wire.Order { command: [], env: [], root: false, collect: "", save: false }
+        cpus: std.num.min(settings(home)?.cpus, 4i64).to_u64(), memory_mb: CI_MB.to_u64(), timeout_s: 1800
+        out: log.borrow().raw_fd(), err: log.borrow().raw_fd(), console: nothing.borrow().raw_fd(), parent: parent, stand_in: stand_in.clone()
+    }
+    ci.warm_up(mut job, wanted)
+    let outcome = ci.run(job) catch { ci.Failed { why } => { fail broke(why) } }
+    if outcome.code != 0 { fail broke("making the warm disk ended with ${outcome.code}; see $said") }
+    // The one it replaces.
+    for (file, project, _) in warm_files(home) { if project == id && file != disk { let _ = try std.sys.Fs.remove(file) } }
+}
+
+fn disk_bytes(path: str) -> i64 needs { std.sys.Process } { kilobytes("/usr/bin/du", ["-k", path.clone()], 0) }
+
+/// `GET /v1/ci-setup`: what is ready, and what it takes.
+fn ci_machine(home: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let base = ci.base_disk("$home/ci")
+    let ready = exists(base)
+    let owners = projects(home)?
+    let warm: Vec<client.CiWarm> = []
+    for (file, project, made) in warm_files(home) {
+        let name = "a project that is gone"
+        for p in owners { if p.id == project { name = p.name.clone() } }
+        warm.push(client.CiWarm { project: move name, bytes: disk_bytes(file), made_ms: made })
+    }
+    let making = ""
+    if warm_maker(home)? is .Some((id, _, _)) { for p in owners { if p.id == id { making = p.name.clone() } } }
+    http.Response.json(200, client.CiMachine { ready: ready, base_bytes: if ready { disk_bytes(base) } else { 0 }, warm: move warm, making: move making })
+}
+
+/// `DELETE /v1/ci-setup/warm`: none is kept, or made until the next run.
+fn clear_warm(home: str) -> http.Response needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let _ = end_warm(home)?
+    let _ = change(home, "UPDATE ci_warm SET wanted = 0", [])?
+    for (file, _, _) in warm_files(home) { let _ = try std.sys.Fs.remove(file) }
+    ci_machine(home)?
+}

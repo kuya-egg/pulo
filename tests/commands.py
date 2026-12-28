@@ -7,6 +7,7 @@ PULO_BIN names another binary."""
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -491,6 +492,48 @@ def run():
             assert "pulo box run" in c.run(*args, code=2).stderr
 
 
+def ci():
+    c = Case()
+    with c.fake() as fake:
+        w = fake.add("agent-1")
+        out = c.run("ci").stdout
+        assert "Run 1 of the project's folder" in out and "setup: 29 of 170 MB" in out and "pulo ci stop 1" in out, out
+        assert re.search(r"ci/test +Test +1\.2 s\n", out) and "Run 1 passed in 2.5 s" in out and "boom" not in out, out
+        fake.run_ends = "failed"
+        out = c.run("ci", "agent-1", "--job", "test", "--workflow", "ci.yml", code=1).stdout
+        assert re.search(r"Test +1\.2 s  failed", out) and "---- ci/test: Test ----\ngo test ./...\nboom" in out, out
+        assert "\x1b" not in out and posted(fake, "/ci")[-1] == {"job": "test", "workflow": "ci.yml"}, out
+        assert fake.runs[-1]["workspace"] == w["id"], fake.runs[-1]
+        shown = json.loads(c.run("ci", "--json", code=1).stdout)
+        assert shown["status"] == "failed" and shown["id"] == 3, shown
+        listed = c.run("ci", "ls").stdout
+        assert listed.split("\n")[0].split() == ["RUN", "STATUS", "OF", "JOBS", "TIME"] and "agent-1" in listed, listed
+        out = c.run("ci", "logs", "1").stdout
+        assert "setup | 29 of 170 MB" in out and "ci/test | go test ./..." in out and "\x1b" not in out, out
+        fake.run_ends = ""
+        fake.ci_ask(0, {})
+        assert "Run 4 stopped" in c.run("ci", "stop", "4").stdout
+        assert "no such run" in c.run("ci", "stop", "9", code=1).stderr
+        assert "ci logs RUN" in c.run("ci", "logs", code=2).stderr
+        fake.run_ends = "failed"
+        assert re.search(r"ci/e2e +skipped: Needs `test`, which failed\.", c.run("ci", code=1).stdout)
+        fake.run_waits = "A CI run needs 4 GB."
+        waiter = subprocess.Popen([PULO, "ci"], env=c.env, cwd=c.root, stdout=subprocess.PIPE, text=True)
+        waiter.stdout.readline()
+        assert waiter.stdout.readline() == "Waiting: A CI run needs 4 GB.\n"
+        fake.run_waits = ""
+        assert waiter.wait(timeout=10) == 1
+        fake.run_ends = "passed"
+        fake.warm = [{"project": "notes", "bytes": 5900000000, "made_ms": 1}]
+        out = c.run("ci", "setup").stdout
+        assert "setup: 29 of 170 MB" in out and "ready for CI jobs" in out and "0.5 GB" in out, out
+        assert "Warm disk of notes: 5.9 GB" in out and "--clear" in out, out
+        out = c.run("ci", "setup", "--clear").stdout
+        assert "Warm disk" not in out and fake.warm == [], out
+        assert all(r["project"] for r in json.loads(c.run("ci", "ls", "--json").stdout)["runs"])
+        assert "ci setup" in c.run("ci", "ls", "--clear", code=2).stderr
+
+
 def islands():
     c = Case()
     with c.fake() as fake:
@@ -675,7 +718,7 @@ def init_meanwhile():
 
 
 CASES = [init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
-         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands]
+         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci]
 
 
 def cleanup():

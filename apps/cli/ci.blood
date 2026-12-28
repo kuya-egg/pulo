@@ -1,0 +1,245 @@
+/// `pulo ci`: the project's GitHub workflows, run here. The daemon runs them; this asks and shows.
+namespace pulo
+
+const CI_POLL_MS: i64 = 300
+/// The lines of a failing step shown at the end.
+const CI_FAILED_LINES: u64 = 100
+
+fn ci_usage() -> Action { wrong("pulo ci [ISLAND] [--job NAME] [--workflow FILE] | ci ls | ci logs RUN [--job NAME] | ci stop RUN | ci setup [--clear]") }
+
+/// What follows `pulo ci`.
+fn parse_ci(a: [str]) -> IslandCommand {
+    let words: Vec<str> = []
+    let job = ""
+    let workflow = ""
+    let json = false
+    let clear = false
+    let i: u64 = 0
+    while i < a.len() {
+        let w = a[i].clone()
+        if w == "--json" { json = true }
+        else if w == "--clear" { clear = true }
+        else if w == "--job" || w == "--workflow" {
+            i += 1
+            if i == a.len() || a[i] == "" { return IslandCommand { action: wrong("$w needs a name"), json: false } }
+            if w == "--job" { job = a[i].clone() } else { workflow = a[i].clone() }
+        } else if w.starts_with("-") { return IslandCommand { action: wrong("ci doesn't take $w"), json: false } }
+        else { words.push(move w) }
+        i += 1
+    }
+    let verb = if words.is_empty() { "" } else { words[0].clone() }
+    let number: i64 = if words.len() == 2 { std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 } } else { -1 }
+    let plain = job == "" && workflow == ""
+    let action = if verb == "ls" { if words.len() == 1 && plain { Action.CiList } else { ci_usage() } }
+        else if verb == "setup" { if words.len() == 1 && plain { Action.CiSetup { clear: clear } } else { ci_usage() } }
+        else if verb == "logs" { if number > 0 && workflow == "" { Action.CiLogs { run: number, job: job.clone() } } else { ci_usage() } }
+        else if verb == "stop" { if number > 0 && plain { Action.CiStop { run: number } } else { ci_usage() } }
+        else if words.len() <= 1 { Action.CiStart { name: verb.clone(), job: job.clone(), workflow: workflow.clone() } }
+        else { ci_usage() }
+    if clear && !(action is .CiSetup { .. }) { return IslandCommand { action: ci_usage(), json: json } }
+    IslandCommand { action: move action, json: json }
+}
+
+/// Everything but letters and digits as `%XX`, for a query.
+fn url_escaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) { out.push_byte(b); continue }
+        out.push_byte(37)
+        for half in [b.to_u64() / 16, b.to_u64() % 16] { out.push_byte("0123456789ABCDEF".byte(half)) }
+    }
+    out.into_str_lossy()
+}
+
+fn ci_active(status: str) -> bool { status == "waiting" || status == "preparing" || status == "running" }
+
+/// The lines of a run's log from `after` to what there is now, and where to go on from.
+fn ci_lines(socket: str, run: i64, job: str, after: i64, mut into: Vec<client.CiLine>) -> i64 needs { std.os.Libc } fails { client.Trouble } {
+    let at = after
+    while true {
+        let got = client.decode<client.CiLog>(client.call(socket, "GET", "/v1/ci/$run/logs?job=${url_escaped(job)}&after=$at", "")?)?
+        for l in got.lines { into.push(l.clone()) }
+        if got.next == at { break }
+        at = got.next
+    }
+    at
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = client.clean(text, false)
+    for _ in out.len()..width { out.push(" ") }
+    out
+}
+
+/// The log of each step that failed, or the end of its job's when none did.
+fn failed_logs(run: client.CiRun, lines: Vec<client.CiLine>) -> str {
+    let out = ""
+    for job in run.jobs {
+        if job.status != "failed" { continue }
+        let steps: Vec<str> = []
+        for s in job.steps { if s.status == "failed" { steps.push(s.name.clone()) } }
+        if steps.is_empty() { steps.push("") }
+        for step in steps {
+            let found: Vec<str> = []
+            for l in lines {
+                if l.job != job.name { continue }
+                if step != "" && step != l.step && step != "Pre ${l.step}" && step != "Post ${l.step}" { continue }
+                found.push(client.clean(l.line, false))
+            }
+            out.push("\n---- ${client.clean(job.name, false)}${if step == "" { "" } else { ": ${client.clean(step, false)}" }} ----\n")
+            let from = if found.len() > CI_FAILED_LINES { found.len() - CI_FAILED_LINES } else { 0 }
+            for i in from..found.len() { out.push("${found[i]}\n") }
+        }
+    }
+    out
+}
+
+/// How a run ended, and what a person should know about it.
+fn ci_ending(run: client.CiRun) -> str {
+    let out = ""
+    if run.error is .Some(e) { out.push("${client.clean(client.explain(e), true)}\n") }
+    if !run.missing_secrets.is_empty() {
+        out.push("Not set, so empty in the run: ${client.clean(std.text.join(run.missing_secrets.clone(), ", "), false)}. Put NAME=value lines in .pulo/ci-secrets.\n")
+    }
+    out.push("Run ${run.id} ${run.status} in ${seconds(run.ms)}\n")
+    out
+}
+
+/// Follows a run to its end, a line for every step, and returns it.
+fn ci_follow(socket: str, first: client.CiRun, quiet: bool, setup_only: bool = false) -> client.CiRun
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let run = first.clone()
+    let lines: Vec<client.CiLine> = []
+    let after: i64 = 0
+    let said: u64 = 0
+    let waiting = ""
+    let shown: Set<str> = Set.new<str>()
+    let lost_since: u64 = 0
+    while true {
+        match try ci_lines(socket, run.id, "", after, mut lines) {
+            .Ok(next) => { after = next }
+            // A daemon that has gone is waited for below, and said there.
+            .Err(e) => { if client.daemon_status(socket) is .Some(_) { fail e } }
+        }
+        if !quiet || setup_only {
+            if run.waiting_for != "" && run.waiting_for != waiting { waiting = run.waiting_for.clone(); tell("Waiting: $waiting\n")? }
+            while said < lines.len() {
+                if lines[said].step == "setup" && lines[said].job == "" { tell("setup: ${client.clean(lines[said].line, false)}\n")? }
+                said += 1
+            }
+            for job in run.jobs {
+                if (job.status == "unsupported" || job.status == "skipped") && job.steps.is_empty() && shown.insert(job.name.clone()) {
+                    tell("  ${padded(job.name, 16)}  ${job.status}: ${client.clean(job.note, false)}\n")?
+                }
+                for i in 0..job.steps.len() {
+                    let step = job.steps[i].clone()
+                    if step.status == "running" || !shown.insert("${job.name}\n$i") { continue }
+                    let how = if step.status == "passed" { "" } else { "  ${step.status}" }
+                    tell("  ${padded(job.name, 16)}  ${padded(step.name, 40)}  ${seconds(step.ms)}$how\n")?
+                }
+            }
+        }
+        if !ci_active(run.status) { break }
+        std.time.sleep(std.time.millis(CI_POLL_MS))
+        let answer = client.exchange(socket, "GET", "/v1/ci/${run.id}", "") catch {
+            client.Unreachable { why } => {
+                if lost_since == 0 { lost_since = std.perf.now_ns() }
+                if std.perf.now_ns() - lost_since > LOST_NS { fail client.trouble("Lost the daemon: $why. Look with 'pulo ci ls'.") }
+                continue
+            }
+            _ => ?
+        }
+        lost_since = 0
+        run = client.decode<client.CiRun>(client.accept(move answer)?)?
+    }
+    if !quiet {
+        tell(failed_logs(run, lines))?
+        tell("\n${ci_ending(run)}")?
+    }
+    move run
+}
+
+/// `pulo ci [ISLAND]`: without a name, the island we are in, or the project's own folder.
+fn ci_start(s: Session, name: str, job: str, workflow: str, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let here = if name == "" { s.opened.workspace.clone() } else { name.clone() }
+    let target = if here == "" { "/v1/projects/${s.opened.project.id}/ci" } else { "/v1/workspaces/${pick_island(s, here, "ci")?.id}/ci" }
+    let run = client.decode<client.CiRun>(client.call(s.socket, "POST", target, std.json.encode(client.CiOrder { job: job.clone(), workflow: workflow.clone() }))?)?
+    if !json {
+        let of = if here == "" { "the project's folder" } else { here.clone() }
+        tell("Run ${run.id} of ${client.clean(of, false)}. It goes on if you leave; 'pulo ci stop ${run.id}' stops it.\n")?
+    }
+    let done = ci_follow(s.socket, run, json)?
+    if json { tell_json(std.json.encode(done))? }
+    if done.status == "passed" { 0 } else { 1 }
+}
+
+fn ci_list(s: Session, json: bool) needs { std.os.Libc, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let body = client.call(s.socket, "GET", "/v1/ci?project=${s.opened.project.id}", "")?
+    if json { tell_json(body)?; return }
+    let got = client.decode<client.CiRuns>(body)?
+    if got.runs.is_empty() { tell("No runs. Make one with 'pulo ci'.\n")?; return }
+    let islands = client.decode<client.WorkspaceList>(islands_of(s)?)?
+    let rows: Vec<Vec<str>> = [["RUN", "STATUS", "OF", "JOBS", "TIME"]]
+    for r in got.runs {
+        let of = if r.workspace == 0 { "project" } else { "a removed island" }
+        for w in islands.workspaces { if w.id == r.workspace { of = w.name.clone() } }
+        let passed: u64 = 0
+        for j in r.jobs { if j.status == "passed" { passed += 1 } }
+        rows.push(["${r.id}", r.status.clone(), move of, if r.jobs.is_empty() { "-" } else { "$passed/${r.jobs.len()}" }, seconds(r.ms)])
+    }
+    tell(columns(rows))?
+}
+
+fn ci_show_logs(socket: str, run: i64, job: str, json: bool) needs { std.os.Libc, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let lines: Vec<client.CiLine> = []
+    let next = ci_lines(socket, run, job, 0, mut lines)?
+    if json { tell_json(std.json.encode(client.CiLog { lines: move lines, next: next }))?; return }
+    for l in lines {
+        let from = if l.job != "" { l.job.clone() } else if l.step != "" { l.step.clone() } else { "pulo" }
+        tell("${client.clean(from, false)} | ${client.clean(l.line, false)}\n")?
+    }
+    if lines.is_empty() { std.sys.Stdio.eprintln("Run $run has logged nothing${if job == "" { "" } else { " for that job" }}.") }
+}
+
+fn size_text(bytes: i64) -> str {
+    let tenths = (bytes + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// What the Mac has ready, and what it takes.
+fn ci_machine_text(m: client.CiMachine) -> str {
+    let out = if m.ready { "This Mac is ready for CI jobs; the disk they start from takes ${size_text(m.base_bytes)}.\n" }
+        else { "This Mac isn't prepared for CI jobs yet: 'pulo ci setup' does it, or the first run.\n" }
+    for w in m.warm { out.push("Warm disk of ${client.clean(w.project, false)}: ${size_text(w.bytes)}\n") }
+    if m.making != "" { out.push("Making the warm disk of ${client.clean(m.making, false)}.\n") }
+    if !m.warm.is_empty() { out.push("'pulo ci setup --clear' removes the warm disks.\n") }
+    out
+}
+
+/// `pulo ci setup`: what the first run would do by itself. `--clear` removes the warm disks instead.
+fn ci_prepare(socket: str, clear: bool, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    if !clear {
+        let run = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci-setup", "")?)?
+        let done = ci_follow(socket, run, true, !json)?
+        if done.status != "passed" {
+            if !json { tell(ci_ending(done))? } else { tell_json(std.json.encode(done))? }
+            return 1
+        }
+    }
+    let body = client.call(socket, if clear { "DELETE" } else { "GET" }, if clear { "/v1/ci-setup/warm" } else { "/v1/ci-setup" }, "")?
+    if json { tell_json(body)? } else { tell(ci_machine_text(client.decode<client.CiMachine>(body)?))? }
+    0
+}
+
+test "the ci commands" {
+    assert parse_ci(["--job", "a b", "x"]).action is .CiStart { .. }
+    assert parse_ci([]).action is .CiStart { .. } && parse_ci(["ls", "--json"]).json
+    assert parse_ci(["logs", "3", "--job", "ci/x"]).action is .CiLogs { run: 3, .. } && parse_ci(["stop", "2"]).action is .CiStop { run: 2 }
+    assert parse_ci(["setup"]).action is .CiSetup { clear: false } && parse_ci(["setup", "--clear"]).action is .CiSetup { clear: true }
+    for bad in ["logs", "stop x", "ls a", "a b", "--job", "--force", "setup --job"] {
+        assert parse_ci(bad.split(" ")).action is .Wrong { .. }
+    }
+    assert url_escaped("ci/a b") == "ci%2Fa%20b"
+}

@@ -1,0 +1,154 @@
+/// The process of one run: `pulo daemon ci RUN`. The VM is in it, so ending it ends the VM, and it
+/// ends itself when the daemon that started it has gone. `stand_in` is "" but in the daemon's tests,
+/// where a program plays the VM and nothing is prepared (`ci.Job.stand_in`).
+namespace daemon
+
+/// Why a run ended without its jobs saying so.
+struct Ended { status: str, problem: Option<client.Problem> }
+
+pub fn ci_work(home: str, lib: str, id: i64, stand_in: str) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    let parent = ci.CiPosix.getppid()
+    let done = try {
+        let r = ci_row(at, id)?
+        // Only the process the daemon wrote down may run it.
+        if r.status == "preparing" && r.pid == Sys.getpid().to_i64() {
+            let ended = try perform(at, lib, r, parent, stand_in)
+            drop_pack(at, id)
+            match ended {
+                .Ok(e) => finish_run(at, id, e.status, e.problem.clone())?
+                .Err(o) => finish_run(at, id, "failed", ci_problem(o.code, o.message, o.hint))?
+            }
+        }
+    }
+    if done is .Err(e) { std.sys.Stdio.eprintln("run $id: ${e.message}"); return 1 }
+    0
+}
+
+fn create_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Oops } {
+    std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { kind, .. } => { fail internal("Could not make $path: ${kind.message()}.") } }
+}
+
+fn broke(why: str) -> Oops { oops(500, "step_failed", "The run failed: $why.", "Fix what it says, then run it again.") }
+
+fn perform(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> Ended
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    if r.project == 0 {
+        prepare_base(home, lib, r, parent, stand_in)?
+        return Ended { status: "passed", problem: .None }
+    }
+    let p = project(home, r.project)?
+    let folder = p.root.clone()
+    if r.workspace != 0 {
+        let w = island(home, r.workspace)?
+        require_worktree(p, w)?
+        folder = w.path.clone()
+    }
+    // It may have waited while pulo.yaml changed.
+    require_trust(p, load_manifest(p.root)?)?
+    let dir = run_dir(home, r.id)
+    make_dirs("$dir/pack")?
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str("$dir/pack") catch { std.Malformed { .. } => { fail internal("$dir isn't a path.") } }
+        let _ = Sys.chmod(c, 448) catch { std.os.Errno { .. } => { fail internal("$dir can't be made private.") } }
+    }
+    let events = create_file("$dir/events.jsonl")?
+    defer std.os.close_quiet(move events)
+    // Always at its end: preparing writes here too, through a descriptor of its own.
+    let log = std.sys.Fs.open("$dir/log.jsonl", .Append) catch { std.sys.IoError { .. } => { fail internal("$dir/log.jsonl can't be written.") } }
+    defer std.os.close_quiet(move log)
+    let errors = create_file("$dir/errors.log")?
+    defer std.os.close_quiet(move errors)
+    let nothing = std.sys.Fs.open("/dev/null", .ReadWrite) catch { std.sys.IoError { .. } => { fail internal("/dev/null can't be opened.") } }
+    defer std.os.close_quiet(move nothing)
+
+    let text = workflow_text(folder, r.workflow)?
+    let secrets = ci_secrets(p.root)?
+    let missing = ci.missing_secrets(text, secrets)
+    let _ = change(home, "UPDATE ci_runs SET secrets = ? WHERE id = ?", [txt(std.json.encode(missing)), num(r.id)])?
+    let specs: Vec<ci.JobSpec> = []
+    let files = ci.workflow_files(folder, r.workflow) catch { ci.Failed { why } => { fail broke(why) } }
+    for (file, one) in files { for s in ci.jobs_in(file, one) { specs.push(s.clone()) } }
+    let asked_for = ci.chosen(specs, r.job)
+    let steps = ci.plan(asked_for, r.job) catch { ci.Unplanned { why } => {
+        fail oops(422, "unsupported", "The runners can't be told apart: $why.", "Write the values as a plain list under strategy.matrix, or give each runner a job of its own.")
+    } }
+    // A runner chosen in a way the reader above didn't see at all.
+    let keys = ci.unrunnable(text, [])
+    if !keys.is_empty() && !(specs.any { s => s.key != "" }) {
+        fail oops(422, "unsupported", "runs-on uses matrix.${keys[0]}, written in a way Pulo can't read.", "Write it as a plain list under strategy.matrix.")
+    }
+    std.sys.write_text("$dir/jobs.json", std.json.encode(planned_of(asked_for))) catch { std.sys.IoError { .. } => { fail internal("$dir can't be written.") } }
+    // Only what the workflows ask for goes in.
+    let asked = ci.missing_secrets(text, [])
+    let given: Vec<str> = []
+    let values: Vec<str> = []
+    for s in secrets {
+        let eq = s.find("=") catch { std.NotFound { .. } => 0u64 }
+        if !asked.contains(s[0..eq].clone()) { continue }
+        given.push(s.clone())
+        values.push(s[eq + 1..s.len()].clone())
+    }
+
+    let base = prepare_base(home, lib, r, parent, stand_in)?
+    let warm = warm_disk(home, p.id)
+    if warm != "" { base = move warm }
+    require_disk(home)?
+    let input = ci.pack(folder, "$dir/pack") catch { ci.Failed { why } => { fail broke(why) } }
+    let job = ci.Job {
+        base: base, kernel: "$lib/ci.Image", initramfs: "$lib/ci.cpio", clones: "$home/ci/jobs", input: input
+        order: wire.Order { command: [], env: [], root: false, collect: "", save: false }
+        cpus: std.num.min(settings(home)?.cpus, 4i64).to_u64(), memory_mb: CI_MB.to_u64()
+        out: events.borrow().raw_fd(), log: log.borrow().raw_fd(), err: errors.borrow().raw_fd(), console: nothing.borrow().raw_fd()
+        masked: move values, parent: parent, stand_in: stand_in.clone(), legs: !steps.is_empty()
+    }
+    ci.run_workflows(mut job, ci.Workflow { folder: folder, secrets: move given, job: r.job.clone(), file: r.workflow.clone(), plan: move steps }, ci.name_of(p.root))
+    if ci.CiPosix.getppid() != parent { fail broke("Pulo's daemon stopped while this was running") }
+    let _ = change(home, "UPDATE ci_runs SET status = 'running' WHERE id = ? AND status = 'preparing'", [num(r.id)])?
+    let outcome = ci.run(job) catch { ci.Failed { why } => { fail broke(why) } }
+    for line in outcome.refusals { ci_note(log.borrow().raw_fd(), line) }
+    if outcome.more_refusals > 0 { ci_note(log.borrow().raw_fd(), "and ${outcome.more_refusals} more refusals") }
+    if outcome.code == 0 { return Ended { status: "passed", problem: .None } }
+    // A job that failed says why itself; when none did, the workflows didn't run at all.
+    let told = read_text("$dir/events.jsonl")?
+    if (jobs_of(told, "failed", 0).any { j => j.status == "failed" || j.status == "unsupported" }) {
+        return Ended { status: "failed", problem: .None }
+    }
+    let more = tail("$dir/errors.log")
+    Ended { status: "failed", problem: ci_problem("step_failed", "The workflows didn't run (exit ${outcome.code}).\n$more", "See 'pulo ci logs ${r.id}'.") }
+}
+
+/// The disk jobs start from, made first if the Mac has none. Says how far it is in the run's log.
+fn prepare_base(home: str, lib: str, r: CiRow, parent: i32, stand_in: str) -> str
+    needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let dir = run_dir(home, r.id)
+    make_dirs(dir)?
+    if stand_in != "" {
+        let disk = ci.base_disk("$home/ci")
+        if !exists(disk) { std.sys.write_text(disk.clone(), "base") catch { std.sys.IoError { .. } => { fail internal("$disk can't be written.") } } }
+        return disk
+    }
+    let said = "$dir/setup.log"
+    let raw = create_file(said)?
+    defer std.os.close_quiet(move raw)
+    // A run made its log already; preparing alone has only this.
+    let log = std.sys.Fs.open("$dir/log.jsonl", if r.project == 0 { .CreateNew } else { .Append }) catch { std.sys.IoError { .. } => { fail internal("$dir can't be written.") } }
+    defer std.os.close_quiet(move log)
+    let nothing = std.sys.Fs.open("/dev/null", .ReadWrite) catch { std.sys.IoError { .. } => { fail internal("/dev/null can't be opened.") } }
+    defer std.os.close_quiet(move nothing)
+    let keep = settings(home)?.keep_free_mb.to_u64()
+    ci.setup(ci.Machine {
+        dir: "$home/ci", kernel: "$lib/ci.Image", initramfs: "$lib/ci.cpio", keep_free_mb: keep
+        out: raw.borrow().raw_fd(), err: raw.borrow().raw_fd(), console: nothing.borrow().raw_fd(), progress: log.borrow().raw_fd(), json: true, parent: parent
+    }) catch { ci.Failed { why } => {
+        let end = tail(said)
+        fail broke("preparing the machine: $why${if end == "" { "" } else { "\n$end" }}")
+    } }
+}
+
+fn ci_note(fd: i32, line: str) needs { ci.CiPosix } {
+    let text = std.bytes.of_str("{\"event\":\"note\",\"line\":${std.json.encode(line)}}\n")
+    let _ = ci.CiPosix.write(fd, text.view_of()) catch { std.os.Errno { .. } => 0i64 }
+}

@@ -111,7 +111,7 @@ The "in use" figures include programs held in RAM, because the VM's files are a 
 
 ## 4. The job machine (`packages/ci`, `apps/job`)
 
-`packages/ci/build-base.sh` makes the disk every job starts from: Ubuntu 24.04 arm64, git, Docker 29.10.2 and act 0.2.99, pinned by hash (Ubuntu's own packages float). It took 30–65 s and the disk takes 0.4 GB. A job gets a copy-on-write clone, a VM without a network card, Rosetta, the clock and Docker; the command's output comes back as it is written, with its exit code. The clone is deleted as soon as the VM has it open, so `kill -9`, a crash or Ctrl-C leave nothing; a clone left by a program killed before that is removed by the next job. **Nothing here talks to GitHub Actions**: no runner, token or registration.
+`ci_tool --setup DIR` (`packages/ci/setup.blood`) makes the disk every job starts from, without Docker: Ubuntu 24.04 arm64 pulled with `packages/image`, unpacked onto a blank disk by `apps/job` in a VM of ours, then git, Docker 29.10.2 and act 0.2.99 installed there over `outbound`, pinned by hash (Ubuntu's own packages float). It takes 30–40 s, downloads about 170 MB and the disk takes 0.5 GB. It has the same packages and files as the disk Docker built before, less that engine's own certificate, which had got into it. A job gets a copy-on-write clone, a VM without a network card, Rosetta, the clock and Docker; the command's output comes back as it is written, with its exit code. The clone is deleted as soon as the VM has it open, so `kill -9`, a crash or Ctrl-C leave nothing; a clone left by a program killed before that is removed by the next job. **Nothing here talks to GitHub Actions**: no runner, token or registration.
 
 `packages/ci/test.py`, all passing, load about 11:
 

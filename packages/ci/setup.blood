@@ -1,0 +1,183 @@
+/// Makes the disk every Linux job starts from, once, on this Mac and without Docker: the pinned Ubuntu
+/// image through `packages/image`, then in a VM of our own the pinned Docker and act, over `outbound`.
+/// `apps/job` puts Ubuntu on the blank disk (`ubuntu.blood`). The runner is not registered anywhere.
+///
+/// The disk gets its name only when everything on it worked. What an interrupted setup left is removed
+/// by the next one.
+namespace ci
+
+const UBUNTU: str = "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+
+/// Ubuntu 24.04 arm64 with git, Docker and act (nektos/act, which runs a project's GitHub workflows
+/// here) and the user `runner`. Docker and act are pinned by hash; Ubuntu's own packages are the newest
+/// there are.
+const INSTALL: str = r#"
+ACT=0.2.99
+ACT_SHA256=e7544abd0d74a06fd63a158a45c0f935c54a3f8759bf4c615034b1eb66d3a950
+DOCKER=29.10.2
+DOCKER_SHA256=99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f
+export DEBIAN_FRONTEND=noninteractive
+ln -sf /proc/mounts /etc/mtab
+echo 'setup: installing Ubuntu packages'
+# A download that stops must end the setup, not hang it, and half a package list is no list.
+apt='-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o APT::Update::Error-Mode=any'
+curl() { command curl --connect-timeout 30 --speed-limit 1000 --speed-time 60 --retry 2 "$@"; }
+apt-get $apt update -qq
+apt-get $apt install -qq -y --no-install-recommends ca-certificates curl git sudo iproute2 nftables iptables >/dev/null
+
+cd /tmp
+echo "setup: installing Docker $DOCKER"
+curl -fsSL -o docker.tgz "https://download.docker.com/linux/static/stable/aarch64/docker-$DOCKER.tgz"
+echo "$DOCKER_SHA256  docker.tgz" | sha256sum -c - >/dev/null
+tar -xzf docker.tgz -C /usr/local/bin --strip-components 1
+echo "setup: installing act $ACT"
+curl -fsSL -o act.tgz "https://github.com/nektos/act/releases/download/v$ACT/act_Linux_arm64.tar.gz"
+echo "$ACT_SHA256  act.tgz" | sha256sum -c - >/dev/null
+tar -xzf act.tgz -C /usr/local/bin act
+
+groupadd -g 1001 runner
+useradd -m -u 1001 -g 1001 -s /bin/bash runner
+groupadd docker
+usermod -aG docker,sudo runner
+echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
+chmod 440 /etc/sudoers.d/runner
+rm -rf /tmp/* /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log
+# What was deleted must not take space in the disk the Mac keeps.
+fstrim -v /
+"#
+
+/// What setup says it takes, measured; and the disk it needs while it works.
+const SIZE: str = "about 170 MB to download, then 0.5 GB on disk, about a minute"
+const NEEDS_MB: u64 = 1024
+/// What is downloaded, and the part of it that is the Ubuntu image.
+const DOWNLOAD_MB: u64 = 170
+const UBUNTU_MB: u64 = 29
+
+pub struct Machine {
+    /// Where the disk is kept; setup's own files are here too while it runs.
+    pub dir: str
+    pub kernel: str
+    pub initramfs: str
+    /// The disk space that must stay free.
+    pub keep_free_mb: u64
+    pub out: i32 = 1
+    pub err: i32 = 2
+    pub console: i32
+    /// Where progress is written: lines of text, or with `json` as the events of a run's log.
+    pub progress: i32 = 1
+    pub json: bool = false
+    /// As `Job`'s.
+    pub parent: i32 = 0
+    /// For tests, stand-ins for losing the network: another image to start from, and `Job`'s cut.
+    pub image: str = ""
+    pub cut_mb: u64 = 0
+}
+
+/// A line of setup's progress, as an event.
+pub fn setup_event(line: str) -> str { "{\"event\":\"log\",\"job\":\"\",\"step\":\"setup\",\"line\":${std.json.encode(line)}}" }
+
+/// FNV-1a, to name a disk after what it was made from.
+@overflow(wrap)
+pub fn hash(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// Where the disk is once `setup` has made it. Its name says what went into it, so a change makes a
+/// new disk and leaves the old one.
+pub fn base_disk(dir: str) -> str { "$dir/base-${hash("$UBUNTU$INSTALL")}.ext4" }
+
+fn tell(m: Machine, line: str) needs { CiPosix } fails { Failed } {
+    write_line(m.progress, if m.json { setup_event(line) } else { "setup: $line" })?
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// The free space where `dir` is, in MB.
+fn free_mb(dir: str) -> u64 needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command("/bin/df")
+    c.args = ["-Pk", dir.clone()]
+    let why = "can't tell how much disk is free"
+    let out = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => { fail Failed { why: why } }
+        std.sys.Nonzero { .. } => { fail Failed { why: why } }
+    }
+    let lines: Vec<str> = []
+    for line in out.stdout.lines() { lines.push(line.clone()) }
+    if lines.len() < 2 { fail Failed { why: why } }
+    let words: Vec<str> = []
+    for word in lines[1].split(" ") { if word != "" { words.push(word.clone()) } }
+    if words.len() < 4 { fail Failed { why: why } }
+    let kb = std.num.parse_u64(words[3]) catch {
+        std.Malformed { .. } => { fail Failed { why: why } }
+        std.Overflow { .. } => { fail Failed { why: why } }
+    }
+    kb / 1024
+}
+
+/// Removes what a setup or job that didn't end left behind, unless one is under way.
+pub fn clean(dir: str) needs { CiPosix, std.sys.Fs } {
+    if !exists(dir) { return }
+    if (try std.sys.Fs.try_lock_path("$dir/setup")) is .Ok(found) {
+        if move found is .Some(lock) {
+            sweep(dir)
+            std.sys.Fs.Lock.release(move lock)
+        }
+    }
+    // Taking the lock on the clones removes those nobody holds it for.
+    if (try lock_clones("$dir/jobs")) is .Ok(fd) { let _ = CiPosix.close(fd) }
+}
+
+/// Removes what a setup that didn't end left behind. Only under the lock.
+fn sweep(dir: str) needs { CiPosix, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("$dir/setup")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries { if e.name.starts_with("base-") && e.name.contains(".ext4.part-") { remove("$dir/${e.name}") } }
+}
+
+/// The disk's path, made first if it isn't there. Says how large and how long before it downloads.
+pub fn setup(m: Machine) -> str
+    needs {
+        CiPosix, vz.Vz, outbound.Posix, image.Ns, image.Posix, image.Cc, std.os.Libc, std.Unsafe, std.sys.Clock, std.sys.Fs,
+        std.sys.Process, std.sys.Stdio, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool,
+    }
+    fails { Failed } {
+    let base = base_disk(m.dir)
+    std.sys.Fs.make_dir_all(m.dir) catch { std.sys.IoError { .. } => { fail Failed { why: "can't make ${m.dir}" } } }
+    // Only one setup at a time: another waits here, then finds the disk.
+    let locked = "can't lock ${m.dir}"
+    let free_now = std.sys.Fs.try_lock_path("${m.dir}/setup") catch { std.sys.IoError { .. } => { fail Failed { why: locked } } }
+    let lock = match move free_now {
+        .Some(l) => l
+        .None => {
+            tell(m, "waiting for the setup that is under way")?
+            std.sys.Fs.lock_path("${m.dir}/setup") catch { std.sys.IoError { .. } => { fail Failed { why: locked } } }
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    sweep(m.dir)
+    if exists(base) { return base }
+    let free = free_mb(m.dir)?
+    if free < m.keep_free_mb + NEEDS_MB {
+        fail Failed { why: "setup needs $NEEDS_MB MB and the disk has $free MB free, of which Pulo keeps ${m.keep_free_mb} MB free" }
+    }
+    tell(m, SIZE)?
+    let staging = "${m.dir}/setup"
+    defer sweep(m.dir)
+    tell(m, "downloading Ubuntu 24.04")?
+    let wanted = if m.image == "" { UBUNTU } else { m.image }
+    let ubuntu = image.ensure(wanted, staging, false) catch { image.Failed { why } => { fail Failed { why: why } } }
+    if m.parent != 0 && CiPosix.getppid() != m.parent { fail Failed { why: "Pulo's daemon stopped while this was running" } }
+    tell(m, "$UBUNTU_MB of $DOWNLOAD_MB MB")?
+    let done = run(Job {
+        base: "", kernel: m.kernel.clone(), initramfs: m.initramfs.clone(), clones: "${m.dir}/jobs", input: ubuntu.path.clone()
+        keep: base.clone(), rosetta: false, out: m.out, err: m.err, console: m.console
+        order: wire.Order { command: ["bash", "-euo", "pipefail", "-c", INSTALL], env: [], root: true, collect: "", save: true }
+        parent: m.parent, progress: m.progress, progress_json: m.json, before: UBUNTU_MB * 1_000_000, total_mb: DOWNLOAD_MB, stall_s: 90, cut_mb: m.cut_mb
+    })?
+    for line in done.refusals { write_line(m.err, line)? }
+    if done.code != 0 { fail Failed { why: "setup failed with ${done.code}; nothing was kept. Check the network and try again" } }
+    tell(m, "done in ${done.total_ms / 1000} s")?
+    base
+}

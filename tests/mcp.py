@@ -20,7 +20,7 @@ from fake_daemon import Fake, Refused
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
 TOOLS = {"island_info", "island_list", "island_create", "island_start", "island_reset", "ports",
-         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect"}
+         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop"}
 
 homes = []
 processes = []
@@ -150,7 +150,7 @@ def case_catalog():
         tools = {t["name"]: t for t in mcp.ask("tools/list", {})["result"]["tools"]}
         assert set(tools) == TOOLS, set(tools)
         read_only = {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]}
-        assert read_only == {"island_info", "island_list", "ports", "logs"}, read_only
+        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs"}, read_only
         assert tools["island_reset"]["annotations"]["destructiveHint"] is True
         assert tools["island_create"]["annotations"]["destructiveHint"] is False
         # Without a project, ports still works and everything else says why.
@@ -354,6 +354,31 @@ def case_slow_and_failed():
         mcp.close()
 
 
+def case_ci():
+    home = new_home()
+    with Daemon(home) as daemon:
+        theirs = daemon.add("theirs", kept=True)
+        daemon.ci_ask(theirs["id"], {})
+        mine = daemon.add("mine", kept=False)
+        mcp = Mcp(home, mine["path"], PULO_MCP_WAIT_MS="700")
+        assert "no CI run yet" in mcp.refused("ci_status")[0]
+        daemon.run_ends = "failed"
+        text, shown = mcp.call("ci_run", job="test")
+        assert shown["done"] is True and shown["run"]["status"] == "failed" and "---- ci/test: Test ----" in text, text
+        assert "boom" in text and "\x1b" not in text and daemon.bodies("/ci")[-1] == {"job": "test", "workflow": ""}, text
+        # Its own island's runs only: run 1 is another's.
+        for tool in ("ci_status", "ci_logs", "ci_stop"):
+            assert "isn't one of mine's" in mcp.refused(tool, run=1)[0]
+        assert daemon.runs[0]["status"] == "preparing"
+        text, shown = mcp.call("ci_logs", lines=1)
+        assert shown["run"] == 2 and len(shown["lines"]) == 1 and "boom" in text, shown
+        daemon.run_ends = ""
+        text, shown = mcp.call("ci_run")
+        assert shown["done"] is False and "ci_status with run 3" in text, text
+        assert mcp.call("ci_stop", run=3)[1]["run"]["status"] == "stopped"
+        mcp.close()
+
+
 def case_stdin_closes_while_waiting():
     home = new_home()
     with Daemon(home) as daemon:
@@ -476,4 +501,5 @@ def main():
     sys.exit(1 if failed else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -3,8 +3,11 @@
 ///   ci_tool [options] -- COMMAND...                  one command
 ///   ci_tool [options] --workflows DIR                the GitHub workflows of the folder DIR
 ///   ci_tool [options] --warm DIR                     the disk DIR's workflows then start from
+///   ci_tool [options] --setup DIR                    make the base disk in DIR and print its path
 ///
-/// Options: `--base DISK --kernel IMAGE --initramfs FILE` (all needed), `--cache DIR` (default
+/// Options: `--base DISK --kernel IMAGE --initramfs FILE` (all needed; `--setup` has no `--base`),
+/// `--keep-free MB` (for `--setup`, as are the tests' stand-ins for losing the network, `--image REF`
+/// and `--cut-network MB`), `--cache DIR` (default
 /// `~/.cache/pulo/ci`), `--root`, `--env NAME=VALUE`, `--secret NAME=VALUE`, `--job ID`,
 /// `--matrix KEY:VALUE`, `--artifacts FILE` (a tar of what the workflows uploaded), `--cpus N`,
 /// `--memory MB`, `--timeout S`, `--console`, `--times`.
@@ -23,6 +26,11 @@ struct Args {
     workflow: ci.Workflow
     cache: str
     warm: bool = false
+    /// Where `--setup` makes the disk; empty otherwise.
+    setup: str = ""
+    keep_free_mb: u64 = 10240
+    image: str = ""
+    cut_mb: u64 = 0
     times: bool = false
 }
 
@@ -58,6 +66,10 @@ fn parse(args: Vec<str>, cache: str) -> Args needs { Posix } fails { Usage } {
         else if option == "--env" { a.job.order.env.push(value.clone()) }
         else if option == "--workflows" { a.workflow.folder = value }
         else if option == "--warm" { a.workflow.folder = value; a.warm = true }
+        else if option == "--setup" { a.setup = value }
+        else if option == "--image" { a.image = value }
+        else if option == "--cut-network" { a.cut_mb = number(option, value)? }
+        else if option == "--keep-free" { a.keep_free_mb = number(option, value)? }
         else if option == "--secret" { a.workflow.secrets.push(value.clone()) }
         else if option == "--job" { a.workflow.job = value }
         else if option == "--matrix" { a.workflow.matrices.push(value.clone()) }
@@ -68,8 +80,10 @@ fn parse(args: Vec<str>, cache: str) -> Args needs { Posix } fails { Usage } {
         else { fail Usage { why: "unknown option $option" } }
     }
     while i < args.len() { a.job.order.command.push(args[i].clone()); i += 1 }
-    if a.job.base == "" || a.job.kernel == "" || a.job.initramfs == "" || (a.job.order.command.is_empty() == (a.workflow.folder == "")) {
-        fail Usage { why: "usage: ci_tool --base DISK --kernel IMAGE --initramfs FILE [options] (-- COMMAND... | --workflows DIR | --warm DIR)" }
+    let nothing = a.job.order.command.is_empty() && a.workflow.folder == ""
+    let one = if a.setup != "" { a.job.base == "" && nothing } else { a.job.base != "" && a.job.order.command.is_empty() != (a.workflow.folder == "") }
+    if a.job.kernel == "" || a.job.initramfs == "" || !one {
+        fail Usage { why: "usage: ci_tool --base DISK --kernel IMAGE --initramfs FILE [options] (-- COMMAND... | --workflows DIR | --warm DIR | --setup DIR)" }
     }
     a.job.clones = "${a.cache}/jobs"
     a.job.console = if console { 2 } else {
@@ -78,43 +92,19 @@ fn parse(args: Vec<str>, cache: str) -> Args needs { Posix } fails { Usage } {
     a
 }
 
-/// FNV-1a, to name a warm disk after what it was made from.
-@overflow(wrap)
-fn hash(text: str) -> u64 {
-    let h: u64 = 0xcbf29ce484222325
-    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 0x100000001b3 }
-    h
-}
-
-/// The last part of the folder's path, as a name `act` and Git accept.
-fn name_of(folder: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for part in folder.split("/") {
-        if part == "" || part == "." || part == ".." { continue }
-        out.clear()
-        for i in 0..part.len() {
-            let b = part.byte(i)
-            let fine = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
-            out.push_byte(if fine { b } else { 45 })
-        }
-    }
-    if out.len() == 0 { return "project" }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 /// Turns the arguments about workflows into the job, packing the folder into `staging`.
 fn prepare(mut a: Args, staging: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ci.Failed, std.sys.IoError } {
     let folder = a.workflow.folder.clone()
     let text = ci.workflows(folder)?
-    let name = name_of(folder)
-    let warm = "${a.cache}/warm-${hash("${a.job.base}\n$text")}.ext4"
+    let name = ci.name_of(folder)
+    let warm = "${a.cache}/warm-${ci.hash("${a.job.base}\n$text")}.ext4"
     std.sys.Fs.make_dir_all(staging)?
-    a.job.input = ci.pack(folder, staging)?
     if a.warm {
-        ci.warm_up(mut a.job, name)
+        ci.warm_up(mut a.job, ci.wanted(text))
         a.job.keep = warm
         return
     }
+    a.job.input = ci.pack(folder, staging)?
     let keys = ci.unrunnable(text, a.workflow.matrices)
     if !keys.is_empty() {
         fail ci.Failed { why: "runs-on uses matrix.${keys[0]}, which act runs wrong: give each value with --matrix ${keys[0]}:VALUE" }
@@ -128,12 +118,24 @@ fn prepare(mut a: Args, staging: str) needs { std.sys.Fs, std.sys.Process, std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.Unsafe, Posix, vz.Vz, ci.CiPosix, outbound.Posix, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide {
+        std.sys.Host, std.os.Libc, std.Unsafe, Posix, vz.Vz, ci.CiPosix, outbound.Posix, image.Ns, image.Posix, image.Cc,
+        objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
+    } {
         let home = std.sys.Env.var("HOME") ?? "/tmp"
         let a = parse(std.os.args(), "$home/.cache/pulo/ci") catch {
             Usage { why } => { std.sys.Stdio.eprintln(why); return 125 }
         }
-        let staging = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/pulo-ci-pack-${std.perf.now_ns()}"
+        if a.setup != "" {
+            let disk = ci.setup(ci.Machine {
+                dir: a.setup.clone(), kernel: a.job.kernel.clone(), initramfs: a.job.initramfs.clone(), keep_free_mb: a.keep_free_mb
+                console: a.job.console, image: a.image.clone(), cut_mb: a.cut_mb
+            }) catch { ci.Failed { why } => { std.sys.Stdio.eprintln("ci: $why"); return 125 } }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$disk\n"))
+            return 0
+        }
+        // Beside the clones, not in the temp folder: it holds a copy of the code.
+        let staging = "${a.cache}/pack-${std.perf.now_ns()}"
         defer { let _ = try std.sys.Fs.remove_tree(staging) }
         if a.workflow.folder != "" {
             prepare(mut a, staging) catch {

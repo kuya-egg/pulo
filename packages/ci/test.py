@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Every test of a CI job's VM, end to end: packages/ci/test.py
 
-Builds the base disk (once), apps/job's initramfs and ci_tool, then runs real jobs and the sample
-workflows of spike/ci-linux/sample. Needs the CI kernel (spike/ci-linux/kernel.sh), Rosetta, and a
-Docker-compatible engine for the first build of the base disk. Nothing here talks to GitHub Actions.
-Ends by checking that no clone and no VM is left. One VM of 4 GB at a time, but for the two-at-once
-test (2 GB each). Takes about ten minutes and 8 GB of disk while it runs."""
+Builds apps/job's initramfs and ci_tool, makes the base disk (once), then runs real jobs and the sample
+workflows of spike/ci-linux/sample. Needs the CI kernel (spike/ci-linux/kernel.sh) and Rosetta; no
+Docker. Nothing here talks to GitHub Actions. Ends by checking that no clone and no VM is left. One VM
+of 4 GB at a time, but for the two-at-once test (2 GB each). Takes about ten minutes and 8 GB of disk
+while it runs."""
 import json, os, pathlib, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -30,7 +30,6 @@ def disk_space():
 
 def build(work):
     disk_space()
-    base = subprocess.run([HERE / "build-base.sh"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
     toolchain = subprocess.run(["tools/guest-toolchain.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     subprocess.run(["sh", "-ec", f"{toolchain}\nblood build pulo_job.main --release "
                     f"--target aarch64-unknown-linux-musl -o {work}/init"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
@@ -41,7 +40,82 @@ def build(work):
                    stdout=subprocess.DEVNULL)
     subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", HERE / "entitlements.plist", tool],
                    check=True, capture_output=True)
-    return pathlib.Path(base), tool
+    made = subprocess.run(setup_command(work, tool, CACHE / "ci"), check=True, stdout=subprocess.PIPE, text=True)
+    return pathlib.Path(made.stdout.splitlines()[-1]), tool
+
+
+def setup_command(work, tool, folder, *options):
+    return [tool, "--setup", folder, "--kernel", KERNEL, "--initramfs", work / "job.cpio", *options]
+
+
+def vms_under(folder):
+    """The VMs that have a disk of ours in `folder` open."""
+    pids = subprocess.run(["pgrep", "-f", "com.apple.Virtualization.VirtualMachine"],
+                          capture_output=True, text=True).stdout.split()
+    return [pid for pid in pids if str(folder) in subprocess.run(
+        ["lsof", "-p", pid], capture_output=True, text=True).stdout]
+
+
+def nothing_made(folder):
+    return sorted(f.name for f in folder.iterdir()) in ([".setup.lock"], [".setup.lock", "jobs"])
+
+
+def setup_network_tests(work, tool, base):
+    print("-- setup: the network goes, two at once")
+    folder = work / "no-network"
+    for name, options in (("the image can't be downloaded", ["--image", "registry.invalid/ubuntu:24.04@sha256:" + "0" * 64]),
+                          ("the network goes while Ubuntu's packages download", ["--cut-network", "10"]),
+                          ("the network goes while Docker downloads", ["--cut-network", "90"])):
+        disk_space()
+        start = time.time()
+        p = subprocess.run(setup_command(work, tool, folder, *options), capture_output=True, text=True, timeout=300)
+        check(f"{name}: setup fails and nothing is kept", p.returncode == 125 and nothing_made(folder),
+              f"{p.returncode} {p.stdout}{p.stderr[-600:]} {list(folder.iterdir())}")
+        print(f"      after {time.time() - start:.1f} s: {(p.stderr.strip().splitlines() or [''])[-1][:200]}")
+    folder = work / "twice"
+    disk_space()
+    both = []
+    for _ in range(2):
+        both.append(subprocess.Popen(setup_command(work, tool, folder), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True))
+        time.sleep(1)
+    said = [p.communicate(timeout=600)[0] for p in both]
+    check("two setups at once: one does it, the other waits for it", all(p.returncode == 0 for p in both)
+          and "downloading" in said[0] and "downloading" not in said[1] and "waiting for the setup" in said[1]
+          and said[1].splitlines()[-1] == str(folder / base.name) and len(list(folder.glob("base-*"))) == 1, str(said))
+
+
+def setup_tests(work, tool, base):
+    print("-- setup")
+    folder = work / "setup"
+    p = subprocess.run(setup_command(work, tool, folder, "--keep-free", "100000000"), capture_output=True, text=True)
+    check("setup is refused under the disk floor, before a download", p.returncode == 125 and "free" in p.stderr
+          and "downloading" not in p.stdout and not list(folder.glob("base-*")), p.stdout + p.stderr)
+    for when in ("downloading", "installing Docker"):
+        disk_space()
+        p = subprocess.Popen(setup_command(work, tool, folder), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True)
+        seen = any(when in line for line in p.stdout)  # stops reading at the line
+        p.kill()
+        p.wait(timeout=30)
+        end = time.time() + 10
+        while vms_under(folder) and time.time() < end:
+            time.sleep(0.2)
+        check(f"setup killed while {when}: no disk and no VM", seen and not list(folder.glob("base-*.ext4"))
+              and not vms_under(folder), f"{seen} {list(folder.iterdir())}")
+    disk_space()
+    start = time.time()
+    p = subprocess.run(setup_command(work, tool, folder), capture_output=True, text=True, timeout=900)
+    made = [f.name for f in folder.iterdir()]
+    disks = list(folder.glob("base-*.ext4"))
+    check("the next setup makes the disk and removes what was left", p.returncode == 0 and len(disks) == 1
+          and disks[0].name == base.name and sorted(made) == sorted([base.name, "jobs", ".setup.lock"])
+          and not list((folder / "jobs").iterdir()), p.stdout + p.stderr[-600:] + str(made))
+    if disks:
+        print(f"      setup: {time.time() - start:.1f} s, {disks[0].stat().st_blocks * 512 / 1e9:.2f} GB on disk")
+    start = time.time()
+    p = subprocess.run(setup_command(work, tool, folder), capture_output=True, text=True, timeout=60)
+    check("a setup that is done says so at once", p.returncode == 0 and time.time() - start < 2
+          and p.stdout.splitlines() == [str(folder / base.name)], p.stdout + p.stderr)
 
 
 class Jobs:
@@ -77,10 +151,7 @@ class Jobs:
 
     def vms(self):
         """The VMs that have one of our clones open."""
-        pids = subprocess.run(["pgrep", "-f", "com.apple.Virtualization.VirtualMachine"],
-                              capture_output=True, text=True).stdout.split()
-        return [pid for pid in pids if str(self.clones) in subprocess.run(
-            ["lsof", "-p", pid], capture_output=True, text=True).stdout]
+        return vms_under(self.clones)
 
     def left(self):
         return [p.name for p in self.clones.glob("*")]
@@ -299,9 +370,12 @@ def main():
         sys.exit("no kernel; run spike/ci-linux/kernel.sh")
     with tempfile.TemporaryDirectory(prefix="pulo-ci-test-") as tmp:
         work = pathlib.Path(tmp).resolve()
-        jobs = Jobs(work, *build(work))
+        base, tool = build(work)
+        jobs = Jobs(work, base, tool)
         print(f"      load average {os.getloadavg()[0]:.0f}")
         try:
+            setup_tests(work, tool, base)
+            setup_network_tests(work, tool, base)
             tests(jobs)
             workflow_tests(jobs, work)
         finally:

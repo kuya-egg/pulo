@@ -1,0 +1,81 @@
+/// The jobs a run is to have, written down before it starts, so that one that never started is
+/// listed too: act says nothing of a job whose needs failed.
+namespace daemon
+
+@derive(std.Json) struct Planned { file: str, id: str, name: str, needs: Vec<str> }
+
+fn planned_of(specs: Vec<ci.JobSpec>) -> Vec<Planned> {
+    let out: Vec<Planned> = []
+    for s in specs { out.push(Planned { file: s.file.clone(), id: s.id.clone(), name: s.name.clone(), needs: s.needs.clone() }) }
+    out
+}
+
+/// Whether `shown`, a job as act named it, is the planned `name` or one leg of its matrix.
+fn is_leg(shown: str, name: str) -> bool {
+    if shown == name || shown.starts_with("$name (") { return true }
+    if !shown.starts_with("$name-") || shown.len() == name.len() + 1 { return false }
+    for i in name.len() + 1..shown.len() { if shown.byte(i) < 48 || shown.byte(i) > 57 { return false } }
+    true
+}
+
+/// Says which planned job each job is, where its name settles it.
+fn named(planned: Vec<Planned>, mut jobs: Vec<client.CiJob>) {
+    for i in 0..jobs.len() {
+        for p in planned {
+            if p.name == "" || !is_leg(jobs[i].name, p.name) { continue }
+            jobs[i].id = p.id.clone()
+            jobs[i].workflow = p.file.clone()
+        }
+    }
+}
+
+/// The planned job `id` of `file`, as the run shows it: "" when none of it has started.
+fn state_of(planned: Vec<Planned>, jobs: Vec<client.CiJob>, file: str, id: str) -> str {
+    let state = ""
+    for p in planned {
+        if p.file != file || p.id != id || p.name == "" { continue }
+        for j in jobs {
+            if !is_leg(j.name, p.name) { continue }
+            if j.status == "failed" || j.status == "unsupported" { return j.status.clone() }
+            state = j.status.clone()
+        }
+    }
+    state
+}
+
+/// The planned jobs that haven't started: `waiting` while the run goes on, else `skipped`, and why.
+fn not_started(planned: Vec<Planned>, jobs: Vec<client.CiJob>, ended: str) -> Vec<client.CiJob> {
+    let out: Vec<client.CiJob> = []
+    // A run that never got to its jobs has none to speak of.
+    if jobs.is_empty() && ended != "" && ended != "stopped" { return out }
+    for p in planned {
+        if p.name == "" || (jobs.any { j => is_leg(j.name, p.name) }) { continue }
+        let note = ""
+        if ended == "stopped" { note = "The run was stopped." }
+        else if ended != "" {
+            note = "Didn't run, such as because of its `if:`."
+            for need in p.needs {
+                let state = state_of(planned, jobs, p.file, need)
+                if state == "passed" { continue }
+                let how = if state == "failed" { "failed" } else if state == "unsupported" { "can't run here" } else { "didn't run" }
+                note = "Needs `$need`, which $how."
+                break
+            }
+        }
+        out.push(client.CiJob { name: p.name.clone(), arch: "", matrix: "", status: if ended == "" { "waiting" } else { "skipped" }, ms: 0, steps: [], note: move note, id: p.id.clone(), workflow: p.file.clone() })
+    }
+    out
+}
+
+test "jobs that never started say why" {
+    let planned: Vec<Planned> = [
+        Planned { file: "a.yml", id: "test", name: "ci/test", needs: [] }, Planned { file: "a.yml", id: "e2e", name: "ci/e2e", needs: ["test"] }
+        Planned { file: "a.yml", id: "ship", name: "ci/ship", needs: ["e2e"] }, Planned { file: "a.yml", id: "test2", name: "ci/test-2x", needs: [] }
+    ]
+    let jobs: Vec<client.CiJob> = [client.CiJob { name: "ci/test-2", arch: "arm64", matrix: "", status: "failed", ms: 1, steps: [] }]
+    let got = not_started(planned, jobs, "failed")
+    assert got.len() == 3 && got[0].name == "ci/e2e" && got[0].note == "Needs `test`, which failed." && got[0].id == "e2e"
+    assert got[1].note == "Needs `e2e`, which didn't run." && got[2].note.contains("if:")
+    assert not_started(planned, jobs, "")[0].status == "waiting" && not_started(planned, [], "failed").is_empty()
+    assert is_leg("ci/x (arm)", "ci/x") && is_leg("ci/x-12", "ci/x") && !is_leg("ci/x-e2e", "ci/x") && !is_leg("ci/xy", "ci/x")
+}

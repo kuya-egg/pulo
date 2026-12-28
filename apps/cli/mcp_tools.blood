@@ -31,6 +31,13 @@ struct Waiting {
 @derive(std.Json) struct LogsShown { island: str, name: str, lines: Vec<str> }
 @derive(std.Json) struct ProgramShown { island: str, program: client.Program }
 
+/// A CI run a tool call is following. The call is answered when it ends or time runs out.
+struct CiWaiting { call: mcp.CallId, socket: str, run: client.CiRun, island: str, deadline: u64, next_ns: u64 = 0, lost_ns: u64 = 0 }
+
+/// `done` is false when the run goes on after the answer.
+@derive(std.Json) struct CiShown { island: str, run: client.CiRun, done: bool }
+@derive(std.Json) struct CiLinesShown { island: str, run: i64, lines: Vec<client.CiLine> }
+
 /// The same facts twice: structured, and as lines a person could read.
 fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { client.Trouble } {
     let structured = mcp.JsonObject.from_typed<T>(value) catch { mcp.Error { message, .. } => { fail client.trouble("Couldn't build the answer: $message") } }
@@ -58,6 +65,9 @@ fn for_agent(move problem: client.Problem, root: str) -> client.Problem {
             message: problem.message.clone()
             hint: "Ask the person to make room, and tell them this: ${problem.hint} Don't change their settings or stop others' work yourself."
         }
+    }
+    if problem.code == "ci_secrets" {
+        return client.Problem { code: problem.code.clone(), message: problem.message.clone(), hint: "Ask the person to fix it, and tell them this: ${problem.hint} The secrets are theirs: don't read or change the file." }
     }
     if problem.code != "not_trusted" { return move problem }
     let where_to = if root == "" { "the project's folder" } else { root.clone() }
@@ -298,6 +308,79 @@ fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Opt
     .None
 }
 
+/// The island's run number `id`, or its latest for 0. An agent sees only its own island's runs.
+fn own_run(socket: str, w: client.Workspace, id: i64) -> client.CiRun needs { std.os.Libc } fails { client.Trouble } {
+    let got = client.decode<client.CiRuns>(client.call(socket, "GET", "/v1/ci?workspace=${w.id}", "")?)?
+    for r in got.runs { if id == 0 || r.id == id { return r.clone() } }
+    let name = client.clean(w.name, false)
+    fail client.trouble(if id == 0 { "$name has no CI run yet. Start one with ci_run." } else { "Run $id isn't one of $name's. You only see your own." })
+}
+
+/// A run in words, with the log of what failed.
+fn ci_text(socket: str, run: client.CiRun, island: str) -> str needs { std.os.Libc } fails { client.Trouble } {
+    let text = "Run ${run.id} of ${client.clean(island, false)}: ${run.status}"
+    if ci_active(run.status) { text.push(". It goes on: ask ci_status with run ${run.id}, or ci_stop it.") }
+    if run.waiting_for != "" { text.push("\nWaiting: ${client.clean(run.waiting_for, false)}") }
+    for job in run.jobs {
+        text.push("\njob ${client.clean(job.name, false)}: ${job.status}${if job.note == "" { "" } else { " (${client.clean(job.note, false)})" }}")
+        for step in job.steps { text.push("\n  ${client.clean(step.name, false)}: ${step.status}, ${seconds(step.ms)}") }
+    }
+    if run.error is .Some(e) { text.push("\n${client.clean(client.explain(e), true)}") }
+    if !run.missing_secrets.is_empty() { text.push("\nsecrets not set, so empty in the run: ${client.clean(std.text.join(run.missing_secrets.clone(), ", "), false)}") }
+    if run.status == "failed" {
+        let lines: Vec<client.CiLine> = []
+        let _ = ci_lines(socket, run.id, "", 0, mut lines)?
+        text.push("\n${failed_logs(run, lines)}")
+    }
+    text
+}
+
+fn ci_answer(socket: str, run: client.CiRun, island: str) -> mcp.Tool.Result needs { std.os.Libc } fails { client.Trouble } {
+    let text = ci_text(socket, run, island)?
+    answer<CiShown>(CiShown { island: island.clone(), run: run.clone(), done: !ci_active(run.status) }, move text)?
+}
+
+/// Looks at the runs that calls wait for, and answers those that ended or took too long.
+fn follow_runs(mut s: Server) needs { std.os.Libc } {
+    let i: u64 = 0
+    while i < s.runs.len() {
+        let result: Option<mcp.Tool.Result> = try {
+            settled_run(mut s, i)?
+        } catch {
+            client.Trouble { code, why, body } => {
+                let problem = problem_of(client.Trouble { code: code, why: why.clone(), body: body.clone() })
+                .Some(failure(for_agent(move problem, project_root(s)), s.runs[i].island))
+            }
+        }
+        if result is .Some(done) {
+            let id = s.runs[i].call
+            reply(mut s, id, done.clone())
+            s.runs.retain { w => w.call != id }
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn settled_run(mut s: Server, at: u64) -> Option<mcp.Tool.Result> needs { std.os.Libc } fails { client.Trouble } {
+    let now = std.perf.now_ns()
+    if ci_active(s.runs[at].run.status) && now >= s.runs[at].next_ns {
+        s.runs[at].next_ns = now + 500_000_000
+        let got = client.exchange(s.runs[at].socket, "GET", "/v1/ci/${s.runs[at].run.id}", "") catch {
+            client.Unreachable { why } => {
+                if s.runs[at].lost_ns == 0 { s.runs[at].lost_ns = now }
+                if now - s.runs[at].lost_ns > LOST_NS { fail client.trouble("Lost the daemon during run ${s.runs[at].run.id}: $why. Ask ci_status.") }
+                return .None
+            }
+            _ => ?
+        }
+        s.runs[at].run = client.decode<client.CiRun>(client.accept(move got)?)?
+        s.runs[at].lost_ns = 0
+    }
+    if ci_active(s.runs[at].run.status) && now < s.runs[at].deadline { return .None }
+    .Some(ci_answer(s.runs[at].socket, s.runs[at].run, s.runs[at].island)?)
+}
+
 /// Carries out one tool. `.None`: the answer comes when the operation it follows ends.
 fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
     needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
@@ -381,6 +464,45 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let op = client.decode<client.Operation>(client.call(socket, "DELETE", "/v1/workspaces/${w.id}/links/${a.name}", "")?)?
             wait_for_op(mut s, id, socket, move op, w.id, w.name, "disconnect", false)
             .None
+        }
+        "ci_run" => {
+            let a = arguments<CiRunArgs>(request)?
+            let w = target(mut s, socket, a.island)?
+            let order = std.json.encode(client.CiOrder { job: a.job.clone(), workflow: a.workflow.clone() })
+            let run = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/workspaces/${w.id}/ci", order)?)?
+            s.runs.push(CiWaiting { call: id, socket: socket.clone(), run: move run, island: w.name.clone(), deadline: std.perf.now_ns() + s.wait_ns })
+            .None
+        }
+        "ci_status" => {
+            let a = arguments<CiStatusArgs>(request)?
+            let w = target(mut s, socket, a.island)?
+            let run = own_run(socket, w, a.run)?
+            .Some(ci_answer(socket, run, w.name)?)
+        }
+        "ci_logs" => {
+            let a = arguments<CiLogsArgs>(request)?
+            if a.lines < 1 || a.lines > 500 { fail client.Trouble { code: 2, why: "Bad arguments: `lines` must be from 1 to 500." } }
+            let w = target(mut s, socket, a.island)?
+            let run = own_run(socket, w, a.run)?
+            let all: Vec<client.CiLine> = []
+            let _ = ci_lines(socket, run.id, a.job, 0, mut all)?
+            let from = if all.len() > a.lines { all.len() - a.lines } else { 0 }
+            let lines: Vec<client.CiLine> = []
+            let text = if all.is_empty() { "(nothing logged yet)" } else { "" }
+            for i in from..all.len() {
+                let l = all[i].clone()
+                l.line = client.clean(l.line, false)
+                text.push("${client.clean(l.job, false)} | ${l.line}\n")
+                lines.push(move l)
+            }
+            .Some(answer<CiLinesShown>(CiLinesShown { island: w.name.clone(), run: run.id, lines: move lines }, move text)?)
+        }
+        "ci_stop" => {
+            let a = arguments<CiStatusArgs>(request)?
+            let w = target(mut s, socket, a.island)?
+            let run = own_run(socket, w, a.run)?
+            let stopped = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci/${run.id}/stop", "")?)?
+            .Some(ci_answer(socket, stopped, w.name)?)
         }
         // The session only passes on names from the catalog, so this is `stop`.
         _ => {

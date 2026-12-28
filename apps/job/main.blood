@@ -97,8 +97,9 @@ fn mount_all() needs { Lx, std.mem.Arena } fails { std.os.Errno, std.Malformed }
     let _ = Lx.symlink(c"fd/2", c"/dev/stderr")?
 }
 
-/// Mounts, name, clock, network and the forwarder.
-fn set_up(mut at: str)
+/// Mounts, name, clock, network and the forwarder. `installing` sets up the network without the
+/// tools for it (`ubuntu.blood`).
+fn set_up(mut at: str, installing: bool)
     needs { Lx, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena }
     fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
     at = "mount"
@@ -108,16 +109,17 @@ fn set_up(mut at: str)
     let seconds = std.num.parse_i64(time) catch { _ => 0i64 }
     if seconds > 0 { let _ = Lx.clock_settime(0, TimeSpec { sec: seconds, nsec: 0 })? }
     at = "write resolv.conf"
-    std.sys.write_text("/etc/resolv.conf", "nameserver 10.0.2.1\n")?
+    std.sys.write_text("/etc/resolv.conf", "nameserver ${if installing { "127.0.0.1" } else { "10.0.2.1" }}\n")?
     at = "set up the network"
-    shell(NETWORK)?
+    if installing { take_every_address()? } else { shell(NETWORK)? }
     at = "listen"
-    let doors = open_doors()?
+    let doors = open_doors(installing)?
     if Lx.fork()? == 0 {
         let _ = try forward(doors)
         Lx.exit_now(1)
     }
-    for door in [doors.vsock, doors.tcp4, doors.tcp6, doors.names4, doors.names6, doors.udp4, doors.udp6] { let _ = Lx.close(door) }
+    let _ = Lx.close(doors.vsock)
+    for one in doors.all { let _ = Lx.close(one.fd) }
 }
 
 /// Runs `/job` from the initramfs's files and waits for it.
@@ -126,7 +128,7 @@ fn run_boot_files(mut at: str)
     fails { std.os.Errno, std.Malformed, std.sys.IoError, Failed } {
     at = "leave the boot files"
     if !std.sys.Fs.exists("/.moved")? { leave_boot_files()? }
-    set_up(mut at)?
+    set_up(mut at, false)?
     at = "start /job"
     let job = Lx.fork()?
     if job == 0 {
