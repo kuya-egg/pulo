@@ -15,8 +15,7 @@ pub enum Event {
     Answered { sheet: i64, button: u64, texts: Vec<str> },
     /// The palette: what its field holds now, an arrow pressed, a result asked for (by Return,
     /// `row` is -1: the selected one) and the person putting it away.
-    /// `field` is 0 for the palette's.
-    Typed { field: i64, text: str },
+    Typed { text: str },
     Moved { by: i64 },
     Picked { row: i64 },
     Dismissed,
@@ -124,7 +123,7 @@ fn take(a: App) -> Option<Event> needs { Raw } {
         "double" => .Some(.DoubleClicked { table: first, row: second }),
         "chosen" => .Some(.Chosen { popup: first, index: second }),
         "answered" => .Some(.Answered { sheet: first, button: second, texts }),
-        "typed" => .Some(.Typed { field: first, text: if texts.is_empty() { "" } else { texts[0].clone() } }),
+        "typed" => .Some(.Typed { text: if texts.is_empty() { "" } else { texts[0].clone() } }),
         "moved" => .Some(.Moved { by: first }),
         "picked" => .Some(.Picked { row: second_signed }),
         "dismissed" => .Some(.Dismissed),

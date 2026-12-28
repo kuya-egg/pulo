@@ -51,11 +51,6 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         "menu" => ui.app.choose_menu(number(rest))
         "press" => ui.form.press(number(rest))
         "tab" => ui.tabs.press(number(rest))
-        "find" => { ui.pane.type_search(rest); true }
-        "found" => { let (at, all) = ui.log.found(); say("$at of $all\n")?; true }
-        "following" => { say("${ui.log.tend()}\n")?; true }
-        // As a person who scrolls to the start does.
-        "scrollup" => { ui.log.scroll_to_top(); true }
         // A click on the words of the row that the button with this id opens.
         "rowclick" => ui.form.click_row(number(rest))
         "row" => {
@@ -77,15 +72,7 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         "window" => { say("${ui.window.number()}\n")?; true }
         "visible" => { say("${ui.window.visible()}\n")?; true }
         "key" => { ui.window.press_key(rest); true }
-        // By the pointer: a button by its id, one that opens a menu with the lines to go down, a
-        // row of the sidebar by its name, and a result of the palette.
         "click" => ui.window.click(number(rest))
-        "menuclick" => { let words = rest.split(" "); ui.window.click_menu(number(words[0]), number(words[1]).to_u64()) }
-        "sideclick" => {
-            let found = ui.shown.rows.find_index { r => r.title == rest }
-            if found is .Some(i) { ui.side.click(i) } else { false }
-        }
-        "resultclick" => ui.palette.point(number(rest).to_u64())
         "reduce" => { ui.app.set_reduce_motion(rest); true }
         "slow" => { ui.app.slow_motion(rest); true }
         // What started moving since the last time, and what is moving now.

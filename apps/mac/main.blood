@@ -69,7 +69,6 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
     let socket = client.socket_path(client.pulo_home()?)?
     let ui = build(driven)
     let m = new()
-    zone(mut m, ui.app.utc_offset())
     let sent: Vec<u64> = []
     let requests = Vec.new_linear<client.Request>()
     defer requests.drain_with { move r => client.Request.cancel(move r) }
@@ -111,7 +110,6 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
         }
         if changed { render(mut ui, screen(m, std.perf.now_ns())) }
         next_sheet(mut ui)
-        tend_log(mut ui, m)
         if driven && settled && !drive(mut driver, ui)? { break }
 
         let wait = if !requests.is_empty_linear() || driven && std.perf.now_ns() >= driver.rest_ns { WAIT_BUSY_MS } else if seen { WAIT_MS } else { WAIT_HIDDEN_MS }

@@ -34,8 +34,7 @@ fn menu_signature(mut s: std.bytes.Bytes, items: [MenuItem]) {
 
 pub fn MenuItem.line() -> MenuItem { MenuItem { separator: true } }
 
-/// The menus of the caller. "File" gets Close at its end and comes before Edit; "Edit" items stand
-/// where Find would; "View" and the
+/// The menus of the caller. "File" gets Close at its end and comes before Edit; "View" and the
 /// others follow Edit in the order given. Ids are above 0.
 pub fn App.set_menu(a: App, menus: [Menu]) needs { Ui } {
     objc.with_autorelease_pool() { build_menu(a, menus) }
@@ -69,7 +68,6 @@ fn build_menu(a: App, menus: [Menu]) needs { Raw } {
     standard(file, "Close", c"performClose:", "w", COMMAND)
 
     let edit = add_menu(bar, "Edit")
-    for m in menus { if m.title == "Edit" { Cocoa.set_autoenables(edit, false) } }
     standard(edit, "Undo", c"undo:", "z", COMMAND)
     standard(edit, "Redo", c"redo:", "z", COMMAND | SHIFT)
     line(edit)
@@ -79,22 +77,12 @@ fn build_menu(a: App, menus: [Menu]) needs { Raw } {
     standard(edit, "Delete", c"delete:", "", 0)
     standard(edit, "Select All", c"selectAll:", "a", COMMAND)
     line(edit)
-    // A caller with items of its own for searching has them here, in place of the text finder's.
-    let own = false
-    for m in menus {
-        if m.title == "Edit" {
-            own = true
-            fill_menu(a.me, edit, m.items.view_of(), known)
-        }
-    }
-    if !own {
-        finder(edit, "Find\u{2026}", "f", COMMAND, 1)
-        finder(edit, "Find Next", "g", COMMAND, 2)
-        finder(edit, "Find Previous", "g", COMMAND | SHIFT, 3)
-    }
+    finder(edit, "Find\u{2026}", "f", COMMAND, 1)
+    finder(edit, "Find Next", "g", COMMAND, 2)
+    finder(edit, "Find Previous", "g", COMMAND | SHIFT, 3)
 
     for m in menus {
-        if m.title != "File" && m.title != "Edit" {
+        if m.title != "File" {
             let menu = add_menu(bar, m.title)
             Cocoa.set_autoenables(menu, false)
             fill_menu(a.me, menu, m.items.view_of(), known)

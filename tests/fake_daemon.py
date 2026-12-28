@@ -55,7 +55,7 @@ class Fake:
         self.mac_memory = 24 << 30
         self.settings = {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10}
         self.usual = dict(self.settings)
-        self.stream = []            # (source, text[, at_ms]), every log as one
+        self.stream = []            # (source, text), every log as one
         self.lock = threading.RLock()
         self.server = None
         self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
@@ -327,8 +327,8 @@ class Fake:
                 count = int(query.get("lines", ["100"])[0])
                 start = int(query["after"][0]) if "after" in query else max(0, len(self.stream) - count)
                 part = self.stream[start:start + count]
-                return 200, {"lines": [{"source": x[0], "at_ms": x[2] if len(x) > 2 else 0, "text": x[1]} for x in part],
-                             "next": str(start + len(part)), "sources": sorted({x[0] for x in self.stream})}
+                return 200, {"lines": [{"source": s, "at_ms": 0, "text": t} for s, t in part],
+                             "next": str(start + len(part)), "sources": sorted({s for s, _ in self.stream})}
             if rest == "/env":
                 return 200, {"env": self.env(w)}
             m = re.fullmatch(r"/logs/([A-Za-z0-9._-]+)", rest)

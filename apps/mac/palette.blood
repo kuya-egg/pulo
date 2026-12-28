@@ -32,9 +32,6 @@ fn command_can(can: Can, id: i64) -> bool {
         TAB_OVERVIEW => can.tabs
         TAB_LOGS => can.tabs
         TAB_STATS => can.tabs
-        FIND => can.tabs
-        FIND_NEXT => can.tabs
-        FIND_BACK => can.tabs
         TRUST => can.trust
         _ => true
     }
@@ -59,11 +56,6 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
     offer(mut out, can, TAB_OVERVIEW, "Overview", "square.grid.2x2", "⌥⌘1")
     offer(mut out, can, LOGS, "Logs", "text.alignleft", "⌘L")
     offer(mut out, can, TAB_STATS, "Stats", "chart.xyaxis.line", "⌥⌘3")
-    offer(mut out, can, FIND, "Find in Logs", "magnifyingglass", "⌘F")
-    if s.tab == .Logs && s.log_count > 0 {
-        out.push(Entry { id: LOG_COPY, title: "Copy Logs", symbol: "doc.on.doc" })
-        out.push(Entry { id: LOG_REVEAL, title: "Show Log in Finder", symbol: "folder" })
-    }
     offer(mut out, can, NEW, "New Workspace…", "plus", "⌘N")
     offer(mut out, can, REVEAL, "Show in Finder", "folder", "")
     offer(mut out, can, COPY_PATH, "Copy Path", "doc.on.doc", "")

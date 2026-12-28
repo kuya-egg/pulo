@@ -56,10 +56,6 @@ pub struct Cell {
     mono: bool = false,
     /// A number that stays whole while the other columns give way.
     keeps: bool = false,
-    /// A small chart in place of words, with `text` said by VoiceOver.
-    line: bool = false,
-    points: Vec<Point> = [],
-    top: i64 = 1,
 }
 
 /// A symbol, columns that line up from one row to the next, then buttons at the far end.
@@ -114,7 +110,6 @@ pub enum FormItem {
     Empty(Line),
     Cells(Listing),
     Meter(Meter),
-    Chart(Chart),
     /// A quiet button that opens or closes what follows it.
     Toggle { id: i64, title: str, open: bool },
 }
@@ -233,16 +228,8 @@ fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
         if turned { hang_str(f.stack, c"opened", "${std.perf.now_ns()}") }
         let since = std.perf.now_ns().to_i64() - number(hung_str(f.stack, c"opened"))
         move_changes(f.stack, items, !turned, since > 400_000_000)
-        if turned { forget_lines(f.stack) }
         if turned { come_in(f.stack) }
     }
-}
-
-/// On another page a chart shows other things: what it held is not to slide on.
-fn forget_lines(v: Obj) needs { Raw } {
-    if hung(v, c"across") is .Some(_) { unhang(v, c"points"); return }
-    let inside = Cocoa.subviews(v)
-    for i in 0..Cocoa.count(inside) { forget_lines(Cocoa.at(inside, i)) }
 }
 
 /// A label stands nearer to what it is about than to what came before, but for one that heads the
@@ -366,13 +353,12 @@ fn shape_of(item: FormItem) -> str needs { Raw } {
         .Step(_) => "s",
         .Cells(x) => {
             let s = if x.symbol == BUSY { "c*" } else { "c!" }
-            for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono} ${c.line}") }
+            for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono}") }
             for b in x.buttons { s.push(style_of(b)) }
             if x.opens != 0 { s.push("o") }
             s
         }
         .Meter(_) => "m",
-        .Chart(_) => "k",
         .Toggle { .. } => "g",
         .Row(line) => line_shape("r", line),
         .Empty(line) => line_shape("e", line),
@@ -425,7 +411,6 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
         .Row(line) => hovered(line_row(me, parts, line)),
         .Cells(x) => hovered(cells_row(me, parts, x)),
         .Meter(_) => meter_row(me, parts),
-        .Chart(_) => chart_row(parts),
         .Toggle { .. } => toggle_row(me, parts),
         .Card(rows) => card(me, parts, rows),
         .Empty(line) => empty_page(me, parts, line),
@@ -540,7 +525,6 @@ fn update(row: Obj, item: FormItem) needs { Raw } {
             opens(row, x.opens)
         }
         .Meter(x) => fill_meter(parts, x),
-        .Chart(x) => fill_chart(parts, x),
         .Toggle { id, title, open } => {
             let button = Cocoa.at(parts, 0)
             dress_button(button, Button { id: id, title: title.clone() }, "")
@@ -620,17 +604,10 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
             .Cells(x) => {
                 let shade: u64 = tint_number(x.tint)
                 add(mut s, "c $shade ${x.opens} ${x.symbol}"); add(mut s, x.spoken)
-                for c in x.cells {
-                    add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono} ${c.top}")
-                    for p in c.points { s.push_str("${p.x}:${p.y} ") }
-                }
+                for c in x.cells { add(mut s, c.text); add(mut s, c.detail); add(mut s, "${c.mono}") }
                 for b in x.buttons { add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label) }
             }
             .Meter(x) => { add(mut s, "m ${x.part}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.detail); add(mut s, x.button.title) }
-            .Chart(x) => {
-                add(mut s, "k ${x.top} ${x.limit}"); add(mut s, x.label); add(mut s, x.value); add(mut s, x.limit_word)
-                for p in x.points { s.push_str("${p.x}:${p.y} ") }
-            }
             .Toggle { id, title, open } => { add(mut s, "g $id $open"); add(mut s, title) }
             .Empty(line) => { add(mut s, "e"); sign_line(mut s, line) }
             .Card(rows) => { add(mut s, "["); sign(mut s, rows.view_of()); add(mut s, "]") }
@@ -890,17 +867,6 @@ fn cells_row(me: Obj, parts: Obj, x: Listing) -> Obj needs { Raw } {
     Cocoa.push(parts, picture)
     for i in 0..x.cells.len() {
         let c = x.cells[i].clone()
-        if c.line {
-            let chart = line_view(SPARK)
-            // A line gives way first, down to what still shows its shape.
-            Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(chart), 40.0), true)
-            let wide = Cocoa.fixed(Cocoa.width(chart), c.width)
-            Cocoa.set_priority(wide, 300.0)
-            Cocoa.set_active(wide, true)
-            Cocoa.add_arranged(row, chart)
-            Cocoa.push(parts, chart)
-            continue
-        }
         let column = column_stack(1.0)
         let top = caption("", if c.mono { .Mono } else if i == 0 { .Medium } else { .Regular }, if c.mono { 12.0 } else { 13.0 }, if i == 0 { TEXT } else { SECONDARY })
         Cocoa.add_arranged(column, top)
@@ -936,11 +902,6 @@ fn fill_cells(parts: Obj, x: Listing) needs { Raw } {
     // The parts `cells_row` made: each column's text, then its second line when it has one.
     for c in x.cells {
         if name.is_empty() { name = c.text.clone() }
-        if c.line {
-            set_line(Cocoa.at(parts, next), c.points.clone(), c.top, -1, c.text)
-            next += 1
-            continue
-        }
         let under = !c.detail.is_empty()
         put_text(Cocoa.at(parts, next), c.text)
         Cocoa.set_tooltip(Cocoa.at(parts, next), ns(c.text))
@@ -1035,7 +996,6 @@ fn put_words(texts: Obj, field: Obj, inline: bool, key: std.ffi.CStr) needs { Ra
 }
 
 fn fit(v: Obj) needs { Raw } {
-    if hung(v, c"across") is .Some(_) { draw_line(v); return }
     // A meter's bar is filled from the left.
     if hung(v, c"filling") is .Some(filling) {
         let size = Cocoa.bounds(v).size
@@ -1109,8 +1069,14 @@ pub fn Form.click_row(f: Form, id: i64) -> bool needs { Ui } {
         for _ in 0..6 {
             if hung_str(row, c"opens") == "$id" {
                 let size = Cocoa.bounds(row).size
-                // Where its words are, not its buttons.
-                return point_at(row, objc.CgPoint.new(60.0, size.height / 2.0))
+                let at = Cocoa.convert_to(row, objc.CgPoint.new(60.0, size.height / 2.0), .None)
+                let number = Cocoa.window_number(Cocoa.window_of(row))
+                let c = Cocoa.event_class()
+                let up = Cocoa.mouse_event(c, 2, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 0.0)
+                let down = Cocoa.mouse_event(c, 1, objc.CgPoint.new(at.x, at.y), 0, 0.0, number, .None, 0, 1, 1.0)
+                Cocoa.post_event(Cocoa.shared_app(Cocoa.app_class()), up, false)
+                Cocoa.send_window_event(Cocoa.window_of(row), down)
+                return true
             }
             row = Cocoa.superview(row)
         }
