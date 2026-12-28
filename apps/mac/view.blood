@@ -83,6 +83,23 @@ const PANEL_UNLINK: i64 = 59
 const PANEL_CLOSE: i64 = 60
 const PANEL_GO: i64 = 61
 const PANEL_FIX: i64 = 62
+const CI_PAGE: i64 = 63
+const TAB_CI: i64 = 64
+const RUN_CHECKS: i64 = 65
+const CI_BACK: i64 = 66
+const CI_STOP: i64 = 67
+const CI_AGAIN: i64 = 68
+const CI_SETUP: i64 = 69
+const CI_CLOSE_LOG: i64 = 70
+const CI_EXAMPLE: i64 = 71
+const PANEL_CHECKS: i64 = 72
+/// A run in the list, by its number; a job of the open run, to run alone, and a step of one, by
+/// their places.
+const CI_RUN: i64 = 1_000_000
+const CI_JOB: i64 = 40000
+const CI_STEP: i64 = 50000
+/// Steps counted to in one job.
+const STEPS: i64 = 200
 /// With more islands than this, the map shows them small until it is zoomed in.
 const MANY: u64 = 8
 // Stop on the card about a refused start, then Restart and Stop on Settings, by place in their list.
@@ -108,7 +125,7 @@ enum Sheet {
     Palette
 }
 
-@derive(Copy, Eq) enum Content { Form, Table, Logs, Map }
+@derive(Copy, Eq) enum Content { Form, Table, Logs, Map, Run }
 
 /// A message or question waiting for the window to be free of sheets.
 struct Pending { title: str, text: str, button: str = "", then: Option<Ask> = .None }
@@ -142,6 +159,8 @@ struct Ui {
     drawn_at: u64
     /// The log under its head, on the Logs tab.
     pane: appkit.LogPane
+    /// A run's steps over the log of one.
+    drawer: appkit.Drawer
     /// Which of the log's lines are in it, what is searched for and whether it follows.
     drawn: (u64, u64)
     find: str = ""
@@ -183,6 +202,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             item(COPY_PATH, "Copy Path", "")
             item(COPY_URL, "Copy Connection String", "")
             item(CONNECT, "Connect…", "j")
+            item(RUN_CHECKS, "Run Checks", "")
             appkit.MenuItem.line()
             item(START, "Start", "")
             item(STOP, "Stop", "")
@@ -196,11 +216,13 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
         appkit.Menu { title: "View", items: [
             item(HOME, "Home", "1")
             item(MAP, "Map", "2")
+            item(CI_PAGE, "CI", "3")
             item(FIT, "Fit Map", "0")
             appkit.MenuItem.line()
             appkit.MenuItem { id: TAB_OVERVIEW, title: "Overview", key: "1", option: true }
             appkit.MenuItem { id: TAB_LOGS, title: "Logs", key: "2", option: true }
             appkit.MenuItem { id: TAB_STATS, title: "Stats", key: "3", option: true }
+            appkit.MenuItem { id: TAB_CI, title: "CI", key: "4", option: true }
             item(LOGS, "Show Logs", "l")
             appkit.MenuItem.line()
             item(PALETTE, "Search or Run…", "k")
@@ -219,6 +241,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
         appkit.Button { id: TAB_OVERVIEW, title: "Overview" }
         appkit.Button { id: TAB_LOGS, title: "Logs" }
         appkit.Button { id: TAB_STATS, title: "Stats" }
+        appkit.Button { id: TAB_CI, title: "CI" }
     ])
     let form = app.form()
     let table = app.table(PORTS, [
@@ -246,9 +269,10 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             appkit.Button { id: FOLLOW, title: "Follow", label: "Follow new lines" }
             appkit.Button { id: LOG_COPY, title: "Copy", label: "Copy the lines shown" }
             appkit.Button { id: LOG_REVEAL, symbol: "folder", label: "Open in Finder" }
+            appkit.Button { id: CI_CLOSE_LOG, symbol: "xmark", label: "Close the log" }
         ], appkit.Button { id: JUMP, title: "Jump to newest" })
     pane.set_button(FOLLOW, "Follow", "checkmark", true)
-    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0), bar: bar, drawn_at: 0 }
+    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, drawer: app.drawer(), palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0), bar: bar, drawn_at: 0 }
     // The blank screen is what a new window shows, but for what can be pressed.
     set_enabled(ui, ui.shown.can)
     draw_header(ui, ui.shown)
@@ -256,7 +280,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
 }
 
 fn set_enabled(ui: Ui, can: Can) needs { appkit.Ui } {
-    for id in [NEW, OPEN, REVEAL, COPY_PATH, COPY_URL, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TAB_OVERVIEW, TAB_LOGS, TAB_STATS, FIND, FIND_NEXT, FIND_BACK, CONNECT] { ui.app.set_menu_enabled(id, command_can(can, id)) }
+    for id in [NEW, OPEN, REVEAL, COPY_PATH, COPY_URL, START, STOP, RESTART, RESET, RESET_CODE, REMOVE, LOGS, TAB_OVERVIEW, TAB_LOGS, TAB_STATS, FIND, FIND_NEXT, FIND_BACK, CONNECT, TAB_CI, RUN_CHECKS] { ui.app.set_menu_enabled(id, command_can(can, id)) }
     ui.brand.set_enabled(NEW, can.create)
 }
 
@@ -266,6 +290,7 @@ fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
         let (key, level) = match r.page {
             .Workspace { id } => ("w$id", 1u64)
             .Map => ("map", 0u64)
+            .Ci => ("ci", 0u64)
             .Project { id } => ("p$id", 0u64)
             .Home => ("home", 0u64)
             .Settings => ("settings", 0u64)
@@ -390,11 +415,13 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
             match s.tab {
                 .Overview => overview_page(s, mut out)
                 .Stats => stats_page(s, mut out)
+                .Ci => ci_page(s, mut out)
                 // The log takes this place; only what stands in its way is said here.
                 .Logs => { if message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) } }
             }
         }
         .Settings => settings_page(s, mut out)
+        .Ci => ci_page(s, mut out)
         _ => project_page(s, mut out)
     }
     out
@@ -455,6 +482,7 @@ fn fix_words(n: Need) -> str {
         .Restart => "Restart ${client.clean(n.what, false)}"
         .Review => "Read Commands"
         .Look => "Show Logs"
+        .Checks => "Show Run"
     }
 }
 
@@ -743,7 +771,12 @@ fn actions(s: Screen) -> Vec<appkit.Button> {
     if s.selected < 0 { return [] }
     let card: Vec<appkit.Button> = if no_projects(s) || s.tab != .Overview { [] } else if message(s) is .Some(line) { line.buttons.clone() } else { [] }
     let lead = !(card.any { b => b.primary }) && s.room is .None
-    match s.rows[s.selected.to_u64()].page {
+    let page = s.rows[s.selected.to_u64()].page
+    if s.ci is .Some(c) && c.open && c.run is .Some(v) { return run_actions(v) }
+    if s.tab == .Ci && s.ci is .Some(c) {
+        return [appkit.Button { id: RUN_CHECKS, title: "Run Checks", enabled: c.can_run, primary: c.can_run && c.run is .None }]
+    }
+    match page {
         .Workspace { .. } => [
             appkit.Button { id: RESET, title: "Reset Data", enabled: can.reset, minor: true }
             appkit.Button { id: START_STOP, title: if can.stop { "Stop" } else { "Start" }, enabled: can.start || can.stop, primary: lead && !can.open && can.start }
@@ -752,6 +785,7 @@ fn actions(s: Screen) -> Vec<appkit.Button> {
             appkit.Button { id: COPY_PATH, title: "Copy Path", enabled: can.copy_path, menu_only: true }
             appkit.Button { id: COPY_URL, title: "Copy Connection String", enabled: can.copy_url, menu_only: true }
             appkit.Button { id: CONNECT, title: "Connect…", enabled: can.connect, menu_only: true }
+            appkit.Button { id: RUN_CHECKS, title: "Run Checks", enabled: can.checks, menu_only: true }
             appkit.Button { id: RESTART, title: "Restart…", enabled: can.restart, menu_only: true }
             appkit.Button { id: RESET_CODE, title: "Reset Data and Code…", enabled: can.reset_code, menu_only: true }
             appkit.Button { id: REMOVE, title: "Remove…", enabled: can.remove, menu_only: true }
@@ -781,6 +815,7 @@ fn draw_header(ui: Ui, s: Screen) needs { appkit.Ui } {
         let at = s.selected.to_u64()
         head.crumbs = [s.title.clone()]
         if s.rows[at].page == .Map { head.word = s.subtitle.clone() }
+        if s.rows[at].page == .Ci && s.ci is .Some(c) && c.open && c.run is .Some(v) { head.crumbs = ["CI", "Run ${v.row.id}"] }
         if s.rows[at].page is .Workspace {
             // Its project is the nearest one above it in the sidebar.
             let i = at
@@ -802,7 +837,17 @@ fn draw_header(ui: Ui, s: Screen) needs { appkit.Ui } {
 /// Shows `s`, changing only what differs, so that selections, scrolling and focus stay put.
 fn page_of(s: Screen) -> (Page, Tab) { (if s.selected < 0 { Page.Nothing } else { s.rows[s.selected.to_u64()].page }, s.tab) }
 
-fn tab_id(tab: Tab) -> i64 { match tab { .Overview => TAB_OVERVIEW, .Logs => TAB_LOGS, .Stats => TAB_STATS } }
+fn tab_id(tab: Tab) -> i64 { match tab { .Overview => TAB_OVERVIEW, .Logs => TAB_LOGS, .Stats => TAB_STATS, .Ci => TAB_CI } }
+
+/// The run whose log is shown under its steps, 0 for none.
+fn logged_run(s: Screen) -> i64 {
+    if s.ci is .Some(c) && c.open && c.run is .Some(v) && !v.log_job.is_empty() { v.row.id } else { 0 }
+}
+
+/// The run that is open, 0 for none.
+fn open_of(s: Screen) -> i64 {
+    if s.ci is .Some(c) && c.open && c.run is .Some(v) { v.row.id } else { 0 }
+}
 
 fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     let old = ui.shown.clone()
@@ -820,11 +865,16 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     if tabbed { ui.tabs.set(tab_id(tab)) }
     // The table and the log have no room for a message, so while there is one that stands in
     // their way the form is shown instead.
-    let content: Content = if at == .Mac && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else { .Form }
+    let content: Content = if at == .Mac && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && logged_run(s) != 0 { .Run } else { .Form }
     let swapped = content != ui.content
     if swapped {
         ui.content = content
-        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane.view(), .Map => ui.map.view(), .Form => ui.form.view() })
+        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane.view(), .Map => ui.map.view(), .Form => ui.form.view(), .Run => ui.drawer.view() })
+        if content == .Run { ui.drawer.set(ui.form.view(), ui.pane.view()) }
+        if content == .Logs || content == .Run {
+            ui.pane.show_button(CI_CLOSE_LOG, content == .Run)
+            ui.pane.show_button(LOG_REVEAL, content == .Logs)
+        }
     }
     if content == .Table {
         ui.titled.set(s.title, s.subtitle)
@@ -845,9 +895,11 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
         ui.map.view().turn()
         ui.window.focus_map(ui.map)
     }
-    if content == .Form { if turned { ui.form.turn(page(s).view_of()) } else { ui.form.set(page(s).view_of()) } }
-    if content == .Logs && (swapped || turned || s.logs != old.logs || s.log_name != old.log_name || s.log_count != old.log_count || s.log_loaded != old.log_loaded) {
-        let names: Vec<str> = ["All sources"]
+    // Opening a run, or going back to the list, is another page too.
+    let other = turned || open_of(s) != open_of(old)
+    if content == .Form || content == .Run { if other { ui.form.turn(page(s).view_of()) } else { ui.form.set(page(s).view_of()) } }
+    if (content == .Logs || content == .Run) && (swapped || turned || s.logs != old.logs || s.log_name != old.log_name || s.log_count != old.log_count || s.log_loaded != old.log_loaded) {
+        let names: Vec<str> = [if content == .Run { "All steps" } else { "All sources" }]
         for name in s.logs { names.push(name.clone()) }
         let chosen = names.find_index { n => n == s.log_name } ?? 0
         ui.pick.set(names.view_of(), chosen)
@@ -855,7 +907,7 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
         ui.pane.set_button(LOG_REVEAL, "", "folder", !s.logs.is_empty())
         ui.pane.say(if s.log_count > 0 { "" }
             else if !s.log_loaded { "Reading…" }
-            else if s.log_name == "" { "No logs yet." }
+            else if s.log_name == "" { if content == .Run { "Nothing was said." } else { "No logs yet." } }
             else { "Nothing from ${s.log_name} yet." })
     }
     // Once its rows are in.
@@ -989,6 +1041,7 @@ fn panel_command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         PANEL_LOGS => .Some(.ShowLogs { id: at, source: move part })
         PANEL_RESTART => .Some(.RestartPart { id: at, name: move part })
         PANEL_CONNECT => { ask_connect(mut ui, at); .None }
+        PANEL_CHECKS => .Some(.RunChecks { id: at })
         PANEL_GO => .Some(.Go { page: .Workspace { id: at } })
         PANEL_UNLINK => {
             click_map(mut ui, "")
@@ -1052,7 +1105,7 @@ fn ask_connect(mut ui: Ui, from: i64) needs { appkit.Ui } {
 
 /// Puts the log's new lines in, and keeps what says whether it follows right. Often.
 fn tend_log(mut ui: Ui, m: Model) needs { appkit.Ui } {
-    if ui.content != .Logs { return }
+    if ui.content != .Logs && ui.content != .Run { return }
     if ui.search_next {
         ui.search_next = false
         ui.window.focus_search(ui.pane)
@@ -1068,7 +1121,7 @@ fn tend_log(mut ui: Ui, m: Model) needs { appkit.Ui } {
         }
         let lines: Vec<appkit.LogLine> = []
         for r in log_after(m, ui.drawn.1) {
-            lines.push(appkit.LogLine { time: clock(r.at_ms, m.zone), source: r.source.clone(), text: r.text.clone(), error: r.error, hue: ui.shown.hue })
+            lines.push(appkit.LogLine { time: if r.line > 0 { "${r.line}" } else { clock(r.at_ms, m.zone) }, source: r.source.clone(), text: r.text.clone(), error: r.error, hue: ui.shown.hue })
         }
         ui.log.add(lines.view_of(), ui.shown.log_count)
         ui.drawn = now
@@ -1253,6 +1306,21 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
     // Shortcuts work with the window closed. Nothing may be reset that can't be seen.
     if !ui.window.visible() { ui.window.show(); return .None }
     let s = ui.shown.clone()
+    if id >= CI_RUN { return .Some(.OpenRun { id: id - CI_RUN }) }
+    if id >= CI_JOB && id < CI_RUN {
+        let .Some(c) = s.ci else { return .None }
+        let .Some(v) = c.run else { return .None }
+        if id < CI_STEP {
+            let at = (id - CI_JOB).to_u64()
+            if at >= v.jobs.len() { return .None }
+            return .Some(.RunAgain { id: v.row.id, job: v.jobs[at].id.clone(), workflow: v.jobs[at].workflow.clone() })
+        }
+        let (j, k) = (((id - CI_STEP) / STEPS).to_u64(), ((id - CI_STEP) % STEPS).to_u64())
+        if j >= v.jobs.len() { return .None }
+        let job = v.jobs[j].clone()
+        // The last place stands for a job with no step to open.
+        return .Some(.ShowStep { job: job.name.clone(), step: if k < job.steps.len() { job.steps[k].name.clone() } else { "" } })
+    }
     if id >= UNLINK {
         let at = (id - UNLINK).to_u64()
         if at >= s.links.len() { return .None }
@@ -1328,7 +1396,7 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         LOGS => .Some(.Tab { tab: .Logs })
         FIND => {
             ui.search_next = true
-            if s.tab == .Logs { .None } else { .Some(.Tab { tab: .Logs }) }
+            if s.tab == .Logs || logged_run(s) != 0 { .None } else { .Some(.Tab { tab: .Logs }) }
         }
         FIND_NEXT => { ui.log.step(1); show_count(ui); .None }
         FIND_BACK => { ui.log.step(-1); show_count(ui); .None }
@@ -1343,10 +1411,22 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         TAB_OVERVIEW => .Some(.Tab { tab: .Overview })
         TAB_LOGS => .Some(.Tab { tab: .Logs })
         TAB_STATS => .Some(.Tab { tab: .Stats })
+        TAB_CI => .Some(.Tab { tab: .Ci })
+        CI_PAGE => .Some(.Go { page: .Ci })
+        RUN_CHECKS => {
+            let island = shown_workspace(ui)
+            if island != 0 { .Some(.RunChecks { id: island }) } else { .None }
+        }
+        CI_BACK => .Some(.CloseRun)
+        CI_STOP => if open_or_live(s) != 0 { .Some(.StopRun { id: open_or_live(s) }) } else { .None }
+        CI_AGAIN => if open_of(s) != 0 { .Some(.RunAgain { id: open_of(s), job: "", workflow: "" }) } else { .None }
+        CI_SETUP => .Some(.CiSetup)
+        CI_CLOSE_LOG => .Some(.CloseLog)
+        CI_EXAMPLE => .Some(.CopyExample)
         HOME => .Some(.Go { page: .Home })
         MAP => .Some(.Go { page: .Map })
         CONNECT => { ask_connect(mut ui, if ui.focus != 0 { ui.focus } else { shown_workspace(ui) }); .None }
-        PANEL_OPEN | PANEL_LOGS | PANEL_RESTART | PANEL_CONNECT | PANEL_UNLINK | PANEL_CLOSE | PANEL_GO | PANEL_FIX => panel_command(mut ui, id)
+        PANEL_OPEN | PANEL_LOGS | PANEL_RESTART | PANEL_CONNECT | PANEL_UNLINK | PANEL_CLOSE | PANEL_GO | PANEL_FIX | PANEL_CHECKS => panel_command(mut ui, id)
         FIT => { if ui.content == .Map { ui.map.fit() }; .None }
         SETTINGS => .Some(.Go { page: .Settings })
         ROOM_AGAIN => .Some(.Again)
@@ -1367,6 +1447,11 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         RETRY => .Some(.Retry)
         _ => .None
     }
+}
+
+/// The run shown with its steps, 0 for none.
+fn open_or_live(s: Screen) -> i64 {
+    if s.ci is .Some(c) && c.run is .Some(v) { v.row.id } else { 0 }
 }
 
 /// What the person meant, or nothing for the model.

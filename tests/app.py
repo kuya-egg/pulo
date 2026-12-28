@@ -15,7 +15,7 @@ import tempfile
 import time
 
 import workspaces as W
-from fake_daemon import Fake
+from fake_daemon import Fake, Refused
 
 APP = os.path.join(W.ROOT, "dist", "Pulo.app", "Contents", "MacOS", "Pulo")
 SHOTS = os.path.abspath(sys.argv[2]) if sys.argv[1:2] == ["--shots"] else None
@@ -30,6 +30,8 @@ ONLY_OURS, ROOM_STOP, OVER_RESTART = 51, 10000, 11000
 MAP, FIT, CONNECT, MAP_FIX = 52, 53, 54, 20000
 PANEL_LOGS, PANEL_CONNECT, PANEL_UNLINK, PANEL_CLOSE, PANEL_GO = 56, 58, 59, 60, 61
 OPEN_APP, COPY_SERVICE, STOP_PROGRAM, ROW_GO = 1000, 3000, 5000, 7000
+CI_PAGE, TAB_CI, RUN_CHECKS, CI_BACK, CI_STOP, CI_AGAIN, CI_SETUP, CI_CLOSE_LOG, CI_EXAMPLE, PANEL_CHECKS = range(63, 73)
+CI_RUN, CI_JOB, CI_STEP, STEPS = 1000000, 40000, 50000, 200
 
 
 class App:
@@ -722,6 +724,191 @@ def palette_story(app):
     W.say("the palette opens, filters, runs, goes places and closes")
 
 
+class CiFake(Fake):
+    """A daemon whose next run can have a missing secret, or say much."""
+
+    secrets = []
+    bare = False        # no workflows
+    chatter = 0         # lines a second
+    said = None
+
+    def route(self, method, path, query, body):
+        # As the real daemon's, the list moves on with its runs.
+        if (method, path) == ("GET", "/v1/ci"):
+            for run in self.runs:
+                if run["project"]:
+                    self.ci("GET", run["id"], "", {})
+        return super().route(method, path, query, body)
+
+    def ci_ask(self, workspace, order):
+        if self.bare:
+            raise Refused("no_workflows", "There is no .github/workflows here.")
+        run = super().ci_ask(workspace, order)
+        run["missing_secrets"] = list(self.secrets)
+        self.starting = run["jobs"]
+        if self.run_waits:
+            run["jobs"] = [dict(job, status="waiting", steps=[]) for job in run["jobs"]]
+        return run
+
+    def ci_log(self, run):
+        lines = super().ci_log(run)
+        if self.chatter:
+            if self.said is None:
+                self.said = time.monotonic()
+            n = int((time.monotonic() - self.said) * self.chatter)
+            lines += [{"job": "ci/test", "step": "Test", "line": "ok  github.com/example/notes/pkg%d  0.%03ds" % (i, i % 997)} for i in range(n)]
+        return lines
+
+
+def ci_story():
+    """The CI page and an island's tab: nothing yet, preparing, waiting, running, passed, failed with
+    its log, a missing secret, no workflows. Against the pretend daemon."""
+    home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
+    os.makedirs(home + "/notes")
+    with CiFake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.add("agent-1")
+        fake.add("agent-2")
+        fake.ci_ready = False
+        app = App(home)
+        app.see("Everything is running.", seconds=30)
+        app.do("menu %d" % CI_PAGE)
+        app.see("CI  ", "isn't set up for checks yet", "about 170 MB")
+        app.shot("ci-nothing")
+
+        fake.run_ends = ""
+        app.do("press %d" % CI_SETUP)
+        app.see("Under way 1: Setting up this Mac  29 of 170 MB")
+        app.shot("ci-setup")
+        fake.runs[0]["status"] = "passed"
+        fake.ci_ready = True
+        app.see(without=["isn't set up", "Under way"])
+
+        app.do("row agent-1")
+        app.do("menu %d" % TAB_CI)
+        app.see("Can: ", "checks")
+        fake.run_waits = "Waiting for 4 GB: 10 GB of the 11 GB you allow Pulo are in use."
+        app.do("toolbar %d" % RUN_CHECKS)
+        app.see("Open run 2: agent-1", "Waiting: Waiting for 4 GB")
+        app.shot("ci-waiting")
+        fake.run_waits = ""
+
+        app.see("Preparing: ")
+        fake.runs[1].update(status="running", jobs=fake.starting)
+        app.see("Running", "Job ci/test  Linux on Arm  running", "[running] Test")
+        app.shot("ci-running")
+        app.do("press %d" % (CI_STEP + 1))
+        app.see("Log of ci/test", "Log Test:")
+        app.logged("go test ./...")
+        app.shot("ci-running-log")
+        app.do("click %d" % CI_CLOSE_LOG)
+        app.see(without=["Log of"])
+
+        fake.run_ends = "passed"
+        fake.runs[1]["status"] = "preparing"
+        app.see("Passed · 2 of 2 jobs passed")
+        app.shot("ci-passed")
+
+        fake.run_ends = "failed"
+        app.do("toolbar %d" % CI_AGAIN)
+        app.see("Open run 3: agent-1", "Failed · 0 of 2 jobs passed", "Log of ci/test", "Log Test:", "Needs `test`, which failed.", seconds=30)
+        app.logged("boom")
+        app.shot("ci-failed")
+        app.do("menu %d" % FIND_NEXT)
+        app.do("find boom")
+        assert app.tell("found").strip() == "1 of 1", app.tell("found")
+        app.do("click %d" % CI_CLOSE_LOG)
+        fake.run_ends = ""
+        app.do("press %d" % CI_JOB)
+        app.see("Open run 4: agent-1", "only test")
+        asked = [b for m, p, b in fake.requests if m == "POST" and p == "/v1/workspaces/1/ci"][-1]
+        assert asked == {"job": "test", "workflow": "ci.yml"}, asked
+        app.do("toolbar %d" % CI_STOP)
+        app.see("Stopped")
+
+        fake.run_ends = ""
+        fake.secrets = ["DEPLOY_KEY"]
+        app.do("toolbar %d" % CI_AGAIN)
+        app.see("Open run 5", "Secret DEPLOY_KEY missing from %s/notes/.pulo/ci-secrets" % home)
+        app.shot("ci-secret")
+        fake.secrets = []
+        app.do("toolbar %d" % CI_STOP)
+        app.do("toolbar %d" % CI_BACK)
+        app.see("2 agent-1", "5 agent-1", without=["Open run"])
+        app.shot("ci-island-tab")
+
+        app.do("menu %d" % CI_PAGE)
+        app.see("CI  ", "notes · agent-1", without=["Open run"])
+        app.shot("ci-page")
+        app.do("menu %d" % HOME)
+        app.see("Everything is running.")
+        fake.add_run(workspace=1, status="failed", jobs=fake.runs[2]["jobs"])
+        app.see("agent-1 needs you.", "Checks failed at ci/test, Test")
+        app.shot("ci-home")
+        app.do("press %d" % NEED_FIX)  # Show Run
+        app.see("Open run 6: agent-1", "Log of ci/test")
+        app.do("menu %d" % HOME)
+        app.do("menu %d" % MAP)
+        app.see("Map  ")
+        said = app.tell("ax")
+        assert "checks failed" in said, said
+        app.shot("ci-map")
+        x, y, _, _ = app.drawn()["agent-2"]
+        app.click_at((x + 80, y + 20))
+        fake.bare = True
+        app.do("mappress %d" % PANEL_CHECKS)
+        app.see("agent-2  notes · Ready", "No workflows")
+        app.shot("ci-no-workflows")
+        app.do("press %d" % CI_EXAMPLE)
+        assert "runs-on: ubuntu-24.04-arm" in app.tell("clipboard")
+        fake.bare, fake.trusted = False, False
+        app.see("haven't been approved", without=["checks\n"])
+        app.cannot("toolbar %d" % RUN_CHECKS)
+        app.shot("ci-not-approved")
+        fake.trusted = True
+        app.see(without=["haven't been approved"])
+
+        app.do("menu %d" % PALETTE)
+        app.do("search checks")
+        app.see("Sheet: Palette")
+        app.do("key escape")
+        app.do("row agent-2")
+        app.do("menu %d" % PALETTE)
+        app.do("search run checks")
+        app.see("* Run Checks")
+        app.do("key escape")
+        fake.run_ends = ""
+        app.do("menu %d" % RUN_CHECKS)
+        app.see("Open run 7: agent-2")
+        fake.run_ends = ""
+        fake.runs[-1]["status"] = "running"
+        fake.chatter = 200
+        app.see("Running")
+        app.do("press %d" % (CI_STEP + 1))
+        app.see("Log of ci/test")
+        time.sleep(3)
+        app.front()
+        app.do("rest 12000")
+        time.sleep(2)
+        used, began = cpu_seconds(app.p.pid), time.time()
+        time.sleep(8)
+        print("        a run at 200 lines a second: CPU %.1f%%, footprint %s" % ((cpu_seconds(app.p.pid) - used) / (time.time() - began) * 100, memory(app.p.pid)), flush=True)
+        time.sleep(2)
+        app.logged("example/notes/pkg")
+        app.do("toolbar %d" % CI_STOP)
+        app.see("Stopped")
+        fake.chatter = 0
+        app.do("click %d" % CI_CLOSE_LOG)
+        app.do("toolbar %d" % CI_BACK)
+        time.sleep(3)
+        resting(app, "the CI tab")
+        app.do("menu %d" % CI_PAGE)
+        resting(app, "the CI page")
+        app.p.stdin.write("quit\n")
+        app.p.wait(5)
+    W.shutil.rmtree(home)
+    W.say("checks start, wait, run, pass and fail with their log; Home and the map tell of it (pretend daemon)")
+
+
 def story():
     W.shutil.copytree(os.path.join(W.ROOT, "examples", "demo-app"), W.REPO, ignore=W.shutil.ignore_patterns("node_modules"))
     subprocess.run(["git", "init", "-q", "-b", "main", W.REPO], check=True, timeout=10)
@@ -758,7 +945,7 @@ def story():
     began = time.time()
     app.motions()
     app.do("answer 0")
-    app.see("Creating", "Copy the code", ">3   agent-1")
+    app.see("Creating", "Copy the code", ">4   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
@@ -952,7 +1139,7 @@ def story():
     app.see("Sheet: Remove agent-1?")
     app.motions()
     app.pointed("click 0", "Sheet: \n")  # Remove, in red; a window behind takes the first click to come forward
-    app.see("No islands in notes yet.", ">2 notes")
+    app.see("No islands in notes yet.", ">3 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")
@@ -983,10 +1170,11 @@ def story():
     W.pulo("rm", "broken", "--force", "--yes")
     W.pulo("daemon", "stop")
     fake_story()
+    ci_story()
 
 
 if __name__ == "__main__":
     if not os.path.exists(APP):
         W.shutil.rmtree(W.HOME)
         sys.exit("%s is missing; run tools/build-app.sh first" % APP)
-    W.main(story, 240)
+    W.main(story, 360)

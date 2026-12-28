@@ -25,9 +25,9 @@ const HISTORY_MS: i64 = 300_000
 // What the screen is made of.
 
 /// What the right side shows.
-@derive(Copy, Eq) pub enum Page { Home, Map, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
+@derive(Copy, Eq) pub enum Page { Home, Map, Ci, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
 /// A workspace's tabs.
-@derive(Copy, Eq) pub enum Tab { Overview, Logs, Stats }
+@derive(Copy, Eq) pub enum Tab { Overview, Logs, Stats, Ci }
 /// The daemon.
 @derive(Eq) pub enum Link { Starting, Up, Down { why: str } }
 /// One sidebar line; `symbol` is an SF Symbol name.
@@ -35,13 +35,13 @@ const HISTORY_MS: i64 = 300_000
 /// An app, service or program. `id` is a program's number, 0 for the others.
 @derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "" }
 /// The one thing to do about something that needs the person.
-@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look }
+@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks }
 /// What needs the person, on Home. `what` is the app or service to restart.
 @derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "", pub hue: u64 = 0 }
 /// A workspace's line on Home.
 @derive(Eq) pub struct HomeRow { pub id: i64, pub name: str, pub project: str, pub status: str, pub url: str, pub cpu: str, pub memory: str, pub open: bool, pub hue: u64 = 0 }
-/// A line of the log. `at_ms` is 0 when its time isn't known.
-@derive(Eq) pub struct LogRow { pub seq: u64, pub source: str, pub at_ms: i64, pub text: str, pub error: bool }
+/// A line of the log. `at_ms` is 0 when its time isn't known. `line` numbers a line of a run's log.
+@derive(Eq) pub struct LogRow { pub seq: u64, pub source: str, pub at_ms: i64, pub text: str, pub error: bool, pub line: u64 = 0 }
 /// A line over the last few minutes, its present number beside it. `points` stand in thousandths
 /// of the time shown, with a value or -1 for a gap; `tips` says each one; `grid` names the bottom,
 /// middle and top of the scale.
@@ -114,6 +114,8 @@ const HISTORY_MS: i64 = 300_000
     pub tabs: bool = false
     /// There is an island with an app that another could use.
     pub connect: bool = false
+    /// Checks can be run on the island.
+    pub checks: bool = false
 }
 /// Everything the window shows.
 @derive(Eq) pub struct Screen {
@@ -150,6 +152,8 @@ const HISTORY_MS: i64 = 300_000
     pub measured: Option<Measured>
     pub prefs: Option<Prefs>
     pub room: Option<Room>
+    /// The CI page, or an island's CI tab.
+    pub ci: Option<CiScreen>
     /// The island's colour on its own page, 0 elsewhere.
     pub hue: u64
     /// Those the map shows: all on the Map page, one on its own page.
@@ -226,6 +230,21 @@ pub enum Ask {
     /// The log of one part, "" for all.
     ShowLogs { id: i64, source: str }
     RestartPart { id: i64, name: str }
+    /// The project's workflows on island `id` as it is now.
+    RunChecks { id: i64 }
+    OpenRun { id: i64 }
+    CloseRun
+    /// The same checks once more; with `job`, that one alone, of `workflow`.
+    RunAgain { id: i64, job: str, workflow: str }
+    StopRun { id: i64 }
+    /// The log of one job of the run that is shown, of `step` alone unless "".
+    ShowStep { job: str, step: str }
+    CloseLog
+    /// Prepares the machine now rather than at the first run.
+    CiSetup
+    CopyExample
+    /// An island's run, from wherever one is.
+    ShowRun { island: i64, run: i64 }
 }
 /// What must happen now.
 pub enum Do {
@@ -242,7 +261,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup }
 
 struct Flight {
     id: u64
@@ -327,6 +346,7 @@ pub struct Model {
     disk: Option<client.Disk> = .None
     /// Removals we started, as (workspace, operation), to tell their notes.
     removing: Vec<(i64, i64)> = []
+    ci: Ci = Ci {}
 }
 
 pub fn new() -> Model { Model {} }
@@ -502,7 +522,8 @@ fn read_own(mut m: Model) {
 }
 
 fn pick_source(mut m: Model, name: str) {
-    if name == m.log_source || (name != "" && !plain_name(name)) { return }
+    // A step's name is anything; it goes into no address.
+    if name == m.log_source || (name != "" && m.log_ws > 0 && !plain_name(name)) { return }
     m.log_source = name.clone()
     m.log_gen += 1
     // What was read of one source alone says nothing of the others.
@@ -512,7 +533,7 @@ fn pick_source(mut m: Model, name: str) {
         reset_log(mut m, ws)
         m.log_sources = sources
     }
-    if m.log_loaded && lacks(m, name) { read_own(mut m) }
+    if m.log_ws > 0 && m.log_loaded && lacks(m, name) { read_own(mut m) }
     m.asked_logs = .None
 }
 
@@ -533,6 +554,7 @@ fn what_can(m: Model) -> Can {
             Can {
                 create: can_create(m)
                 connect: can_connect(m)
+                checks: up && trusted(m, w.project) && w.status != "creating" && w.status != "destroying" && !(m.flights.any { f => f.ws == w.id && f.call is .CiStart })
                 open: (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
                 copy_path: w.path != "" && w.status != "creating" && w.status != "destroying"
                 copy_url: up && running && (w.services.any { s => s.address != "" })
@@ -595,7 +617,7 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
     // Until the disk has been told once, ask as often as for the rest.
     let disk_every = if m.disk is .Some(_) { DISK_POLL_NS } else { PORTS_POLL_NS }
     if (m.selected is .Mac || m.selected is .Home) && due(m.asked_disk, disk_every, now_ns) && send(mut m, mut out, get(.Disk, "/v1/disk")) { m.asked_disk = .Some(now_ns) }
-    let measured = match m.selected { .Home => true, .Map => true, .Settings => true, .Workspace { .. } => m.tab != .Logs, _ => false }
+    let measured = match m.selected { .Home => true, .Map => true, .Settings => true, .Workspace { .. } => m.tab == .Overview || m.tab == .Stats, _ => false }
     if measured && m.visible && due(m.asked_stats, STATS_POLL_NS, now_ns) && send(mut m, mut out, get(.Stats, "/v1/stats")) { m.asked_stats = .Some(now_ns) }
     if m.selected is .Settings && due(m.asked_settings, SETTINGS_POLL_NS, now_ns) && send(mut m, mut out, get(.Settings, "/v1/settings")) { m.asked_settings = .Some(now_ns) }
     if m.tab == .Logs && current(m) is .Some(i) {
@@ -614,6 +636,7 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
             if send(mut m, mut out, move f) { m.asked_logs = .Some(now_ns) }
         }
     }
+    ci_tick(mut m, mut out, now_ns)
     out
 }
 
@@ -631,6 +654,9 @@ fn show(mut m: Model, page: Page) {
     m.asked_settings = .None
     m.saved = ""
     m.draft = .None
+    close_run(mut m)
+    m.ci.asked = .None
+    m.ci.asked_machine = .None
 }
 
 /// The least and most of a setting.
@@ -717,6 +743,8 @@ fn set_tab(mut m: Model, tab: Tab) {
     m.tab = tab
     m.asked_logs = .None
     m.asked_stats = .None
+    m.ci.asked = .None
+    close_run(mut m)
 }
 
 fn open(mut out: Vec<Do>, w: client.Workspace, app: str) {
@@ -727,6 +755,10 @@ fn open(mut out: Vec<Do>, w: client.Workspace, app: str) {
 /// The fix offered on Home, for a workspace that need not be the selected one.
 fn fix(mut m: Model, mut out: Vec<Do>, page: Page, what: Fix, name: str) {
     let id = if page is .Workspace { id } { id } else { 0 }
+    if what == .Checks {
+        ci_asked(mut m, mut out, .ShowRun { island: id, run: std.num.parse_i64(name) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } })
+        return
+    }
     let verb = match what { .Start => "start", .Reset => "reset", .Restart => "restart in", _ => "" }
     if verb == "" {
         go(mut m, page)
@@ -987,6 +1019,16 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
             out.push(.StartDaemon)
             for x in move tick(mut m, now_ns) { out.push(x) }
         }
+        .RunChecks { .. } => ci_asked(mut m, mut out, a),
+        .OpenRun { .. } => ci_asked(mut m, mut out, a),
+        .CloseRun => ci_asked(mut m, mut out, a),
+        .RunAgain { .. } => ci_asked(mut m, mut out, a),
+        .StopRun { .. } => ci_asked(mut m, mut out, a),
+        .ShowStep { .. } => ci_asked(mut m, mut out, a),
+        .CloseLog => ci_asked(mut m, mut out, a),
+        .CiSetup => ci_asked(mut m, mut out, a),
+        .CopyExample => ci_asked(mut m, mut out, a),
+        .ShowRun { .. } => ci_asked(mut m, mut out, a),
     }
     out
 }
@@ -1033,6 +1075,9 @@ fn doing(f: Flight) -> str {
         .Trust => "approve the commands of $name"
         .AddProject => "add the project"
         .Save => "save the setting"
+        .CiStart => "run the checks of $name"
+        .CiStop => "stop $name"
+        .CiSetup => "prepare this Mac"
         .Changes => "remove $name"
         .Env => "copy the connection string"
         _ => "do that"
@@ -1102,6 +1147,36 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
             }
         }
         // Reads for a page that is gone are dropped.
+        .CiRuns => {
+            if ok && (try std.json.decode<client.CiRuns>(body)) is .Ok(got) {
+                m.ci.runs = got.runs.clone()
+                m.ci.known = true
+                fail_step(mut m)
+            }
+        }
+        .CiRun => {
+            if ok && (try std.json.decode<client.CiRun>(body)) is .Ok(got) { keep_run(mut m, got.clone()); fail_step(mut m) }
+        }
+        .CiMachine => {
+            if ok && (try std.json.decode<client.CiMachine>(body)) is .Ok(got) { m.ci.machine = .Some(got.clone()) }
+        }
+        .CiLog => { if ok { ci_log_answer(mut m, f, body) } }
+        .CiStart => {
+            if status == 0 { unreachable(mut out, f, body) }
+            else if ok { m.refusal = .None; started(mut m, f, body) }
+            else if refusal(body) is .Some(p) && p.code == "no_workflows" {
+                if !m.ci.bare.contains(f.project) { m.ci.bare.push(f.project) }
+                if f.picks == m.picks && f.ws != 0 { ci_tab(mut m, f.ws) }
+            }
+            else if refusal(body) is .Some(p) && p.code == "over_limit" { note_room(mut m, f, p.message, p.hint) }
+            else { refused(mut out, f, status, body) }
+        }
+        .CiStop | .CiSetup => {
+            m.ci.asked = .None
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else if (try std.json.decode<client.CiRun>(body)) is .Ok(got) { keep_run(mut m, got.clone()) }
+        }
         .Logs => {
             if m.selected != (Page.Workspace { id: f.ws }) || m.tab != .Logs || f.from != "${m.log_gen}" { return out }
             // A place the daemon no longer takes: start again from the end.
@@ -1594,6 +1669,7 @@ fn rows(m: Model) -> Vec<Row> {
     if !m.loaded { return out }
     out.push(Row { page: .Home, title: "Home", detail: "", symbol: "house", header: false })
     out.push(Row { page: .Map, title: "Map", detail: "", symbol: "square.grid.3x2", header: false })
+    out.push(Row { page: .Ci, title: "CI", detail: "", symbol: "checkmark.seal", header: false })
     for p in m.projects {
         out.push(Row {
             page: .Project { id: p.id }, title: client.clean(p.name, false), detail: if p.trusted { "" } else { "Not approved" }
@@ -1612,7 +1688,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, isles: [], targets: [], links: [], filter: "", only_ours: false, hidden: 0, can: Can {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
     }
 }
 
@@ -1693,10 +1769,13 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
             _ => {}
         }
     }
+    // Checks run on the code, however the island is doing.
+    if m.tab == .Ci { tell(mut s, "", "") }
     if !trusted(m, w.project) && !changing_status(w.status) {
         if s.message == "" { s.message = "The commands of $project haven't been approved." }
         s.message_hint = "Open the project's page, read them and press Trust."
     }
+    if m.tab == .Ci { ci_screen(m, mut s, w.id) }
 }
 
 fn project_screen(m: Model, mut s: Screen, i: u64) {
@@ -1966,6 +2045,7 @@ fn home_screen(m: Model, mut s: Screen) {
             })
         }
     }
+    ci_needs(m, mut home.needs)
     let total = home.rows.len()
     home.headline = if home.needs.len() == 1 { "${home.needs[0].name} needs you." }
         else if !home.needs.is_empty() { "${home.needs.len()} things need you." }
@@ -2052,6 +2132,7 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Mac => mac_screen(m, mut s)
         .Home => home_screen(m, mut s)
         .Map => map_screen(m, mut s)
+        .Ci => { s.title = "CI"; ci_screen(m, mut s, 0) }
         .Settings => settings_screen(m, mut s)
         .Nothing => {}
     }

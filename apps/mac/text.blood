@@ -37,6 +37,19 @@ fn items(title: str, list: Vec<Item>) needs { std.sys.Stdio } fails { std.sys.Io
     for x in list { say("  ${x.name}  ${x.value}  ${x.status}  ${x.note}\n")? }
 }
 
+fn print_run(v: RunView, open: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("${if open { "Open run" } else { "Under way" }} ${v.row.id}: ${v.row.title}  ${v.row.detail}\n")?
+    if !v.waiting.is_empty() { say("Waiting: ${v.waiting}\n")? }
+    if !v.preparing.is_empty() { say("Preparing: ${v.preparing}\n")? }
+    if !v.error.is_empty() { say("${v.error}\n${v.hint}\n")? }
+    for name in v.secrets { say("Secret ${name} missing from ${v.secrets_file}\n")? }
+    for j in v.jobs {
+        say("  Job ${j.name}  ${j.about}  ${j.status}  ${j.note}\n")?
+        for x in j.steps { say("    [${x.status}] ${x.name}  ${x.took}\n")? }
+    }
+    if !v.log_job.is_empty() { say("Log of ${v.log_job}\n")? }
+}
+
 fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for i in 0..s.rows.len() {
         let r = s.rows[i].title.clone()
@@ -73,18 +86,24 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     items("Programs", s.programs)?
     if s.steps_title != "" { say("${s.steps_title}\n")? }
     for x in s.steps { say("  [${x.symbol}] ${x.name}  ${x.took}  ${x.detail}\n")? }
+    if s.ci is .Some(c) {
+        if c.fresh { say("This Mac isn't set up for checks yet: about 170 MB\n")? }
+        if c.bare { say("No workflows\n")? }
+        if c.run is .Some(v) { print_run(v, c.open)? }
+        for r in c.rows { say("  ${r.id} ${r.title}  ${r.detail}  ${r.took}\n")? }
+    }
     for r in s.ports {
         for cell in r { say("$cell  ")? }
         say("\n")?
     }
-    if s.tab == .Logs && !s.logs.is_empty() { say("Sources: ${std.text.join(s.logs.clone(), " ")}\n")? }
-    if s.tab == .Logs { say("Log ${if s.log_name == "" { "all" } else { s.log_name.clone() }}: ${s.log_count} lines\n")? }
+    if (s.tab == .Logs || s.ci is .Some(_)) && !s.logs.is_empty() { say("Sources: ${std.text.join(s.logs.clone(), " ")}\n")? }
+    if s.tab == .Logs || !s.logs.is_empty() { say("Log ${if s.log_name == "" { "all" } else { s.log_name.clone() }}: ${s.log_count} lines\n")? }
     if s.details { say("Details are open\n")? }
     let c = s.can
-    let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program", "tabs"]
-    let flags = [c.create, c.open, c.copy_path, c.copy_url, c.start, c.stop, c.restart, c.reset, c.reset_code, c.remove, c.trust, c.logs, c.stop_program, c.tabs]
+    let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program", "tabs", "checks"]
+    let flags = [c.create, c.open, c.copy_path, c.copy_url, c.start, c.stop, c.restart, c.reset, c.reset_code, c.remove, c.trust, c.logs, c.stop_program, c.tabs, c.checks]
     say("Can:")?
-    for i in 0..14 { if flags[i] { say(" ${names[i]}")? } }
+    for i in 0..15 { if flags[i] { say(" ${names[i]}")? } }
     say("\n")?
 }
 

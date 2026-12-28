@@ -213,6 +213,50 @@ fn fill(win: Obj, key: std.ffi.CStr, v: View) needs { Raw } {
     cover(v.o, box)
 }
 
+/// A page with a panel under it, over its lower half.
+@derive(Copy)
+pub struct Drawer {
+    priv box: Obj,
+    priv top: Obj,
+    priv bottom: Obj,
+}
+
+pub fn App.drawer(_a: App) -> Drawer needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let top = part_of(box)
+        let bottom = part_of(box)
+        span(top, box)
+        span(bottom, box)
+        pin(Cocoa.top(top), Cocoa.top(box), 0.0)
+        pin(Cocoa.bottom(top), Cocoa.top(bottom), 0.0)
+        pin(Cocoa.top(bottom), Cocoa.center_y(box), 0.0)
+        pin(Cocoa.bottom(bottom), Cocoa.bottom(box), 0.0)
+        Drawer { box, top, bottom }
+    }
+}
+
+pub fn Drawer.view(d: Drawer) -> View { View { o: d.box } }
+
+/// `v` alone in `box`. True when it wasn't there before.
+fn hold(box: Obj, v: View) -> bool needs { Raw } {
+    let inside = Cocoa.subviews(box)
+    if Cocoa.count(inside) == 1 && same(Cocoa.at(inside, 0), v.o) { return false }
+    empty(box)
+    manual(v.o)
+    Cocoa.add_subview(box, v.o)
+    cover(v.o, box)
+    true
+}
+
+/// Shows `page`, with `panel` under it. A panel that opens slides in.
+pub fn Drawer.set(d: Drawer, page: View, panel: View) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let _ = hold(d.top, page)
+        if hold(d.bottom, panel) { enter(d.bottom, 0.0) }
+    }
+}
+
 /// The top of the sidebar.
 pub fn Window.set_sidebar_top(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.win, c"side_top", v) } }
 /// What fills the rest of the sidebar.

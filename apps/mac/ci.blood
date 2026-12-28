@@ -1,0 +1,459 @@
+/// The CI page and an island's CI tab: what is known of the runs, what is asked, and what they
+/// say. No AppKit.
+namespace pulo_mac
+
+const CI_BUSY_NS: u64 = 500_000_000
+const CI_POLL_NS: u64 = 2_000_000_000
+const CI_AWAY_NS: u64 = 3_000_000_000
+const MACHINE_NS: u64 = 5_000_000_000
+
+/// What is known of CI.
+pub struct Ci {
+    /// Newest first, as the daemon lists them.
+    runs: Vec<client.CiRun> = []
+    known: bool = false
+    /// The run that is open, 0 for the list.
+    open: i64 = 0
+    /// The job whose log is open, "" for none.
+    job: str = ""
+    /// The run whose failing step has been opened already, so that closing it stays closed.
+    opened: i64 = 0
+    /// The run that prepares the machine, which the list leaves out.
+    setup: Option<client.CiRun> = .None
+    machine: Option<client.CiMachine> = .None
+    /// The first and the last word of how preparing goes, of the run that is followed.
+    said_first: str = ""
+    said_last: str = ""
+    /// The run whose log is read, and from where.
+    reading: i64 = 0
+    after: i64 = 0
+    /// The last answer had something new.
+    more: bool = true
+    lines: u64 = 0
+    steps: Vec<str> = []
+    /// Projects the daemon found no workflows in.
+    bare: Vec<i64> = []
+    asked: Option<u64> = .None
+    asked_log: Option<u64> = .None
+    asked_setup: Option<u64> = .None
+    asked_machine: Option<u64> = .None
+}
+
+/// A run in a list.
+@derive(Eq) pub struct RunRow { pub id: i64, pub title: str, pub detail: str, pub status: str, pub hue: u64, pub took: str, pub at: str }
+/// A step of a job. `detail` is what there is to say of it.
+@derive(Eq) pub struct CiStepLine { pub name: str, pub status: str, pub took: str }
+/// `id` and `workflow` are what asks for this job alone, "" when it can't be.
+@derive(Eq) pub struct JobView { pub name: str, pub about: str, pub status: str, pub note: str, pub took: str, pub id: str, pub workflow: str, pub steps: Vec<CiStepLine> }
+@derive(Eq) pub struct RunView {
+    pub row: RunRow
+    pub jobs: Vec<JobView>
+    pub secrets: Vec<str>
+    pub secrets_file: str
+    pub error: str
+    pub hint: str
+    pub waiting: str
+    /// How preparing the machine goes, "" otherwise.
+    pub preparing: str
+    pub can_stop: bool
+    pub can_again: bool
+    /// The job whose log is shown below, "" for none.
+    pub log_job: str
+}
+@derive(Eq) pub struct CiScreen {
+    /// The island whose tab it is, 0 on the CI page.
+    pub island: i64
+    /// The open run, or on the list the one under way.
+    pub run: Option<RunView>
+    pub open: bool
+    pub rows: Vec<RunRow>
+    pub known: bool
+    /// The machine hasn't been prepared, so the first run downloads.
+    pub fresh: bool
+    /// The daemon found no workflows in the island's project.
+    pub bare: bool
+    pub can_run: bool
+    pub can_setup: bool
+}
+
+/// The workflow to start from.
+const EXAMPLE: str = "on: push\njobs:\n  test:\n    runs-on: ubuntu-24.04-arm\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci && npm test\n"
+
+fn active(status: str) -> bool { status == "waiting" || status == "preparing" || status == "running" }
+
+fn run_at(m: Model, id: i64) -> Option<client.CiRun> {
+    if m.ci.setup is .Some(r) && r.id == id { return .Some(r.clone()) }
+    for r in m.ci.runs { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+/// The newest run of an island.
+fn latest_run(m: Model, workspace: i64) -> Option<client.CiRun> {
+    for r in m.ci.runs { if r.workspace == workspace { return .Some(r.clone()) } }
+    .None
+}
+
+/// Whether the island's last run failed.
+fn ci_failed(m: Model, workspace: i64) -> bool {
+    if latest_run(m, workspace) is .Some(r) { r.status == "failed" } else { false }
+}
+
+/// The CI page or tab is what is looked at.
+fn on_ci(m: Model) -> bool { m.selected == .Ci || current(m) is .Some(_) && m.tab == .Ci }
+
+/// The run that is shown with its steps: the open one, else the one that is under way.
+fn followed(m: Model) -> Option<client.CiRun> {
+    if m.ci.open != 0 { return run_at(m, m.ci.open) }
+    let island = if current(m) is .Some(i) { m.workspaces[i].id } else { 0 }
+    for r in m.ci.runs {
+        if (r.status == "preparing" || r.status == "running") && (island == 0 || r.workspace == island) { return .Some(r.clone()) }
+    }
+    if island == 0 && m.ci.setup is .Some(r) && active(r.status) { return .Some(r.clone()) }
+    .None
+}
+
+/// Asks for what CI needs now.
+fn ci_tick(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    let here = on_ci(m)
+    let away = m.selected is .Home || m.selected is .Map
+    if !(here || away) || !m.visible { return }
+    let working = (m.ci.runs.any { r => active(r.status) })
+    let every = if !here { CI_AWAY_NS } else if working { CI_BUSY_NS } else { CI_POLL_NS }
+    if due(m.ci.asked, every, now_ns) && send(mut m, mut out, get(.CiRuns, "/v1/ci")) { m.ci.asked = .Some(now_ns) }
+    if !here { return }
+    if due(m.ci.asked_machine, MACHINE_NS, now_ns) && send(mut m, mut out, get(.CiMachine, "/v1/ci-setup")) { m.ci.asked_machine = .Some(now_ns) }
+    if m.ci.setup is .Some(r) && active(r.status) && due(m.ci.asked_setup, CI_BUSY_NS, now_ns) && send(mut m, mut out, get(.CiRun, "/v1/ci/${r.id}")) { m.ci.asked_setup = .Some(now_ns) }
+    let .Some(run) = followed(m) else { return }
+    if m.ci.reading != run.id || m.log_ws != -run.id { read_run(mut m, run.id) }
+    // Without a log open, only preparing says anything.
+    if m.ci.job.is_empty() && run.status != "preparing" { return }
+    if !active(run.status) && m.log_loaded && !m.ci.more { return }
+    if due(m.ci.asked_log, LOG_POLL_NS, now_ns) {
+        let f = get(.CiLog, "/v1/ci/${run.id}/logs?after=${m.ci.after}")
+        f.ws = run.id
+        f.from = "${m.log_gen}"
+        if send(mut m, mut out, f) { m.ci.asked_log = .Some(now_ns) }
+    }
+}
+
+/// Reads the run's log from its start again.
+fn read_run(mut m: Model, id: i64) {
+    let source = m.log_source.clone()
+    let same = m.log_ws == -id
+    reset_log(mut m, -id)
+    if same { m.log_source = source }
+    if m.ci.reading != id {
+        m.ci.said_first = ""
+        m.ci.said_last = ""
+    }
+    m.ci.reading = id
+    m.ci.after = 0
+    m.ci.more = true
+    m.ci.lines = 0
+    m.ci.steps = []
+    m.ci.asked_log = .None
+}
+
+fn ci_log_answer(mut m: Model, f: Flight, body: str) {
+    if m.ci.reading != f.ws || m.log_ws != -f.ws || f.from != "${m.log_gen}" { return }
+    let .Ok(got) = try std.json.decode<client.CiLog>(body) else { return }
+    m.log_heard = .None
+    m.log_loaded = true
+    m.ci.more = got.next != m.ci.after
+    m.ci.after = got.next
+    for l in got.lines {
+        if l.step == "setup" && l.job.is_empty() {
+            let said = client.clean(l.line, false)
+            if m.ci.said_first.is_empty() { m.ci.said_first = said.clone() }
+            m.ci.said_last = said
+        }
+        if m.ci.job.is_empty() || (!l.job.is_empty() && l.job != m.ci.job) { continue }
+        let step = if l.step.is_empty() { "run" } else { l.step.clone() }
+        m.ci.lines += 1
+        keep_line(mut m, step, 0, l.line)
+        let at = m.log_rows.len() - 1
+        m.log_rows[at].line = m.ci.lines
+        let source = m.log_rows[at].source.clone()
+        if !m.ci.steps.contains(source) { m.ci.steps.push(source) }
+    }
+    trim_log(mut m)
+    // More waits than one answer held.
+    if m.ci.more && got.lines.len() >= LOG_LINES { m.ci.asked_log = .None }
+}
+
+/// The log of one job, with `step` alone when given.
+fn show_step(mut m: Model, job: str, step: str) {
+    let .Some(run) = followed(m) else { return }
+    m.ci.open = run.id
+    let turned = m.ci.job != job
+    m.ci.job = job.clone()
+    if turned || m.log_ws != -run.id { read_run(mut m, run.id) }
+    let source = if step.is_empty() { "" } else { client.clean(step, false) }
+    if m.log_source != source {
+        m.log_source = source
+        m.log_gen += 1
+    }
+    m.ci.more = true
+    m.ci.asked_log = .None
+}
+
+fn open_run(mut m: Model, id: i64) {
+    m.ci.open = id
+    m.ci.job = ""
+    m.ci.opened = 0
+    m.log_source = ""
+    fail_step(mut m)
+}
+
+fn close_run(mut m: Model) {
+    m.ci.open = 0
+    m.ci.job = ""
+    m.log_source = ""
+}
+
+/// The failing step of the open run opens by itself, once.
+fn fail_step(mut m: Model) {
+    if m.ci.open == 0 || m.ci.opened == m.ci.open { return }
+    let .Some(run) = run_at(m, m.ci.open) else { return }
+    if run.status != "failed" { return }
+    for j in run.jobs {
+        if j.status != "failed" { continue }
+        let step = if (j.steps.find_index { s => s.status == "failed" }) is .Some(i) { j.steps[i].name.clone() } else { "" }
+        show_step(mut m, j.name, step)
+        m.ci.opened = run.id
+        return
+    }
+}
+
+/// Keeps a run the daemon just told of.
+fn keep_run(mut m: Model, move run: client.CiRun) {
+    if run.project == 0 { m.ci.setup = .Some(run); return }
+    if (m.ci.runs.find_index { r => r.id == run.id }) is .Some(i) { m.ci.runs[i] = move run }
+    else {
+        // Newest first.
+        let list: Vec<client.CiRun> = [move run]
+        for r in m.ci.runs { list.push(r.clone()) }
+        m.ci.runs = list
+    }
+}
+
+fn run_checks(mut m: Model, mut out: Vec<Do>, workspace: i64, project: i64, job: str, workflow: str) {
+    if !(m.link is .Up) { alert(mut out, "Couldn't run the checks", "Pulo's daemon can't be reached. Try again once it answers."); return }
+    let body = std.json.encode(client.CiOrder { job: job.clone(), workflow: workflow.clone() })
+    let target = if workspace == 0 { "/v1/projects/$project/ci" } else { "/v1/workspaces/$workspace/ci" }
+    let f = post(.CiStart, target, move body)
+    f.ws = workspace
+    f.project = project
+    f.name = if ws_at(m, workspace) is .Some(i) { m.workspaces[i].name.clone() } else if project_at(m, project) is .Some(p) { m.projects[p].name.clone() } else { "" }
+    let _ = send(mut m, mut out, move f)
+}
+
+/// Shows the island's CI tab.
+fn ci_tab(mut m: Model, id: i64) {
+    go(mut m, .Workspace { id: id })
+    set_tab(mut m, .Ci)
+}
+
+fn started(mut m: Model, f: Flight, body: str) {
+    let .Ok(run) = try std.json.decode<client.CiRun>(body) else { return }
+    let id = run.id
+    m.ci.bare.retain { p => p != run.project }
+    keep_run(mut m, run.clone())
+    m.ci.asked = .None
+    // Where one still is, the new run opens.
+    if f.picks != m.picks { return }
+    if m.selected != .Ci && f.ws != 0 { ci_tab(mut m, f.ws) }
+    open_run(mut m, id)
+}
+
+fn ci_asked(mut m: Model, mut out: Vec<Do>, a: Ask) {
+    match a {
+        .RunChecks { id } => {
+            if ws_at(m, id) is .Some(i) { run_checks(mut m, mut out, id, m.workspaces[i].project, "", "") }
+        }
+        .OpenRun { id } => open_run(mut m, id),
+        .CloseRun => close_run(mut m),
+        .RunAgain { id, job, workflow } => {
+            if run_at(m, id) is .Some(r) {
+                run_checks(mut m, mut out, r.workspace, r.project, if job.is_empty() { r.job.clone() } else { job.clone() }, if job.is_empty() { r.workflow.clone() } else { workflow.clone() })
+            }
+        }
+        .StopRun { id } => {
+            if m.link is .Up {
+                let f = post(.CiStop, "/v1/ci/$id/stop", "")
+                f.ws = id
+                f.name = "run $id"
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        .ShowStep { job, step } => show_step(mut m, job, step),
+        .CloseLog => {
+            m.ci.job = ""
+            m.log_source = ""
+            m.log_gen += 1
+        }
+        .CiSetup => {
+            if m.link is .Up { let _ = send(mut m, mut out, post(.CiSetup, "/v1/ci-setup", "")) }
+        }
+        .CopyExample => out.push(.Copy { text: EXAMPLE.clone() }),
+        .ShowRun { island, run } => {
+            ci_tab(mut m, island)
+            open_run(mut m, run)
+        }
+        _ => {}
+    }
+}
+
+fn run_word(status: str) -> str {
+    match status {
+        "waiting" => "Waiting"
+        "preparing" => "Preparing"
+        "running" => "Running"
+        "passed" => "Passed"
+        "failed" => "Failed"
+        "stopped" => "Stopped"
+        "skipped" => "Skipped"
+        "unsupported" => "Not run here"
+        _ => client.clean(status, false)
+    }
+}
+
+/// How many jobs passed, of those there are.
+fn passed_of(r: client.CiRun) -> str {
+    if r.jobs.is_empty() { return "" }
+    let n: u64 = 0
+    for j in r.jobs { if j.status == "passed" { n += 1 } }
+    "$n of ${r.jobs.len()} ${if r.jobs.len() == 1 { "job" } else { "jobs" }} passed"
+}
+
+fn run_row(m: Model, r: client.CiRun, island: bool) -> RunRow {
+    let project = if project_at(m, r.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
+    let name = if r.project == 0 { "Setting up this Mac" }
+        else if r.workspace == 0 { "project folder" }
+        else if ws_at(m, r.workspace) is .Some(i) { client.clean(m.workspaces[i].name, false) }
+        else { "a removed island" }
+    let title = if r.project == 0 { name.clone() } else if island { "${name} · run ${r.id}" } else { "$project · $name" }
+    let passed = passed_of(r)
+    let detail = if passed.is_empty() { run_word(r.status) } else { "${run_word(r.status)} · $passed" }
+    let only = client.clean(r.job, false)
+    if !only.is_empty() { detail = "$detail · only $only" }
+    let at = clock(r.started_ms, m.zone)
+    RunRow {
+        id: r.id, title: move title, detail: move detail, status: r.status.clone(), hue: hue_of(m, r.workspace)
+        took: if r.ms < 50 { "" } else { human_ms(r.ms) }, at: if at.len() < 5 { "" } else { at[0..5].clone() }
+    }
+}
+
+/// `{"node":20}` as words.
+fn matrix_words(matrix: str) -> str {
+    let out = client.clean(matrix, false).replace("{", "").replace("}", "").replace("\"", "")
+    out.replace(":", " ").replace(",", ", ")
+}
+
+fn arch_words(arch: str) -> str {
+    match arch {
+        "arm64" => "Linux on Arm"
+        "amd64" => "Linux on x86-64, through Rosetta"
+        _ => ""
+    }
+}
+
+fn job_view(j: client.CiJob) -> JobView {
+    let about = arch_words(j.arch)
+    let matrix = matrix_words(j.matrix)
+    if !matrix.is_empty() { about = if about.is_empty() { "with $matrix" } else { "$about · with $matrix" } }
+    let steps: Vec<CiStepLine> = []
+    for s in j.steps {
+        steps.push(CiStepLine { name: client.clean(s.name, false), status: s.status.clone(), took: if s.status == "waiting" || s.ms < 50 { "" } else { human_ms(s.ms) } })
+    }
+    JobView {
+        name: client.clean(j.name, false), about: move about, status: j.status.clone(), note: client.clean(j.note, false)
+        took: if j.ms < 50 { "" } else { human_ms(j.ms) }, id: if j.status == "unsupported" { "" } else { j.id.clone() }, workflow: j.workflow.clone(), steps: move steps
+    }
+}
+
+fn run_view(m: Model, r: client.CiRun, island: bool) -> RunView {
+    let jobs: Vec<JobView> = []
+    for j in r.jobs { jobs.push(job_view(j)) }
+    let root = if project_at(m, r.project) is .Some(p) { client.clean(m.projects[p].root, false) } else { "" }
+    let secrets: Vec<str> = []
+    for s in r.missing_secrets { secrets.push(client.clean(s, false)) }
+    let error = ""
+    let hint = ""
+    if r.error is .Some(p) {
+        error = client.clean(p.message, true)
+        hint = client.clean(app_words(p.hint), true)
+    }
+    let waiting = if r.status != "waiting" { "" } else if r.waiting_for.is_empty() { "It starts when the run before it is done." } else { client.clean(r.waiting_for, true) }
+    let preparing = if r.status != "preparing" { "" }
+        else if m.ci.reading != r.id || m.ci.said_last.is_empty() { "Getting the machine ready…" }
+        else if m.ci.said_first == m.ci.said_last { m.ci.said_last.clone() }
+        else { "${m.ci.said_first}\n${m.ci.said_last}" }
+    let row = run_row(m, r, island)
+    // Preparing this Mac is all a setup does, so how it goes is what it says of itself.
+    if r.project == 0 && !preparing.is_empty() {
+        row.detail = move preparing
+        preparing = ""
+    }
+    RunView {
+        row: move row, jobs: move jobs, secrets: move secrets, secrets_file: "$root/.pulo/ci-secrets"
+        error: move error, hint: move hint, waiting: move waiting, preparing: move preparing
+        can_stop: m.link is .Up && active(r.status), can_again: m.link is .Up && !active(r.status) && r.project != 0
+        log_job: if m.ci.reading == r.id { m.ci.job.clone() } else { "" }
+    }
+}
+
+/// What the page, or the tab of `island`, shows.
+fn ci_screen(m: Model, mut s: Screen, island: i64) {
+    let c = CiScreen {
+        island: island, run: .None, open: false, rows: [], known: m.ci.known
+        fresh: false, bare: false, can_run: false, can_setup: false
+    }
+    if m.ci.machine is .Some(x) {
+        c.fresh = !x.ready
+        c.can_setup = c.fresh && m.link is .Up && !(if m.ci.setup is .Some(r) { active(r.status) } else { false })
+    }
+    if ws_at(m, island) is .Some(i) {
+        c.bare = m.ci.bare.contains(m.workspaces[i].project)
+        c.can_run = s.can.checks
+    }
+    if followed(m) is .Some(r) {
+        c.open = m.ci.open != 0
+        c.run = .Some(run_view(m, r, island != 0))
+    }
+    let live = if c.run is .Some(v) { v.row.id } else { 0 }
+    for r in m.ci.runs {
+        if (island != 0 && r.workspace != island) || r.id == live { continue }
+        c.rows.push(run_row(m, r, island != 0))
+    }
+    if c.open && !m.ci.job.is_empty() && m.log_ws == -m.ci.open {
+        s.logs = m.ci.steps.clone()
+        s.log_name = m.log_source.clone()
+        s.log_count = log_count(m)
+        s.log_loaded = m.log_loaded
+    }
+    s.ci = .Some(c)
+}
+
+/// The failed runs that Home tells of: each island's last.
+fn ci_needs(m: Model, mut needs: Vec<Need>) {
+    for p in m.projects {
+        for w in m.workspaces {
+            if w.project != p.id { continue }
+            let .Some(r) = latest_run(m, w.id) else { continue }
+            if r.status != "failed" { continue }
+            let why = ""
+            for j in r.jobs {
+                if j.status != "failed" { continue }
+                why = client.clean(j.name, false)
+                if (j.steps.find_index { s => s.status == "failed" }) is .Some(i) { why = "$why, ${client.clean(j.steps[i].name, false)}" }
+                break
+            }
+            if why.is_empty() && r.error is .Some(e) { why = client.clean(e.message, true) }
+            needs.push(Need {
+                page: .Workspace { id: w.id }, name: client.clean(w.name, false), detail: "${client.clean(p.name, false)} · Checks failed${if why.is_empty() { "" } else { " at $why" }}"
+                status: "failed", fix: .Checks, what: "${r.id}", hue: hue_of(m, w.id)
+            })
+        }
+    }
+}

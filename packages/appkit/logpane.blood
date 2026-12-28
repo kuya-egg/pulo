@@ -128,6 +128,13 @@ pub fn LogPane.set_button(p: LogPane, id: i64, title: str, symbol_name: str, on:
     }
 }
 
+/// Takes one of the head's buttons away, or brings it back.
+pub fn LogPane.show_button(p: LogPane, id: i64, shown: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.view_with_tag(p.box, id) is .Some(button) { Cocoa.set_hidden(button, !shown) }
+    }
+}
+
 /// The words after the search field, such as "3 of 12"; "" shows none.
 pub fn LogPane.set_count(p: LogPane, text: str) needs { Ui } {
     objc.with_autorelease_pool() { show_text(p.count, text) }

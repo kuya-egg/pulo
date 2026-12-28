@@ -32,6 +32,9 @@ const HUES: [u64; 6] = [0x35C9B8, 0x5C9DFF, 0xF57BA8, 0xDDB67A, 0xC6D95B, 0x7FD4
     pub fix: Option<Need>
     /// Nothing is being done to it, and its project is approved: parts can be restarted.
     pub can_change: bool
+    /// Its last checks failed.
+    pub ci_failed: bool
+    pub can_check: bool
 }
 /// An app that can be linked to, and a link there is: for Connect and the palette, on any page.
 @derive(Eq) pub struct Target { pub id: i64, pub island: str, pub project: str, pub app: str }
@@ -233,7 +236,7 @@ fn isle(m: Model, w: client.Workspace, k: Kept) -> Isle {
     }
     Isle {
         id: w.id, name: client.clean(w.name, false), project: project.clone(), hue: HUES[k.hue], col: k.col, row: k.row, status: w.status.clone(), agents: w.agents
-        parts: move parts, uses: move uses, ties: move ties, progress: move progress, doing: move doing, fix: need(m, w, project), can_change: m.link is .Up && !busy(m, w) && trusted(m, w.project) && (w.status == "ready" || w.status == "degraded")
+        parts: move parts, uses: move uses, ties: move ties, progress: move progress, doing: move doing, fix: need(m, w, project), can_change: m.link is .Up && !busy(m, w) && trusted(m, w.project) && (w.status == "ready" || w.status == "degraded"), ci_failed: ci_failed(m, w.id), can_check: m.link is .Up && trusted(m, w.project) && w.status != "creating" && w.status != "destroying"
     }
 }
 

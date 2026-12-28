@@ -1,0 +1,127 @@
+/// The CI page and an island's CI tab as they are drawn: a list of runs, and a run's jobs as joined
+/// steps.
+namespace pulo_mac
+
+/// A run's or a job's state as a shape and a colour. The word stands beside it.
+fn ci_sign(status: str) -> (str, appkit.Tint) {
+    match status {
+        "passed" => ("checkmark.circle", .Good)
+        "failed" => ("xmark.octagon.fill", .Bad)
+        "running" => (appkit.BUSY.clone(), .Bright)
+        "preparing" => (appkit.BUSY.clone(), .Bright)
+        "waiting" => ("clock", .Quiet)
+        "stopped" => ("stop.circle", .Quiet)
+        "skipped" => ("minus.circle", .Quiet)
+        _ => ("slash.circle", .Quiet)
+    }
+}
+
+/// What can be done with the open run, in the header.
+fn run_actions(v: RunView) -> Vec<appkit.Button> {
+    let out: Vec<appkit.Button> = [appkit.Button { id: CI_BACK, title: "All Runs" }]
+    if v.can_stop { out.push(appkit.Button { id: CI_STOP, title: "Stop" }) }
+    if v.can_again { out.push(appkit.Button { id: CI_AGAIN, title: "Run Again", primary: true }) }
+    out
+}
+
+fn ci_page(s: Screen, mut out: Vec<appkit.FormItem>) {
+    let .Some(c) = s.ci else { return }
+    if (c.island != 0 || !(s.link is .Up)) && message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) }
+    if c.open {
+        if c.run is .Some(v) { run_items(v, true, mut out) }
+        return
+    }
+    if c.island == 0 { out.push(.Title { text: "CI", detail: "Your workflows, run on this Mac in a throwaway machine. Nothing is sent to GitHub." }) }
+    if c.fresh && c.run is .None {
+        let buttons: Vec<appkit.Button> = if c.can_setup { [button(CI_SETUP, "Set Up Now", false)] } else { [] }
+        out.push(.Card([.Row(appkit.Line {
+            symbol: "arrow.down.circle", tint: .Plain, strong: true, title: "This Mac isn't set up for checks yet"
+            detail: "The first run downloads about 170 MB and uses 0.5 GB of disk.", buttons: move buttons
+        })]))
+    }
+    if c.bare {
+        out.push(.Card([.Row(appkit.Line {
+            symbol: "doc.badge.plus", tint: .Plain, strong: true, title: "This project has no workflows"
+            detail: "Add a file such as .github/workflows/test.yml, then run the checks again.", buttons: [button(CI_EXAMPLE, "Copy Example", false)]
+        })]))
+        out.push(.Card([.Row(appkit.Line { title: "test.yml", detail: EXAMPLE.trim().clone(), mono_detail: true })]))
+    }
+    if c.run is .Some(v) {
+        out.push(.Heading { text: "Under way" })
+        run_items(v, false, mut out)
+    }
+    if !c.rows.is_empty() {
+        let rows: Vec<appkit.FormItem> = []
+        for r in c.rows {
+            let (symbol, tint) = ci_sign(r.status)
+            let id = CI_RUN + r.id
+            rows.push(.Cells(appkit.Listing {
+                symbol: move symbol, tint: tint, spoken: run_word(r.status), hue: r.hue, opens: id
+                cells: [
+                    appkit.Cell { text: r.title.clone(), detail: r.detail.clone(), width: 220.0, fill: true }
+                    appkit.Cell { text: r.took.clone(), detail: r.at.clone(), width: 80.0, mono: true, right: true, keeps: true }
+                ]
+                buttons: [appkit.Button { id: id, title: "Open", label: "Open run ${r.id}" }]
+            }))
+        }
+        out.push(.Heading { text: if c.run is .None { "Runs" } else { "Before it" } })
+        out.push(.Card(move rows))
+    }
+    if c.rows.is_empty() && c.run is .None && !c.bare && c.known {
+        out.push(.Card([.Row(appkit.Line {
+            symbol: "checkmark.seal", tint: .Quiet, strong: true
+            title: if c.island == 0 { "No checks have run yet" } else { "No checks have run on ${s.title} yet" }
+            detail: if c.island == 0 { "Open an island and press Run Checks." } else { "Run Checks runs its workflows on the code as it is now, uncommitted changes included." }
+        })]))
+    }
+}
+
+fn note_card(symbol: str, tint: appkit.Tint, title: str, detail: str, mut out: Vec<appkit.FormItem>) {
+    out.push(.Card([.Row(appkit.Line { symbol: symbol.clone(), tint: tint, strong: true, title: title.clone(), detail: detail.clone() })]))
+}
+
+/// A run: how it is, what it waits for or misses, and each job's steps.
+fn run_items(v: RunView, opened: bool, mut out: Vec<appkit.FormItem>) {
+    let (symbol, tint) = ci_sign(v.row.status)
+    let about: Vec<str> = [v.row.detail.clone()]
+    if !v.row.took.is_empty() { about.push(v.row.took.clone()) }
+    if !v.row.at.is_empty() { about.push("at ${v.row.at}") }
+    let buttons: Vec<appkit.Button> = if opened { [] } else { [appkit.Button { id: CI_RUN + v.row.id, title: "Open", label: "Open run ${v.row.id}" }] }
+    out.push(.Card([.Row(appkit.Line {
+        symbol: move symbol, tint: tint, spoken: run_word(v.row.status), title: v.row.title.clone(), detail: std.text.join(about, " · ")
+        strong: true, hue: v.row.hue, buttons: move buttons, opens: if opened { 0 } else { CI_RUN + v.row.id }
+    })]))
+    if !v.waiting.is_empty() { note_card("clock", .Warning, "Waiting", v.waiting, mut out) }
+    if !v.preparing.is_empty() { note_card(appkit.BUSY, .Bright, "Preparing this Mac", v.preparing, mut out) }
+    if !v.error.is_empty() { note_card("xmark.octagon.fill", .Bad, v.error, v.hint, mut out) }
+    for name in v.secrets {
+        note_card("key", .Warning, "The secret $name isn't set", "Add a line $name=value to ${v.secrets_file}", mut out)
+    }
+    for j in 0..v.jobs.len() {
+        let job = v.jobs[j].clone()
+        let (symbol, tint) = ci_sign(job.status)
+        let said: Vec<str> = []
+        if !job.about.is_empty() { said.push(job.about.clone()) }
+        if !job.note.is_empty() { said.push(job.note.clone()) }
+        let base = CI_STEP + j.to_i64() * STEPS
+        let buttons: Vec<appkit.Button> = []
+        if job.steps.is_empty() && job.status == "failed" { buttons.push(button(base + STEPS - 1, "Log", false)) }
+        if opened && v.can_again && !job.id.is_empty() { buttons.push(appkit.Button { id: CI_JOB + j.to_i64(), title: "Run Only This", label: "Run only the job ${job.name}" }) }
+        let word = run_word(job.status)
+        let trailing = if job.took.is_empty() { word.clone() } else { "$word · ${job.took}" }
+        let rows: Vec<appkit.FormItem> = [.Row(appkit.Line {
+            symbol: move symbol, tint: tint, spoken: move word, title: job.name.clone(), detail: std.text.join(said, " · "), trailing: move trailing, buttons: move buttons
+        })]
+        let n = job.steps.len()
+        for k in 0..n {
+            let step = job.steps[k].clone()
+            let mark: appkit.Mark = match step.status { "passed" => .Done, "failed" => .Failed, "running" => .Running, _ => .Waiting }
+            rows.push(.Step(appkit.Step {
+                mark: mark, name: step.name.clone(), detail: if step.status == "skipped" { "Skipped" } else { "" }, took: step.took.clone()
+                after: k > 0 && job.steps[k - 1].status == "passed", first: k == 0, last: k + 1 == n
+                open: if step.status == "waiting" || step.status == "skipped" { 0 } else { base + k.to_i64() }, key: "$j $k ${step.name}"
+            }))
+        }
+        out.push(.Card(move rows))
+    }
+}

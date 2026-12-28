@@ -1,0 +1,48 @@
+namespace pulo_mac
+
+fn checked(id: i64, status: str) -> client.CiRun {
+    let steps: Vec<client.CiStep> = [client.CiStep { name: "Set up job", status: "passed" }, client.CiStep { name: "go test", status: status.clone() }]
+    client.CiRun {
+        id: id, workspace: 1, project: 1, job: "", workflow: "", status: status.clone(), started_ms: 0, ms: 100
+        jobs: [client.CiJob { name: "ci/unit tests", arch: "arm64", matrix: "", status: status.clone(), ms: 100, steps: move steps, id: "unit", workflow: "ci.yml" }]
+        missing_secrets: [], error: .None
+    }
+}
+
+fn told(mut m: Model, move runs: Vec<client.CiRun>, now: u64) {
+    let id = the(tick(mut m, now), "/v1/ci")
+    let _ = answered(mut m, id, 200, std.json.encode(client.CiRuns { runs: runs }), now)
+}
+
+fn view(m: Model) -> CiScreen {
+    let s = screen(m, 0)
+    assert s.ci is .Some(_)
+    s.ci ?? CiScreen { island: 0, run: .None, open: false, rows: [], known: false, fresh: false, bare: false, can_run: false, can_setup: false }
+}
+
+test "a failed run opens at its failing step, once closed it stays closed, and Home tells of it" {
+    let m = loaded()
+    let _ = asked(mut m, .Tab { tab: .Ci }, S)
+    told(mut m, [checked(7, "failed")], 2 * S)
+    let _ = asked(mut m, .OpenRun { id: 7 }, 2 * S)
+    let c = view(m)
+    assert c.open && c.run is .Some(v) && v.log_job == "ci/unit tests" && screen(m, 0).log_name == "go test"
+    let _ = asked(mut m, .CloseLog, 3 * S)
+    told(mut m, [checked(7, "failed")], 10 * S)
+    assert view(m).run is .Some(v) && v.log_job == ""
+
+    let _ = asked(mut m, .Go { page: .Home }, 11 * S)
+    let s = screen(m, 0)
+    assert s.home is .Some(h) && (h.needs.any { n => n.fix == .Checks && n.what == "7" && n.detail.contains("go test") })
+}
+
+test "one job alone is asked for by its id, and a project without workflows says so" {
+    let m = loaded()
+    let _ = asked(mut m, .Tab { tab: .Ci }, S)
+    told(mut m, [checked(7, "passed")], 2 * S)
+    let todo = asked(mut m, .RunAgain { id: 7, job: "unit", workflow: "ci.yml" }, 3 * S)
+    assert (todo.any { d => if d is .Send { body, .. } { body.contains("\"unit\"") && body.contains("ci.yml") } else { false } })
+    let id = the(asked(mut m, .RunChecks { id: 1 }, 4 * S), "/v1/workspaces/1/ci")
+    let _ = answered(mut m, id, 422, r#"{"error":{"code":"no_workflows","message":"No workflows."}}"#, 4 * S)
+    assert view(m).bare
+}

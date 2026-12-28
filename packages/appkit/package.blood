@@ -2,7 +2,7 @@
 /// lists, forms, menus and dialogs. Real controls inside, so the keyboard and VoiceOver work.
 ///
 /// Who owns what: AppKit owns every object. A handle (`App`, `Window`, `Brand`, `Sidebar`, `Header`,
-/// `Table`, `Form`, `Titled`, `Palette`, `LogView`, `Popup`, `View`) is a plain copyable number with nothing to close. Create each one
+/// `Table`, `Form`, `Drawer`, `Titled`, `Palette`, `LogView`, `Popup`, `View`) is a plain copyable number with nothing to close. Create each one
 /// once and then change what it shows: every handle keeps its control alive until the program ends.
 /// What changes often (rows, form items, log text, header and menu states, dialogs, names in a
 /// pop-up) is released as it is replaced, and views are changed in place or used again, so showing

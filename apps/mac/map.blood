@@ -360,12 +360,15 @@ fn island(x: Isle, p: Placed, compact: bool, at: u64, fixable: bool, faded: bool
     let making = x.status == "creating"
     let stopped = x.status == "stopped"
     let (symbol, word) = if x.status == "ready" || making { ("", "") } else { (mark_of(x.status), status_word(x.status)) }
+    // How it is doing comes first; a well one says when its checks failed.
+    let unchecked = x.ci_failed && x.status == "ready"
+    if unchecked { symbol = "xmark.octagon.fill"; word = "CI failed" }
     let fixed = fixable && x.fix is .Some(_)
     let note = if fixed || compact || x.agents == 0 { "" } else { count_word(x.agents, "agent") }
-    let spoken = "Island ${x.name}, project ${x.project}, ${status_word(x.status)}${if x.agents > 0 { ", ${count_word(x.agents, "agent")}" } else { "" }}"
+    let spoken = "Island ${x.name}, project ${x.project}, ${status_word(x.status)}${if x.agents > 0 { ", ${count_word(x.agents, "agent")}" } else { "" }}${if x.ci_failed { ", checks failed" } else { "" }}"
     let box = appkit.MapIsle {
         key: "${x.id}", x: p.x, y: p.y, w: p.w, h: p.high, hue: x.hue, name: x.name.clone(), about: x.project.clone(), note: move note
-        symbol: move symbol, tint: status_tint(x.status), word: if fixed { "" } else { move word }, dashed: making
+        symbol: move symbol, tint: if unchecked { .Bad } else { status_tint(x.status) }, word: if fixed { "" } else { move word }, dashed: making
         doing: if making { "Creating" } else { "" }, step: x.doing.clone(), progress: x.progress.clone(), spoken: move spoken, faded: faded
     }
     if fixed && x.fix is .Some(n) {

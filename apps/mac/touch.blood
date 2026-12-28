@@ -153,6 +153,7 @@ fn island_panel(x: Isle, can_link: bool) -> appkit.MapPanel {
     let open = (x.parts.any { p => p.kind == "app" && (p.status == "ready" || p.status == "unhealthy") })
     if open { buttons.push(appkit.Button { id: PANEL_OPEN, title: "Open App" }) }
     buttons.push(appkit.Button { id: PANEL_LOGS, title: "Logs", label: "Logs of ${x.name}" })
+    buttons.push(appkit.Button { id: PANEL_CHECKS, title: "Run Checks", label: "Run checks on ${x.name}", enabled: x.can_check })
     if (x.parts.any { p => p.kind == "app" }) { buttons.push(appkit.Button { id: PANEL_CONNECT, title: "Connect…", enabled: can_link }) }
     buttons.push(appkit.Button { id: PANEL_CLOSE, title: "Close" })
     appkit.MapPanel { title: x.name.clone(), about: "${x.project} · ${status_words(x)}", text: std.text.join(lines, "\n"), buttons: move buttons }

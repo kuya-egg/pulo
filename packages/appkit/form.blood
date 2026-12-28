@@ -144,6 +144,11 @@ pub struct Step {
     after: bool = false,
     first: bool = false,
     last: bool = false,
+    /// The id of a button at the end that shows the step's log, 0 for none. A click anywhere on
+    /// the step presses it.
+    open: i64 = 0,
+    /// Which step it is where names repeat on a page, "" for the name.
+    key: str = "",
 }
 
 @derive(Copy, Eq) pub enum Mark { Waiting, Running, Done, Failed }
@@ -363,7 +368,7 @@ fn move_change(row: Obj, item: FormItem, was: Obj, now: Obj, settled: bool, mut 
             pulse(Cocoa.at(parts, 0))
         }
         .Step(step) => {
-            let (key, state) = ("step ${step.name}", mark_word(step.mark))
+            let (key, state) = ("step ${if step.key.is_empty() { step.name.clone() } else { step.key.clone() }}", mark_word(step.mark))
             Cocoa.put(now, ns(state), ns(key))
             let before = entry(was, key)
             if finished && step.after { fill_down(Cocoa.at(parts, 7), 0.125) }
@@ -415,7 +420,7 @@ fn shape_of(item: FormItem) -> str needs { Raw } {
             for b in buttons { s.push(style_of(b)) }
             s
         }
-        .Step(_) => "s",
+        .Step(x) => if x.open == 0 { "s" } else { "sl" },
         .Cells(x) => {
             let s = if x.symbol == BUSY { "c*" } else { "c!" }
             for c in x.cells { s.push("/${c.width.to_i64()} ${!c.detail.is_empty()} ${c.mono} ${c.line} ${c.right} ${c.fill} ${c.head}") }
@@ -477,7 +482,7 @@ fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
             field
         }
         .Pair { mono, buttons, .. } => pair_row(me, parts, mono, buttons),
-        .Step(_) => step_row(parts),
+        .Step(x) => if x.open == 0 { step_row(me, parts, false) } else { hovered(step_row(me, parts, true)) },
         .Row(line) => hovered(line_row(me, parts, line)),
         .Cells(x) => hovered(cells_row(me, parts, x)),
         .Meter(_) => meter_row(me, parts),
@@ -527,17 +532,22 @@ fn card(me: Obj, parts: Obj, rows: Vec<FormItem>) -> Obj needs { Raw } {
     pin(Cocoa.trailing(list), Cocoa.trailing(back), -1.0)
     pin(Cocoa.top(list), Cocoa.top(back), 1.0)
     pin(Cocoa.bottom(list), Cocoa.bottom(back), -1.0)
-    let steps = !rows.is_empty() && rows[0] is .Step(_)
     // A run of steps is one thing, joined by its own line.
-    if steps { Cocoa.set_insets(list, objc.CgRect.new(8.0, 0.0, 8.0, 0.0)) }
-    for i in 0..rows.len() {
-        if i > 0 && !steps {
+    let n = rows.len()
+    if n > 0 {
+        let top = if rows[0] is .Step(_) { 8.0 } else { 0.0 }
+        let bottom = if rows[n - 1] is .Step(_) { 8.0 } else { 0.0 }
+        Cocoa.set_insets(list, objc.CgRect.new(top, 0.0, bottom, 0.0))
+    }
+    for i in 0..n {
+        let step = rows[i] is .Step(_)
+        if i > 0 && !(step && rows[i - 1] is .Step(_)) {
             let line = hairline(false)
             Cocoa.add_arranged(list, line)
             pin(Cocoa.width(line), Cocoa.width(list), 0.0)
         }
         let row = build(me, rows[i])
-        if !steps {
+        if !step {
             // A row that lights under the pointer keeps its words in a stack inside.
             Cocoa.set_insets(hung(row, c"inner") ?? row, objc.CgRect.new(6.0, 16.0, 6.0, 10.0))
             let high = Cocoa.at_least_fixed(Cocoa.height(row), 43.0)
@@ -588,7 +598,10 @@ fn update(me: Obj, row: Obj, item: FormItem) needs { Raw } {
             Cocoa.set_accessibility(Cocoa.at(parts, 1), ns("$name: $value"))
             for i in 0..buttons.len() { dress_button(Cocoa.at(parts, 2 + i), buttons[i], name) }
         }
-        .Step(step) => fill_step(parts, step),
+        .Step(step) => {
+            fill_step(parts, step)
+            if step.open != 0 { opens(row, step.open) }
+        }
         .Row(line) => {
             fill_line(parts, line)
             opens(row, line.opens)
@@ -675,7 +688,7 @@ fn sign(mut s: std.bytes.Bytes, items: [FormItem]) {
             }
             .Step(x) => {
                 let mark: u64 = match x.mark { .Waiting => 0, .Running => 1, .Done => 2, .Failed => 3 }
-                add(mut s, "s $mark ${x.first} ${x.last} ${x.after}"); add(mut s, x.name); add(mut s, x.detail); add(mut s, x.took)
+                add(mut s, "s $mark ${x.first} ${x.last} ${x.after} ${x.open}"); add(mut s, x.name); add(mut s, x.detail); add(mut s, x.took)
             }
             .Row(line) => { add(mut s, "r"); sign_line(mut s, line) }
             .Cells(x) => {
@@ -749,7 +762,7 @@ const STEP: f64 = 36.0
 
 /// A mark in a column of its own with the line above and below it, the step's name, and how long it
 /// took at the other end. Parts: above, below, mark, arc, name, detail, time.
-fn step_row(parts: Obj) -> Obj needs { Raw } {
+fn step_row(me: Obj, parts: Obj, open: bool) -> Obj needs { Raw } {
     let row = plain_view()
     let above = hairline(true)
     let below = hairline(true)
@@ -786,8 +799,16 @@ fn step_row(parts: Obj) -> Obj needs { Raw } {
     pin(Cocoa.leading(texts), Cocoa.leading(row), 44.0)
     pin(Cocoa.top(texts), Cocoa.top(row), 10.0)
     pin(Cocoa.bottom(row), Cocoa.bottom(texts), 10.0)
-    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(texts), Cocoa.leading(took), -12.0), true)
-    let wide = Cocoa.equal(Cocoa.trailing(texts), Cocoa.leading(took), -12.0)
+    let log: Option<Obj> = if open { .Some(new_button(me, "ghost")) } else { .None }
+    let after = if log is .Some(b) {
+        manual(b)
+        Cocoa.add_subview(row, b)
+        pin(Cocoa.trailing(b), Cocoa.leading(took), -12.0)
+        pin(Cocoa.center_y(b), Cocoa.top(row), STEP / 2.0)
+        b
+    } else { took }
+    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(texts), Cocoa.leading(after), -12.0), true)
+    let wide = Cocoa.equal(Cocoa.trailing(texts), Cocoa.leading(after), -12.0)
     Cocoa.set_priority(wide, 700.0)
     Cocoa.set_active(wide, true)
     pin(Cocoa.trailing(took), Cocoa.trailing(row), -16.0)
@@ -795,6 +816,7 @@ fn step_row(parts: Obj) -> Obj needs { Raw } {
     Cocoa.set_resistance(took, 1000.0, 0)
     Cocoa.set_hugging(took, 750.0, 0)
     for v in [above, below, mark, wheel, name, detail, took, done_above, done_below] { Cocoa.push(parts, v) }
+    if log is .Some(b) { Cocoa.push(parts, b) }
     row
 }
 
@@ -880,6 +902,7 @@ fn fill_step(parts: Obj, step: Step) needs { Raw } {
     Cocoa.set_text_color(title, solid(if step.mark == .Waiting { SECONDARY } else { TEXT }))
     show_text(Cocoa.at(parts, 5), step.detail)
     show_text(Cocoa.at(parts, 6), step.took)
+    if step.open != 0 { dress_button(Cocoa.at(parts, 9), Button { id: step.open, title: "Log" }, step.name) }
 }
 
 /// The small square of a row's colour, first in the row.
