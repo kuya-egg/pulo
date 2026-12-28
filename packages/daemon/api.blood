@@ -111,17 +111,17 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         4 => {
             let p = project(home, number(req, 0))?
             let deadline = now_ms() + GIT_MS
-            let out: Vec<WorkspaceShown> = []
-            for w in workspaces(home)? { if w.project == p.id { out.push(view(home, w, deadline, false)?) } }
-            return http.Response.json(200, WorkspaceList { workspaces: move out })
+            let out: Vec<IslandShown> = []
+            for w in islands(home)? { if w.project == p.id { out.push(view(home, w, deadline, false)?) } }
+            return http.Response.json(200, IslandList { workspaces: move out })
         }
         19 => {
             let shown: Vec<ProjectShown> = []
             for p in projects(home)? { shown.push(project_shown(p)) }
             let deadline = now_ms() + GIT_MS
-            let out: Vec<WorkspaceShown> = []
+            let out: Vec<IslandShown> = []
             // Counting changes may not get to all of them in time, so each look starts further on.
-            let all = workspaces(home)?
+            let all = islands(home)?
             let first = if all.is_empty() { 0 } else { (now_ms() / 1000).to_u64() % all.len() }
             for i in 0..all.len() { out.push(view(home, all[(first + i) % all.len()], deadline, true)?) }
             return http.Response.json(200, Overview { projects: move shown, workspaces: move out })
@@ -130,24 +130,24 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         21 => { return http.Response.json(200, stats(home)?) }
         22 => { return http.Response.json(200, settings_shown(home, .None)?) }
         23 => { return http.Response.json(200, change_settings(home, body<SettingsBody>(req, "{\"memory_mb\": 8192}")?)?) }
-        5 => { return create_workspace(home, lib, project(home, number(req, 0))?, body<CreateBody>(req, "{\"name\": \"agent-1\"}")?)? }
+        5 => { return create_island(home, lib, project(home, number(req, 0))?, body<CreateBody>(req, "{\"name\": \"agent-1\"}")?)? }
         15 => {
             let id = number(req, 0)
-            let .Some(o) = find_op(home, id)? else { fail oops(404, "not_found", "There is no operation number $id.", "Look at the workspace for its latest one.") }
+            let .Some(o) = find_op(home, id)? else { fail oops(404, "not_found", "There is no operation number $id.", "Look at the island for its latest one.") }
             return http.Response.json(200, operation_shown(o))
         }
         _ => {}
     }
-    let w = workspace(home, number(req, 0))?
+    let w = island(home, number(req, 0))?
     match req.route_id {
         6 => { return http.Response.json(200, view(home, w, now_ms() + GIT_MS, false)?) }
         7 => {
             let p = project(home, w.project)?
-            return http.Response.json(200, EnvShown { env: workspace_env(home, p, w, load_manifest(p.root)?)? })
+            return http.Response.json(200, EnvShown { env: island_env(home, p, w, load_manifest(p.root)?)? })
         }
         // Looked at now, however long git takes: for the question before removing.
         16 => { return http.Response.json(200, Changes { changes: at_risk(home, project(home, w.project)?, w)? }) }
-        8 => { return start_workspace(home, lib, w, body<StartBody>(req, "{\"by_agent\": false}")?.by_agent)? }
+        8 => { return start_island(home, lib, w, body<StartBody>(req, "{\"by_agent\": false}")?.by_agent)? }
         25 => { return connect_link(home, lib, w, body<LinkBody>(req, "{\"to\": 2, \"app\": \"api\", \"name\": \"API_URL\"}")?)? }
         26 => { return apply_link(home, lib, w, .Remove { name: (req.param(1) ?? "").clone() })? }
         9 => {
@@ -198,7 +198,7 @@ fn open_project(home: str, b: OpenBody) -> http.Response
     needs { std.sys.Env, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
     if !b.dir.starts_with("/") { fail bad_body("{\"dir\": \"/full/path\"}") }
     let .Some(dir) = resolved(b.dir) else { fail oops(422, "not_found", "The folder ${b.dir} doesn't exist.", "Give the full path of a folder.") }
-    for w in workspaces(home)? {
+    for w in islands(home)? {
         if is_inside(dir, w.path) { return http.Response.json(200, Opened { project: project_shown(project(home, w.project)?), workspace: w.name.clone() }) }
     }
     let root = repo_root(dir)?
@@ -242,19 +242,19 @@ fn operation(home: str, lib: str, w: Ws, kind: str, arg: bool) -> http.Response
     accepted(home, id)?
 }
 
-/// Starts an operation that runs the workspace's VM, if there is room for it. Only then does a link's
+/// Starts an operation that runs the island's VM, if there is room for it. Only then does a link's
 /// own restart give way: a refusal must not leave the apps half stopped.
 fn take_room(home: str, w: Ws, m: manifest.Manifest, kind: str, arg: bool, steps: Vec<Step>) -> i64
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let lock = lock_room(home)?
     defer lock.release()
-    let mb = workspace_mb(home, w, m)
+    let mb = island_mb(home, w, m)
     require_room(home, w.id, w.project, w.name, mb)?
     give_way(home, w)?
     add_op(home, w.id, kind, arg, steps, mb)?
 }
 
-fn start_workspace(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
+fn start_island(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let p = project(home, w.project)?
     require_idle(home, w)?
@@ -308,10 +308,10 @@ fn restart_one(home: str, lib: str, w: Ws, name: str) -> http.Response
     accepted(home, id)?
 }
 
-fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Response
+fn create_island(home: str, lib: str, p: Project, b: CreateBody) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
-    if !is_name(b.name) { fail oops(422, "invalid_name", "\"${b.name}\" can't be a workspace name.", "Use up to 31 lower-case letters, digits and dashes, starting with a letter.") }
-    if (workspaces(home)?.any { w => w.project == p.id && w.name == b.name }) {
+    if !is_name(b.name) { fail oops(422, "invalid_name", "\"${b.name}\" can't be an island name.", "Use up to 31 lower-case letters, digits and dashes, starting with a letter.") }
+    if (islands(home)?.any { w => w.project == p.id && w.name == b.name }) {
         fail oops(409, "name_taken", "${b.name} already exists.", "Pick another name, or remove it with 'pulo rm ${b.name}'.")
     }
     let m = load_manifest(p.root)?
@@ -338,10 +338,10 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
     let steps = std.json.encode(fresh_steps("create"))
     // One a person makes runs until an agent has come and gone; one an agent makes already has its agent.
     let idle_since = if b.by_agent { now_ms() } else { 0 }
-    // Both or neither: a workspace always has the operation that is creating it.
+    // Both or neither: an island always has the operation that is creating it.
     let op = db.transaction_immediate { tx =>
         let a = tx.query("SELECT coalesce(max(id), 0) FROM workspaces")?
-        // Numbers are never used again: old operations still name the workspaces they removed.
+        // Numbers are never used again: old operations still name the islands they removed.
         let o = tx.query("SELECT coalesce(max(workspace), 0), coalesce(max(id), 0) FROM operations")?
         let id = std.num.max(int_at(a, 0, 0), int_at(o, 0, 0)) + 1
         let op = int_at(o, 0, 1) + 1
@@ -360,7 +360,7 @@ fn create_workspace(home: str, lib: str, p: Project, b: CreateBody) -> http.Resp
 fn free_port(home: str) -> i64 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let first = std.num.parse_i64(std.sys.Env.var("PULO_FIRST_PORT") ?? "41000") ?? 41000
     let taken: Vec<i64> = []
-    for w in workspaces(home)? {
+    for w in islands(home)? {
         if (try boxes.spec(home, box_id(w.id))) is .Ok(spec) {
             for s in spec.services { for p in s.ports { taken.push(p.host.to_i64()) } }
             for p in spec.reserved { taken.push(p.to_i64()) }
@@ -376,7 +376,7 @@ fn free_port(home: str) -> i64 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
     fail step_failed("No port is free from $first to ${first + PORTS - 1}.", "Stop some programs ('pulo ports'), then try again.")
 }
 
-/// Keeps a port for something an agent runs itself. It is free again once the workspace is stopped.
+/// Keeps a port for something an agent runs itself. It is free again once the island is stopped.
 fn give_port(home: str, w: Ws) -> http.Response needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Oops } {
     if latest_op(home, w.id)? is .Some(o) && o.status == "running" && (o.kind == "stop" || o.kind == "destroy") { fail busy_with(home, w.id)? }
     let port = free_port(home)?
@@ -392,7 +392,7 @@ fn run_program(home: str, w: Ws, b: RunBody) -> http.Response
     require_worktree(p, w)?
     let m = load_manifest(p.root)?
     require_trust(p, m)?
-    let shared = workspace_env(home, p, w, m)?
+    let shared = island_env(home, p, w, m)?
     let port = free_port(home)?
     make_dirs(log_dir(home, w.id))?
     let env = layered([base_env(), move shared, ["PORT=$port"]])

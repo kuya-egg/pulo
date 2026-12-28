@@ -1,4 +1,4 @@
-/// Seed disks: a project's services with their data in place, built once and copied for each workspace.
+/// Seed disks: a project's services with their data in place, built once and copied for each island.
 namespace daemon
 
 fn engine_failed(why: str) -> Oops { oops(500, "engine_failed", why, "See 'pulo logs' for the service, fix it, then try again.") }
@@ -85,10 +85,10 @@ fn tidy_seeds(home: str, project: i64) needs { std.sys.Clock, boxes.Sys, engine.
     drop_unused(home, project)?
 }
 
-/// Deletes seeds no workspace uses, except the newest. Only while holding the seed lock.
+/// Deletes seeds no island uses, except the newest. Only while holding the seed lock.
 fn drop_unused(home: str, project: i64) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
     let used: Vec<str> = []
-    for w in workspaces(home)? { if w.project == project && !w.seed_key.is_empty() { used.push("${w.seed_key}.disk") } }
+    for w in islands(home)? { if w.project == project && !w.seed_key.is_empty() { used.push("${w.seed_key}.disk") } }
     let dir = seed_dir(home, project)
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
     let newest = ""
@@ -110,7 +110,7 @@ fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key:
     let id = seed_box(p.id)
     remove_box(home, id)?
     let secrets = secrets_of(home, p.name, manifest.secrets(m))?
-    // The same images the workspace got, even if a tag has moved since.
+    // The same images the island got, even if a tag has moved since.
     let digests: Vec<str> = []
     for s in box_spec(home, box_id(w.id))?.services { digests.push(s.digest.clone()) }
     let wants = wants_of(m, secrets)?

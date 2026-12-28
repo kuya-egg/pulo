@@ -140,7 +140,7 @@ fn link_op(home: str, w: Ws, change: Change) -> i64 needs { std.sys.Clock, std.s
 fn check_links(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let rows = query(home, "SELECT workspace FROM links UNION SELECT workspace FROM unlinked", [])?
     for i in 0..rows.len() {
-        let .Some(w) = find_workspace(home, int_at(rows, i, 0))? else { continue }
+        let .Some(w) = find_island(home, int_at(rows, i, 0))? else { continue }
         if w.state != "ready" { continue }
         // Looked at before the transaction, so that a busy island isn't written to many times a second.
         if latest_op(home, w.id)? is .Some(o) && o.status == "running" { continue }
@@ -186,7 +186,7 @@ fn app_names(home: str, other: Ws) -> Vec<str> needs { std.sys.Clock, std.sys.Fs
 fn connect_link(home: str, lib: str, w: Ws, b: LinkBody) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     if b.to == w.id { fail oops(422, "invalid_request", "An island can't link to itself.", "Apps of one island find each other through pulo.yaml, as $${apps.api.url}.") }
-    let .Some(other) = find_workspace(home, b.to)? else { fail oops(404, "not_found", "There is no island number ${b.to}.", "It may have been removed.") }
+    let .Some(other) = find_island(home, b.to)? else { fail oops(404, "not_found", "There is no island number ${b.to}.", "It may have been removed.") }
     if latest_op(home, other.id)? is .Some(o) && o.status == "running" && o.kind == "destroy" { fail busy_with(home, other.id)? }
     let names = app_names(home, other)?
     let app = b.app.clone()

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""The daemon on real Git repos: every workspace operation, and the daemon and its workers killed in
+"""The daemon on real Git repos: every island operation, and the daemon and its workers killed in
 the middle of them. Boxes are the real ones, with a small Python program in the place of each VM.
 
 test.py [CASE...]   runs all cases at once, or only those named. Stops itself after 90 seconds.
-test.py vm          two workspaces with real VMs: run tools/build.sh first. Needs psql.
+test.py vm          two islands with real VMs: run tools/build.sh first. Needs psql.
 test.py vm_links    two projects with real VMs, one linked to the other: run tools/build.sh first.
 
 DAEMON=path skips the build. Needs the images in ~/.cache/pulo/test-images (tests/pulo.py gets
@@ -33,7 +33,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         with open(box + '/disk', 'ab') as f: f.write(self.rfile.read(int(self.headers['Content-Length'])) + b'\\n')
         self.answer(b'')
-# A service told to FAIL does so in workspaces' boxes only, so the seed is still made.
+# A service told to FAIL does so in islands' boxes only, so the seed is still made.
 if os.path.basename(box).startswith('w.') and any('FAIL=1' in s['env'] for s in spec['services']): sys.exit(1)
 for s in spec['services']:
     open(box + '/logs/' + s['name'] + '.log', 'a').write('started\\n')
@@ -274,7 +274,7 @@ class Pulo:
         return p
 
     def another(self, name, manifest):
-        """A second project of the same daemon. Returns where its workspaces are, and its folder."""
+        """A second project of the same daemon. Returns where its islands are, and its folder."""
         repo = f"{self.base}/{name}"
         os.makedirs(repo)
         sh("git", "init", "-q", "-b", "main", cwd=repo)
@@ -294,7 +294,7 @@ class Pulo:
         return self.done(self.ok("POST", f"/v1/workspaces/{ws}/links", dict(to=to, **more)))
 
     def quiet(self, ws):
-        """The workspace once nothing runs there, a link's own restart included."""
+        """The island once nothing runs there, a link's own restart included."""
         def idle():
             w = self.show(ws)
             return w if w["status"] == "ready" else None
@@ -565,7 +565,7 @@ def case_agents():
     # Made by an agent that went before it ever connected.
     lost = p.ok("POST", f"{p.p}/workspaces", {"name": "lost", "by_agent": True})
     p.done(lost)
-    until("a lost agent's workspace stops", lambda: p.show(lost["workspace"])["status"] == "stopped")
+    until("a lost agent's island stops", lambda: p.show(lost["workspace"])["status"] == "stopped")
     p.act(lost["workspace"], "start", {"by_agent": True})
     s = p.show(lost["workspace"])
     assert not s["kept"] and s["by_agent"] and not p.show(w["id"])["by_agent"]
@@ -637,7 +637,7 @@ def case_restart_one():
     assert o["status"] == "failed" and "no longer" in o["error"]["message"] and pids("web") == running, o
     write(f"{p.repo}/pulo.yaml", MANIFEST)
     p.open()
-    # Records from before agents could make workspaces are brought up to date.
+    # Records from before agents could make islands are brought up to date.
     p.kill_daemon()
     p.sql("DROP TABLE made_by_agents; DROP TABLE ports")
     p.start()
@@ -688,7 +688,7 @@ def case_restart():
     assert all(d.wait(5) == 1 for d in started if d is not winner) and winner.poll() is None
     winner.terminate()
     assert winner.wait(5) == 0
-    assert listens(w["apps"][0]["port"]), "workspaces keep running"
+    assert listens(w["apps"][0]["port"]), "islands keep running"
     p.start()
     s = p.show(w["id"])
     assert s["status"] == "ready" and s["programs"][0]["id"] == run["id"] and s["programs"][0]["status"] == "running", s
@@ -715,7 +715,7 @@ def case_work_is_safe():
 
     # A copied file someone edited is their work, though git ignores it.
     write(f"{p.repo}/.env.local", "KEY=root changed later\n")
-    assert p.ok("GET", f"{base}/changes")["changes"] == [], "a change in the main checkout isn't the workspace's"
+    assert p.ok("GET", f"{base}/changes")["changes"] == [], "a change in the main checkout isn't the island's"
     write(f"{path}/.env.local", "KEY=mine\n")
     assert p.ok("GET", f"{base}/changes")["changes"] == [".env.local"]
     # Git has 60 ms to answer in; on a busy Mac the count comes a look later.
@@ -964,7 +964,7 @@ def reserved(p):
 
 
 def fake_box(p, name, mb):
-    """A running VM that no workspace owns: a `pulo box`, or a seed being built."""
+    """A running VM that no island owns: a `pulo box`, or a seed being built."""
     box = f"{p.home}/boxes/{name}"
     os.makedirs(f"{box}/logs")
     write(f"{box}/disk", "")
@@ -1444,7 +1444,7 @@ def psql(w, statement):
 
 
 def case_vm():
-    """Two workspaces with Postgres in real VMs: one wrecks its data and gets it back."""
+    """Two islands with Postgres in real VMs: one wrecks its data and gets it back."""
     lib = f"{ROOT}/dist/lib"
     assert os.path.exists(f"{lib}/init.cpio"), "run tools/build.sh first"
     # About 100 MB of rows.

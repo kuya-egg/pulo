@@ -1,4 +1,4 @@
-/// What each tool does: find the daemon and the workspace, ask, and say the same facts twice, as
+/// What each tool does: find the daemon and the island, ask, and say the same facts twice, as
 /// structured content and as a few lines.
 namespace pulo
 
@@ -7,9 +7,9 @@ struct Waiting {
     call: mcp.CallId
     socket: str
     op: client.Operation
-    workspace: i64
+    island: i64
     name: str
-    /// What the answer to `create` says when this session got an existing workspace back.
+    /// What the answer to `create` says when this session got an existing island back.
     joined: bool
     tool: str
     deadline: u64
@@ -21,15 +21,15 @@ struct Waiting {
 @derive(std.Json) struct AgentNewOrder { name: str, from: str, reuse_branch: bool, by_agent: bool }
 @derive(Copy, std.Json) struct Reserved { port: i64 }
 
-@derive(std.Json) struct ErrorShown { error: client.Problem, workspace: str }
-@derive(std.Json) struct InfoShown { workspace: client.Workspace, env: Vec<str> }
+@derive(std.Json) struct ErrorShown { error: client.Problem, island: str }
+@derive(std.Json) struct InfoShown { island: client.Workspace, env: Vec<str> }
 @derive(std.Json) struct Listed { name: str, status: str, urls: Vec<str>, agents: i64 }
-@derive(std.Json) struct ListShown { workspaces: Vec<Listed> }
+@derive(std.Json) struct ListShown { islands: Vec<Listed> }
 /// `done` is false when the operation goes on after the answer.
-@derive(std.Json) struct OperationShown { workspace: client.Workspace, done: bool, joined: bool, steps: Vec<client.Step> }
-@derive(std.Json) struct PortShown { workspace: str, port: i64 }
-@derive(std.Json) struct LogsShown { workspace: str, name: str, lines: Vec<str> }
-@derive(std.Json) struct ProgramShown { workspace: str, program: client.Program }
+@derive(std.Json) struct OperationShown { island: client.Workspace, done: bool, joined: bool, steps: Vec<client.Step> }
+@derive(std.Json) struct PortShown { island: str, port: i64 }
+@derive(std.Json) struct LogsShown { island: str, name: str, lines: Vec<str> }
+@derive(std.Json) struct ProgramShown { island: str, program: client.Program }
 
 /// The same facts twice: structured, and as lines a person could read.
 fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { client.Trouble } {
@@ -37,10 +37,10 @@ fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { clie
     mcp.Tool.Result { content: [.Text(move text)], structured: .Some(move structured) }
 }
 
-fn failure(move problem: client.Problem, workspace: str) -> mcp.Tool.Result {
+fn failure(move problem: client.Problem, island: str) -> mcp.Tool.Result {
     let text = client.clean(client.explain(problem), true)
-    if workspace != "" { text = "$workspace: $text" }
-    let shown = ErrorShown { error: move problem, workspace: workspace.clone() }
+    if island != "" { text = "$island: $text" }
+    let shown = ErrorShown { error: move problem, island: island.clone() }
     match try mcp.JsonObject.from_typed<ErrorShown>(shown) {
         .Ok(structured) => mcp.Tool.Result { content: [.Text(move text)], structured: .Some(structured.clone()), status: .Error }
         .Err(_) => mcp.Tool.Result.error(move text)
@@ -93,9 +93,9 @@ fn find_place(mut s: Server, socket: str) -> (i64, str)
     let project = opened.project.id
     let pinned = opened.workspace.clone()
     let id: i64 = 0
-    // We are in a workspace's folder: the agent is there from now on.
+    // We are in an island's folder: the agent is there from now on.
     if pinned != "" {
-        for w in list_workspaces(socket, project)? {
+        for w in list_islands(socket, project)? {
             if w.name == pinned { id = w.id; hold(mut s, w.id, w.name)? }
         }
     }
@@ -104,11 +104,11 @@ fn find_place(mut s: Server, socket: str) -> (i64, str)
     (project, move pinned)
 }
 
-fn list_workspaces(socket: str, project: i64) -> Vec<client.Workspace> needs { std.os.Libc } fails { client.Trouble } {
+fn list_islands(socket: str, project: i64) -> Vec<client.Workspace> needs { std.os.Libc } fails { client.Trouble } {
     client.decode<client.WorkspaceList>(client.call(socket, "GET", "/v1/projects/$project/workspaces", "")?)?.workspaces.clone()
 }
 
-fn get_workspace(socket: str, id: i64) -> client.Workspace needs { std.os.Libc } fails { client.Trouble } {
+fn get_island(socket: str, id: i64) -> client.Workspace needs { std.os.Libc } fails { client.Trouble } {
     client.decode<client.Workspace>(client.call(socket, "GET", "/v1/workspaces/$id", "")?)?
 }
 
@@ -117,7 +117,7 @@ fn held_at(s: Server, id: i64) -> Option<u64> {
     .None
 }
 
-/// Takes up presence in a workspace, at once.
+/// Takes up presence in an island, at once.
 fn hold(mut s: Server, id: i64, name: str) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     if held_at(s, id) is .Some(_) { return }
     let presence = new_presence(id, name, "${client.pulo_home()?}/agents.sock")
@@ -125,7 +125,7 @@ fn hold(mut s: Server, id: i64, name: str) needs { std.os.Libc, std.sys.Env, std
     s.held.push(move presence)
 }
 
-/// Lets go of workspaces that a person has removed.
+/// Lets go of islands that a person has removed.
 fn forget_removed(mut s: Server, list: Vec<client.Workspace>) needs { std.os.Libc } {
     for i in 0..s.held.len() {
         let id = s.held[i].id
@@ -140,12 +140,12 @@ fn held_names(s: Server) -> str {
     std.text.join(names, ", ")
 }
 
-/// The workspace a tool acts on: the one we are inside, or one this session made or joined. An
-/// agent never acts on another agent's workspace.
+/// The island a tool acts on: the one we are inside, or one this session made or joined. An
+/// agent never acts on another agent's island.
 fn target(mut s: Server, socket: str, wanted: str) -> client.Workspace
     needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     let (project, pinned) = find_place(mut s, socket)?
-    let list = list_workspaces(socket, project)?
+    let list = list_islands(socket, project)?
     forget_removed(mut s, list)
     if pinned != "" {
         if wanted != "" && wanted != pinned {
@@ -154,19 +154,19 @@ fn target(mut s: Server, socket: str, wanted: str) -> client.Workspace
         for w in list {
             if s.place is .Some(p) && w.id == p.pinned_id { hold(mut s, w.id, w.name)?; return w.clone() }
         }
-        fail client.trouble("The workspace $pinned has been removed. Ask the person what to do; its branch is kept.")
+        fail client.trouble("The island $pinned has been removed. Ask the person what to do; its branch is kept.")
     }
     if s.held.is_empty() {
-        fail client.trouble("You have no workspace yet. Call workspace_create with a name; after a restart, use your old name to get it back.")
+        fail client.trouble("You have no island yet. Call island_create with a name; after a restart, use your old name to get it back.")
     }
     if wanted == "" && s.held.len() > 1 {
-        fail client.Trouble { code: 2, why: "You have several workspaces: ${held_names(s)}. Say which with `workspace`." }
+        fail client.Trouble { code: 2, why: "You have several islands: ${held_names(s)}. Say which with `island`." }
     }
     for p in s.held {
         if wanted != "" && p.name != wanted { continue }
         for w in list { if w.id == p.id { return w.clone() } }
     }
-    fail client.trouble("${client.clean(wanted, false)} isn't a workspace of this session, and you only act on your own: ${held_names(s)}. Call workspace_create for another one.")
+    fail client.trouble("${client.clean(wanted, false)} isn't an island of this session, and you only act on your own: ${held_names(s)}. Call island_create for another one.")
 }
 
 fn urls(w: client.Workspace) -> Vec<str> {
@@ -183,7 +183,7 @@ fn summary(w: client.Workspace) -> str {
     for p in w.programs { out.push("\nrun-${p.id}: ${client.clean(p.command, false)}, port ${p.port}, ${client.clean(p.status, false)}") }
     for l in w.links { out.push("\nlink ${client.clean(l.name, false)}: ${client.clean(link_text(l), false)}") }
     if w.error != "" { out.push("\nerror: ${client.clean(w.error, false)}") }
-    if w.status == "stopped" || w.status == "failed" { out.push("\nIt isn't running. Start it with workspace_start.") }
+    if w.status == "stopped" || w.status == "failed" { out.push("\nIt isn't running. Start it with island_start.") }
     out
 }
 
@@ -197,7 +197,7 @@ fn info(socket: str, w: client.Workspace) -> mcp.Tool.Result needs { std.os.Libc
     }
     if !env.is_empty() { text.push("\nenvironment:") }
     for line in env { text.push("\n  ${client.clean(line, false)}") }
-    answer<InfoShown>(InfoShown { workspace: w.clone(), env: move env }, move text)?
+    answer<InfoShown>(InfoShown { island: w.clone(), env: move env }, move text)?
 }
 
 fn list_shown(list: Vec<client.Workspace>) -> mcp.Tool.Result fails { client.Trouble } {
@@ -210,15 +210,15 @@ fn list_shown(list: Vec<client.Workspace>) -> mcp.Tool.Result fails { client.Tro
         text.push("\n")
         shown.push(Listed { name: w.name.clone(), status: w.status.clone(), urls: move found, agents: w.agents })
     }
-    if shown.is_empty() { text = "No workspaces. Make one with workspace_create." }
-    answer<ListShown>(ListShown { workspaces: move shown }, move text)?
+    if shown.is_empty() { text = "No islands. Make one with island_create." }
+    answer<ListShown>(ListShown { islands: move shown }, move text)?
 }
 
 fn ports_shown(socket: str) -> mcp.Tool.Result needs { std.os.Libc } fails { client.Trouble } {
     let list = client.decode<client.PortList>(client.call(socket, "GET", "/v1/ports", "")?)?
     let text = if list.ports.is_empty() { "Nothing is listening." } else { "${list.ports.len()} listening port(s):" }
     for p in list.ports {
-        let owner = if p.workspace == "" { "no workspace" } else { "workspace ${client.clean(p.project, false)}/${client.clean(p.workspace, false)}" }
+        let owner = if p.workspace == "" { "no island" } else { "island ${client.clean(p.project, false)}/${client.clean(p.workspace, false)}" }
         text.push("\n${client.clean(p.address, false)} port ${p.port}: ${client.clean(p.program, false)} (pid ${p.pid}), $owner${if p.managed { ", held by Pulo" } else { "" }}")
     }
     answer<client.PortList>(list, move text)?
@@ -229,7 +229,7 @@ fn wait_for_op(mut s: Server, call_id: mcp.CallId, socket: str, move op: client.
         call: call_id
         socket: socket.clone()
         op: op
-        workspace: w
+        island: w
         name: name.clone()
         joined: joined
         tool: tool.clone()
@@ -237,64 +237,64 @@ fn wait_for_op(mut s: Server, call_id: mcp.CallId, socket: str, move op: client.
     })
 }
 
-/// Sends a request that starts an operation on a workspace and follows it.
+/// Sends a request that starts an operation on an island and follows it.
 fn begin(mut s: Server, call_id: mcp.CallId, socket: str, w: client.Workspace, tool: str, path: str, order: str)
     needs { std.os.Libc } fails { client.Trouble } {
     let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/workspaces/${w.id}/$path", order)?)?
     wait_for_op(mut s, call_id, socket, move op, w.id, w.name, tool, false)
 }
 
-/// The end of a create that needed no operation: the workspace is there to be used.
+/// The end of a create that needed no operation: the island is there to be used.
 fn ready_shown(w: client.Workspace, joined: bool, tool: str, steps: Vec<client.Step>, notes: Vec<str>) -> mcp.Tool.Result fails { client.Trouble } {
     let name = client.clean(w.name, false)
-    let head = if tool == "workspace_create" {
+    let head = if tool == "island_create" {
         if joined { "You have $name back: it already existed with no agent in it." } else { "$name is ready." }
-    } else if tool == "workspace_start" { "$name is started." }
-    else if tool == "workspace_reset" { "The data of $name is back to how it started; the code is untouched." }
+    } else if tool == "island_start" { "$name is started." }
+    else if tool == "island_reset" { "The data of $name is back to how it started; the code is untouched." }
     else if tool == "connect" { "The link of island $name is made." }
     else if tool == "disconnect" { "The link of island $name is removed." }
     else { "Restarted in $name." }
     let text = head.clone()
     for note in notes { text.push("\nnote: ${client.clean(note, false)}") }
     text.push("\n${summary(w)}")
-    if tool == "workspace_create" { text.push("\n${folder_rule(w)}") }
-    answer<OperationShown>(OperationShown { workspace: w.clone(), done: true, joined: joined, steps: steps.clone() }, move text)?
+    if tool == "island_create" { text.push("\n${folder_rule(w)}") }
+    answer<OperationShown>(OperationShown { island: w.clone(), done: true, joined: joined, steps: steps.clone() }, move text)?
 }
 
 fn folder_rule(w: client.Workspace) -> str {
-    "Work only inside ${w.path} from now on, and give that folder to any subagent you hand this workspace to. workspace_info has the connection strings."
+    "Work only inside ${w.path} from now on, and give that folder to any subagent you hand this island to. island_info has the connection strings."
 }
 
-/// Makes a workspace, or gets back one whose agent is gone (a session that restarted).
+/// Makes an island, or gets back one whose agent is gone (a session that restarted).
 fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Option<mcp.Tool.Result>
     needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     let (project, pinned) = find_place(mut s, socket)?
-    if pinned != "" { fail client.trouble("You are already in the workspace $pinned. New workspaces are made from the main checkout.") }
-    let list = list_workspaces(socket, project)?
+    if pinned != "" { fail client.trouble("You are already in the island $pinned. New islands are made from the main checkout.") }
+    let list = list_islands(socket, project)?
     forget_removed(mut s, list)
     for w in list {
         if w.name != a.name { continue }
-        if held_at(s, w.id) is .Some(_) { fail client.trouble("You already have ${a.name}. Use it by passing `workspace` to the other tools.") }
+        if held_at(s, w.id) is .Some(_) { fail client.trouble("You already have ${a.name}. Use it by passing `island` to the other tools.") }
         // One that a person made or started is theirs, whether or not anyone is in it.
         if !w.by_agent || w.kept || w.agents != 0 { continue }
         hold(mut s, w.id, w.name)?
         if w.status == "stopped" || w.status == "failed" {
             let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/workspaces/${w.id}/start", std.json.encode(ByAgent { by_agent: true }))?)?
-            wait_for_op(mut s, call_id, socket, move op, w.id, w.name, "workspace_create", true)
+            wait_for_op(mut s, call_id, socket, move op, w.id, w.name, "island_create", true)
             return .None
         }
         if w.operation is .Some(running) && running.status == "running" {
-            wait_for_op(mut s, call_id, socket, running.clone(), w.id, w.name, "workspace_create", true)
+            wait_for_op(mut s, call_id, socket, running.clone(), w.id, w.name, "island_create", true)
             return .None
         }
-        return .Some(ready_shown(w, true, "workspace_create", [], [])?)
+        return .Some(ready_shown(w, true, "island_create", [], [])?)
     }
     let order = std.json.encode(AgentNewOrder { name: a.name.clone(), from: a.from.clone(), reuse_branch: false, by_agent: true })
     let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/projects/$project/workspaces", order)?)?
     // There from the moment it is accepted, so it can't be taken for abandoned.
     hold(mut s, op.workspace, a.name)?
     let id = op.workspace
-    wait_for_op(mut s, call_id, socket, move op, id, a.name, "workspace_create", false)
+    wait_for_op(mut s, call_id, socket, move op, id, a.name, "island_create", false)
     .None
 }
 
@@ -308,66 +308,66 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let _ = arguments<NoArgs>(request)?
             .Some(ports_shown(socket)?)
         }
-        "workspace_list" => {
+        "island_list" => {
             let _ = arguments<NoArgs>(request)?
             let (project, _) = find_place(mut s, socket)?
-            .Some(list_shown(list_workspaces(socket, project)?)?)
+            .Some(list_shown(list_islands(socket, project)?)?)
         }
-        "workspace_create" => create(mut s, id, socket, arguments<CreateArgs>(request)?)?
-        "workspace_info" => {
-            let a = arguments<WorkspaceArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+        "island_create" => create(mut s, id, socket, arguments<CreateArgs>(request)?)?
+        "island_info" => {
+            let a = arguments<IslandArgs>(request)?
+            let w = target(mut s, socket, a.island)?
             .Some(info(socket, w)?)
         }
-        "workspace_start" => {
-            let a = arguments<WorkspaceArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
-            begin(mut s, id, socket, w, "workspace_start", "start", std.json.encode(ByAgent { by_agent: true }))?
+        "island_start" => {
+            let a = arguments<IslandArgs>(request)?
+            let w = target(mut s, socket, a.island)?
+            begin(mut s, id, socket, w, "island_start", "start", std.json.encode(ByAgent { by_agent: true }))?
             .None
         }
-        "workspace_reset" => {
-            let a = arguments<WorkspaceArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+        "island_reset" => {
+            let a = arguments<IslandArgs>(request)?
+            let w = target(mut s, socket, a.island)?
             // Data only: an agent never resets code.
-            begin(mut s, id, socket, w, "workspace_reset", "reset", std.json.encode(client.ResetOrder { code: false }))?
+            begin(mut s, id, socket, w, "island_reset", "reset", std.json.encode(client.ResetOrder { code: false }))?
             .None
         }
         "restart" => {
             let a = arguments<RestartArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             begin(mut s, id, socket, w, "restart", "restart", std.json.encode(client.RestartOrder { name: a.name.clone() }))?
             .None
         }
         "port_request" => {
-            let a = arguments<WorkspaceArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+            let a = arguments<IslandArgs>(request)?
+            let w = target(mut s, socket, a.island)?
             let got = client.decode<Reserved>(client.call(socket, "POST", "/v1/workspaces/${w.id}/ports", "")?)?
             let text = "Port ${got.port} is kept for ${client.clean(w.name, false)} until it stops."
-            .Some(answer<PortShown>(PortShown { workspace: w.name.clone(), port: got.port }, move text)?)
+            .Some(answer<PortShown>(PortShown { island: w.name.clone(), port: got.port }, move text)?)
         }
         "logs" => {
             let a = arguments<LogsArgs>(request)?
             if a.lines < 1 || a.lines > 500 { fail client.Trouble { code: 2, why: "Bad arguments: `lines` must be from 1 to 500." } }
             // The name goes into the request's path.
             if a.name == "" || !plain_name(a.name) { fail client.Trouble { code: 2, why: "Bad arguments: `name` is an app, a service, setup, seed or run-N." } }
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             let got = client.decode<client.LogLines>(client.call(socket, "GET", "/v1/workspaces/${w.id}/logs/${a.name}?lines=${a.lines}", "")?)?
             let lines: Vec<str> = []
             for line in got.lines { lines.push(client.clean(line, false)) }
             let text = if lines.is_empty() { "(no output yet)" } else { std.text.join(lines, "\n") }
-            .Some(answer<LogsShown>(LogsShown { workspace: w.name.clone(), name: a.name.clone(), lines: move lines }, move text)?)
+            .Some(answer<LogsShown>(LogsShown { island: w.name.clone(), name: a.name.clone(), lines: move lines }, move text)?)
         }
         "run" => {
             let a = arguments<RunArgs>(request)?
             if a.command.trim().is_empty() { fail client.Trouble { code: 2, why: "Bad arguments: `command` must not be empty." } }
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             let p = client.decode<client.Program>(client.call(socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: a.command.clone() }))?)?
             let text = "Started run-${p.id} in ${client.clean(w.name, false)} (pid ${p.pid}) with PORT=${p.port}: ${client.clean(p.command, false)}\nCheck it with logs (name run-${p.id}); end it with stop (id ${p.id})."
-            .Some(answer<ProgramShown>(ProgramShown { workspace: w.name.clone(), program: p.clone() }, move text)?)
+            .Some(answer<ProgramShown>(ProgramShown { island: w.name.clone(), program: p.clone() }, move text)?)
         }
         "connect" => {
             let a = arguments<ConnectArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             let all = client.decode<client.Overview>(client.call(socket, "GET", "/v1/overview", "")?)?
             let other = find_island(all, w.project, a.to)?
             begin(mut s, id, socket, w, "connect", "links", std.json.encode(client.LinkOrder { to: other.id, app: a.app.clone(), name: a.name.clone() }))?
@@ -377,7 +377,7 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let a = arguments<DisconnectArgs>(request)?
             // The name goes into the request's path.
             if !plain_variable(a.name) { fail client.Trouble { code: 2, why: "Bad arguments: `name` is a link's variable, such as API_URL." } }
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             let op = client.decode<client.Operation>(client.call(socket, "DELETE", "/v1/workspaces/${w.id}/links/${a.name}", "")?)?
             wait_for_op(mut s, id, socket, move op, w.id, w.name, "disconnect", false)
             .None
@@ -385,10 +385,10 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
         // The session only passes on names from the catalog, so this is `stop`.
         _ => {
             let a = arguments<StopArgs>(request)?
-            let w = target(mut s, socket, a.workspace)?
+            let w = target(mut s, socket, a.island)?
             let p = client.decode<client.Program>(client.call(socket, "POST", "/v1/workspaces/${w.id}/programs/${a.id}/stop", "")?)?
             let text = "run-${p.id} in ${client.clean(w.name, false)} is ${client.clean(p.status, false)}: ${client.clean(p.command, false)}"
-            .Some(answer<ProgramShown>(ProgramShown { workspace: w.name.clone(), program: p.clone() }, move text)?)
+            .Some(answer<ProgramShown>(ProgramShown { island: w.name.clone(), program: p.clone() }, move text)?)
         }
     }
 }
@@ -436,11 +436,11 @@ fn outcome(s: Server, at: u64) -> mcp.Tool.Result needs { std.os.Libc } fails { 
         }
         return failure(for_agent(move problem, project_root(s)), w.name)
     }
-    let now = get_workspace(w.socket, w.workspace)?
+    let now = get_island(w.socket, w.island)?
     if w.op.status == "done" { return ready_shown(now, w.joined, w.tool, w.op.steps, w.op.notes)? }
-    let text = "Still working on ${client.clean(w.name, false)} (${client.clean(w.op.kind, false)}); it goes on. Call workspace_info to see when it is done.\nSteps so far:${step_text(w.op.steps)}"
-    if w.tool == "workspace_create" { text.push("\nfolder: ${now.path}\n${folder_rule(now)}") }
-    answer<OperationShown>(OperationShown { workspace: move now, done: false, joined: w.joined, steps: w.op.steps.clone() }, move text)?
+    let text = "Still working on ${client.clean(w.name, false)} (${client.clean(w.op.kind, false)}); it goes on. Call island_info to see when it is done.\nSteps so far:${step_text(w.op.steps)}"
+    if w.tool == "island_create" { text.push("\nfolder: ${now.path}\n${folder_rule(now)}") }
+    answer<OperationShown>(OperationShown { island: move now, done: false, joined: w.joined, steps: w.op.steps.clone() }, move text)?
 }
 
 /// Asks how the operation a call waits for is getting on.
@@ -451,7 +451,7 @@ fn refresh(mut s: Server, at: u64) needs { std.os.Libc } fails { client.Trouble 
         client.Unreachable { why } => {
             if s.waiting[at].lost_ns == 0 { s.waiting[at].lost_ns = now }
             if now - s.waiting[at].lost_ns > LOST_NS {
-                fail client.trouble("Lost the daemon while working on ${s.waiting[at].name}: $why. The work may still be going on: check with workspace_info.")
+                fail client.trouble("Lost the daemon while working on ${s.waiting[at].name}: $why. The work may still be going on: check with island_info.")
             }
             return
         }

@@ -141,7 +141,7 @@ fn back_up(wt: str, name: str, branch: str, base: str, scratch: str) needs { std
     add_ignored(wt, base, scratch, env)?
     let tree = git_must(wt, ["write-tree"], env)?.trim().clone()
     let commit: Vec<str> = ["commit-tree", move tree, "-p", "HEAD", "-m", "Pulo backup of $name before reset"]
-    // The agent may have switched branches; keep the workspace's own branch reachable too.
+    // The agent may have switched branches; keep the island's own branch reachable too.
     if commit_of(wt, "refs/heads/$branch")? is .Some(tip) && commit_of(wt, "HEAD")? != .Some(tip.clone()) {
         commit.push("-p")
         commit.push(tip.clone())

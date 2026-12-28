@@ -1,11 +1,11 @@
-/// The connection to `agents.sock` that tells the daemon this agent is still in a workspace. It is
+/// The connection to `agents.sock` that tells the daemon this agent is still in an island. It is
 /// only closed when the daemon closes or refuses it: the process ending is what ends presence.
 namespace pulo
 
 /// How often a lost registration is retried.
 const RETRY_NS: u64 = 1_000_000_000
 
-/// A workspace this session has.
+/// An island this session has.
 struct Presence {
     id: i64
     name: str
@@ -31,7 +31,7 @@ fn drop_presence(mut p: Presence) needs { std.os.Libc } {
     p.registered = false
 }
 
-/// Connects and sends the workspace's number. The answer is read later.
+/// Connects and sends the island's number. The answer is read later.
 fn register(mut p: Presence) needs { std.os.Libc } {
     p.retry_ns = std.perf.now_ns() + RETRY_NS
     let fd = std.os.unix_connect_nonblocking(p.socket) catch { std.os.Errno { .. } => { return } }

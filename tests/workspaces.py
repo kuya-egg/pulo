@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The demo that defines done (docs/spec.md), for real: three workspaces of examples/demo-app, one
+"""The demo that defines done (docs/spec.md), for real: three islands of examples/demo-app, one
 wrecks its database, one command brings it back while the other two serve every request.
 
 Build first: tools/build.sh. Needs git, node, npm and psql, and the network the first time. Uses
@@ -166,7 +166,7 @@ def demo():
     git("add", ".")
     git("commit", "-qm", "The notes app")
     pulo("trust", "--yes")
-    timed("first workspace, seeding the database", lambda: pulo("new", "agent-1"))
+    timed("first island, seeding the database", lambda: pulo("new", "agent-1"))
     errors = []
 
     def new(name):
@@ -183,7 +183,7 @@ def demo():
             t.join()
         assert not errors, errors
 
-    timed("two more workspaces, at once", two_more)
+    timed("two more islands, at once", two_more)
 
     spaces = {n: json.loads(pulo("show", n, "--json")) for n in NAMES}
     ports = {n: w["apps"][0]["port"] for n, w in spaces.items()}
@@ -222,7 +222,7 @@ def demo():
         c.join(timeout=10)
         assert c.failure is None, c.failure
         assert c.count > count, "%s made no requests during the reset" % type(c).__name__
-    assert app_pids() == before, "an app of another workspace was restarted"
+    assert app_pids() == before, "an app of another island was restarted"
     say("agent-1 is back; agent-2 and agent-3 served %s requests without a failure" % ", ".join(str(c.count) for c in clients))
     clients[0].psql.stdin.close()
     clients[0].psql.wait(timeout=5)

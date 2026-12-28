@@ -1,4 +1,4 @@
-/// All of a workspace's logs as one stream, and when each line was written.
+/// All of an island's logs as one stream, and when each line was written.
 namespace daemon
 
 /// The most of one log that is read for one answer.
@@ -24,15 +24,15 @@ const CHECKED: u64 = 32
 /// A log that is being written to: how far its times are noted.
 struct Watched { path: str, inode: u64, end: u64, noted_ms: i64 }
 
-/// The logs of what runs: apps and programs, and the setup and seed of a workspace being made.
+/// The logs of what runs: apps and programs, and the setup and seed of an island being made.
 fn written_logs(home: str, programs: Vec<Proc>, operations: Vec<Op>) -> Vec<str> {
     let out: Vec<str> = []
     for p in programs {
-        if !p.found { out.push("${log_dir(home, p.workspace)}/${if p.app == "" { "run-${p.id}" } else { p.app.clone() }}.log") }
+        if !p.found { out.push("${log_dir(home, p.island)}/${if p.app == "" { "run-${p.id}" } else { p.app.clone() }}.log") }
     }
     for o in operations {
         if o.kind != "create" { continue }
-        for name in ["setup", "seed"] { out.push("${log_dir(home, o.workspace)}/$name.log") }
+        for name in ["setup", "seed"] { out.push("${log_dir(home, o.island)}/$name.log") }
     }
     out
 }
@@ -280,7 +280,7 @@ fn query_value(query: str, name: str) -> Option<str> {
     .None
 }
 
-/// Every log the workspace has, as `(name, path)`: setup, seed, services, apps, then programs.
+/// Every log the island has, as `(name, path)`: setup, seed, services, apps, then programs.
 fn log_sources(home: str, w: Ws) -> Vec<(str, str)> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let dir = log_dir(home, w.id)
     let found: Vec<(str, str)> = [("setup", "$dir/setup.log"), ("seed", "$dir/seed.log")]

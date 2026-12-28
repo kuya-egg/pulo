@@ -6,11 +6,11 @@ namespace daemon
 /// Held from looking until the operation that takes the room is written down, so two starts can't
 /// both take the last of it.
 fn lock_room(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Oops } {
-    std.sys.Fs.lock_path("$home/room.lock") catch { std.sys.IoError { .. } => { fail internal("The lock for starting workspaces could not be taken.") } }
+    std.sys.Fs.lock_path("$home/room.lock") catch { std.sys.IoError { .. } => { fail internal("The lock for starting islands could not be taken.") } }
 }
 
-/// One VM's share: a workspace's, a seed being built or a `pulo box`. `workspace` is 0 for the last two.
-struct Holder { workspace: i64, project: i64, name: str, mb: i64 }
+/// One VM's share: an island's, a seed being built or a `pulo box`. `island` is 0 for the last two.
+struct Holder { island: i64, project: i64, name: str, mb: i64 }
 
 /// What the running box may use in MB, or 0.
 fn running_mb(home: str, id: str) -> i64 needs { std.os.Libc, std.sys.Fs } {
@@ -24,9 +24,9 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
     let rows = query(home, "SELECT o.workspace, o.kind, h.mb FROM operations o JOIN holds h ON h.op = o.id WHERE o.status = 'running'", [])?
     let out: Vec<Holder> = []
     let counted: Vec<str> = []
-    // Projects whose new workspace holds room already, which is also the room its seed is built in.
+    // Projects whose new island holds room already, which is also the room its seed is built in.
     let building: Vec<i64> = []
-    for w in workspaces(home)? {
+    for w in islands(home)? {
         let id = box_id(w.id)
         counted.push(id.clone())
         let mb = running_mb(home, id)
@@ -35,7 +35,7 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
             mb = std.num.max(mb, int_at(rows, i, 2))
             if text_at(rows, i, 1) == "create" { building.push(w.project) }
         }
-        if mb > 0 { out.push(Holder { workspace: w.id, project: w.project, name: w.name.clone(), mb: mb }) }
+        if mb > 0 { out.push(Holder { island: w.id, project: w.project, name: w.name.clone(), mb: mb }) }
     }
     for id in boxes.all(home) {
         if counted.contains(id) { continue }
@@ -48,7 +48,7 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
             name = "the data being built for a project"
             for p in projects(home)? { if p.id == project { name = "the data being built for ${p.name}" } }
         }
-        out.push(Holder { workspace: 0, project: 0, name: move name, mb: mb })
+        out.push(Holder { island: 0, project: 0, name: move name, mb: mb })
     }
     out
 }
@@ -74,21 +74,21 @@ fn manifest_mb(m: manifest.Manifest) -> i64 {
     boxes.vm_size(m.memory_mb, services).to_i64()
 }
 
-/// What starting this workspace takes. A box that was made keeps its size.
-fn workspace_mb(home: str, w: Ws, m: manifest.Manifest) -> i64 needs { std.sys.Fs } {
+/// What starting this island takes. A box that was made keeps its size.
+fn island_mb(home: str, w: Ws, m: manifest.Manifest) -> i64 needs { std.sys.Fs } {
     if w.created && (try boxes.spec(home, box_id(w.id))) is .Ok(spec) {
         return if spec.services.is_empty() { 0 } else { spec.memory_mb.to_i64() }
     }
     manifest_mb(m)
 }
 
-/// Fails unless a VM of `mb` fits for workspace `ws`, 0 for one not made yet. One that already runs
+/// Fails unless a VM of `mb` fits for island `ws`, 0 for one not made yet. One that already runs
 /// with that much takes nothing new, so a lowered limit leaves it alone.
 fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
     needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     if mb <= 0 || (ws != 0 && mb <= running_mb(home, box_id(ws))) { return }
     let others = holders(home)?
-    others.retain { h => h.workspace == 0 || h.workspace != ws }
+    others.retain { h => h.island == 0 || h.island != ws }
     let used = taken_mb(others)
     let limit = settings(home)?.memory_mb
     if used + mb <= limit { return }
@@ -109,7 +109,7 @@ fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
         let h = others[at].clone()
         let _ = try others.swap_remove(at)
         let where_ = ""
-        if h.workspace != 0 && h.project != project { for p in owners { if p.id == h.project { where_ = " in ${p.name}" } } }
+        if h.island != 0 && h.project != project { for p in owners { if p.id == h.project { where_ = " in ${p.name}" } } }
         biggest.push("${h.name}$where_ (${memory_text(h.mb)})")
     }
     let or_more = if more == "" { "" } else { ", or allow Pulo more with $more" }
@@ -117,17 +117,17 @@ fn require_room(home: str, ws: i64, project: i64, name: str, mb: i64)
         "Stop what you can, largest first: ${std.text.join(biggest, ", ")}$or_more.")
 }
 
-/// Making a workspace fills the disk, so it needs room there too.
+/// Making an island fills the disk, so it needs room there too.
 fn require_disk(home: str) needs { Sys, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
     let keep = settings(home)?.keep_free_mb
     let free = free_bytes(home)
     // 0 is for when it can't be told.
     if free <= 0 || free / MIB >= keep { return }
     fail oops(409, "over_limit", "The disk has ${memory_text(free / MIB)} free, and Pulo keeps ${memory_text(keep)} free.",
-        "Free some space, such as by removing workspaces you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.")
+        "Free some space, such as by removing islands you're done with ('pulo rm NAME'), or lower it with 'pulo settings set keep-free'.")
 }
 
-/// Running workspaces that wouldn't be started like this now. All of them, when together they are
+/// Running islands that wouldn't be started like this now. All of them, when together they are
 /// more than allowed: stopping any of them helps.
 fn running_over(home: str) -> Vec<str> needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let allowed_now = settings(home)?
@@ -135,14 +135,14 @@ fn running_over(home: str) -> Vec<str> needs { Sys, std.os.Libc, std.sys.Clock, 
     let too_much = taken_mb(list) > allowed_now.memory_mb
     let out: Vec<str> = []
     for h in list {
-        if h.workspace == 0 { continue }
-        let cores = if (try boxes.spec(home, box_id(h.workspace))) is .Ok(spec) { spec.cpus.to_i64() } else { 0 }
+        if h.island == 0 { continue }
+        let cores = if (try boxes.spec(home, box_id(h.island))) is .Ok(spec) { spec.cpus.to_i64() } else { 0 }
         if too_much || cores > allowed_now.cpus { out.push(h.name.clone()) }
     }
     out
 }
 
-/// Gives the workspace's box the cores its pulo.yaml asks for, as far as the person allows. Its VM
+/// Gives the island's box the cores its pulo.yaml asks for, as far as the person allows. Its VM
 /// reads this when it starts, so one that runs is left as it is.
 fn apply_cpus(home: str, w: Ws, m: manifest.Manifest, mut op: Op)
     needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {

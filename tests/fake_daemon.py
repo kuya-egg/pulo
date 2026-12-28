@@ -33,7 +33,7 @@ class Refused(Exception):
 
 
 class Fake:
-    """One project and its workspaces. Change the attributes to shape what happens."""
+    """One project and its islands. Change the attributes to shape what happens."""
 
     def __init__(self, sock, root="/nowhere/notes", pid=None):
         self.sock, self.root, self.pid = sock, root, pid or os.getpid()
@@ -62,7 +62,7 @@ class Fake:
         self.server = None
         self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
         self.listener = None
-        self.presence = []          # (workspace id, connection), the open ones
+        self.presence = []          # (island id, connection), the open ones
         self.hellos = []            # every line received on agents.sock
 
     # What a test sets up.
@@ -181,7 +181,7 @@ class Fake:
             if entry:
                 self.presence.append(entry)
         try:
-            conn.sendall(b"ok\n" if entry else b"error there is no such workspace\n")
+            conn.sendall(b"ok\n" if entry else b"error there is no such island\n")
             while entry and conn.recv(100):
                 pass
         except OSError:
@@ -192,7 +192,7 @@ class Fake:
         conn.close()
 
     def agents(self, n):
-        """How many agents are connected to workspace `n`."""
+        """How many agents are connected to island `n`."""
         with self.lock:
             return sum(1 for w, _ in self.presence if w == n)
 
@@ -203,9 +203,9 @@ class Fake:
             return 200, {"version": "0.1.0", "pid": self.pid}
         if (method, path) == ("GET", "/v1/overview"):
             project = {"id": 1, "name": self.name, "root": self.root, "trusted": self.trusted, "commands": self.commands}
-            workspaces = [self.show(w) for w in list(self.workspaces.values())]
+            islands = [self.show(w) for w in list(self.workspaces.values())]
             others = [dict(project, id=n, name=name) for n, name in self.projects.items()]
-            return 200, {"projects": [project, *others], "workspaces": workspaces}
+            return 200, {"projects": [project, *others], "workspaces": islands}
         if (method, path) == ("GET", "/v1/stats"):
             return 200, self.stats()
         if path == "/v1/settings" and method == "GET":
@@ -246,8 +246,8 @@ class Fake:
         if m:
             w = self.workspaces.get(int(m[1]))
             if not w:
-                raise Refused("not_found", "There is no such workspace.")
-            return self.workspace(method, w, m[2] or "", query, body)
+                raise Refused("not_found", "There is no such island.")
+            return self.island(method, w, m[2] or "", query, body)
         raise Refused("not_found", "There is nothing at this address.")
 
     def most(self):
@@ -320,12 +320,12 @@ class Fake:
         if not self.trusted:
             raise Refused("not_trusted", "The commands in pulo.yaml aren't approved yet.", "Run 'pulo trust'.")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name):
-            raise Refused("invalid_name", "\"%s\" can't be a workspace name." % name, "Use lower-case letters, digits and dashes.")
+            raise Refused("invalid_name", "\"%s\" can't be an island name." % name, "Use lower-case letters, digits and dashes.")
         if any(w["name"] == name for w in self.workspaces.values()):
             raise Refused("name_taken", "%s already exists." % name, "Pick another name.")
         return self.begin("create", self.add(name, status="creating", kept=False, by_agent=by_agent))
 
-    def workspace(self, method, w, rest, query, body):
+    def island(self, method, w, rest, query, body):
         if method == "GET":
             if rest == "":
                 return 200, self.show(w)

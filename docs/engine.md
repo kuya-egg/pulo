@@ -1,6 +1,6 @@
 # The engine
 
-How containers run in Pulo, both in workspaces and with `pulo box`; what that has been tested with; and what it can't do yet.
+How containers run in Pulo, both in islands and with `pulo box`; what that has been tested with; and what it can't do yet.
 
 ## How it works
 

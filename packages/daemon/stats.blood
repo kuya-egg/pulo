@@ -1,4 +1,4 @@
-/// What the workspaces use, measured when asked. The guest counts what is inside a VM; the Mac side,
+/// What the islands use, measured when asked. The guest counts what is inside a VM; the Mac side,
 /// the VM's own process and the apps and programs that run beside it, is counted here.
 namespace daemon
 
@@ -107,7 +107,7 @@ fn vm_processes() -> Vec<i32> needs { Sys } {
 
 /// `vms` are `vm_processes`: a VM isn't our child and nothing names its box, but it is the one that
 /// has the box's disk open.
-fn workspace_use(home: str, w: Ws, vms: [i32], inside: engine.Stats) -> UseShown needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+fn island_use(home: str, w: Ws, vms: [i32], inside: engine.Stats) -> UseShown needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let id = box_id(w.id)
     let total = Use { cpu_ms: 0, memory: 0 }
     let vm: Option<VmShown> = .None
@@ -139,7 +139,7 @@ fn workspace_use(home: str, w: Ws, vms: [i32], inside: engine.Stats) -> UseShown
 
 fn stats(home: str) -> StatsShown needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let m = mac()
-    let list = workspaces(home)?
+    let list = islands(home)?
     let ids: Vec<str> = []
     for w in list { if boxes.running(home, box_id(w.id)) { ids.push(box_id(w.id)) } }
     // All boxes are asked at once: several that don't answer cost no more than one.
@@ -149,7 +149,7 @@ fn stats(home: str) -> StatsShown needs { Sys, boxes.Sys, engine.Posix, std.os.L
     for w in list {
         let services = engine.Stats { services: [] }
         for i in 0..ids.len() { if ids[i] == box_id(w.id) && inside[i] is .Some(got) { services = got.clone() } }
-        used.push(workspace_use(home, w, vms, services)?)
+        used.push(island_use(home, w, vms, services)?)
     }
     let limit = LimitShown { memory: settings(home)?.memory_mb * MIB, reserved: taken_mb(holders(home)?) * MIB }
     StatsShown { at_ms: now_ms(), mac: m, limit: limit, workspaces: move used }

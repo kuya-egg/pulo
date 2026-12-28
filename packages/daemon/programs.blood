@@ -122,7 +122,7 @@ fn check_programs(home: str) -> Vec<Proc> needs { Sys, boxes.Sys, engine.Posix, 
     live
 }
 
-/// Stops what Pulo started in a workspace, and anything else holding a port from inside its folder.
+/// Stops what Pulo started in an island, and anything else holding a port from inside its folder.
 /// Returns once all of it has gone.
 fn stop_programs(home: str, w: Ws) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
     let now = now_ms()
@@ -131,7 +131,7 @@ fn stop_programs(home: str, w: Ws) needs { Sys, boxes.Sys, engine.Posix, std.os.
         if port.managed || !is_inside(folder_of(port.pid), w.path) { continue }
         if (procs_of(home, w.id)?.any { p => p.pid == port.pid && p.status != "exited" }) { continue }
         let .Some(seen) = look(port.pid) else { continue }
-        let p = Proc { id: 0, workspace: w.id, app: "", command: "${port.program} (not started by Pulo)", pid: port.pid, started: seen.started, port: port.port, status: "stopping", kill_at: now + STOP_MS, found: true }
+        let p = Proc { id: 0, island: w.id, app: "", command: "${port.program} (not started by Pulo)", pid: port.pid, started: seen.started, port: port.port, status: "stopping", kill_at: now + STOP_MS, found: true }
         let _ = add_proc(home, p)?
         signal(p, SIGTERM)
     }
@@ -156,7 +156,7 @@ const GATE: str = "IFS= read -r log && [ -n \"$$log\" ] && exec /bin/sh -c \"$$1
 /// Starts `command` in its own process group. `log` may hold `%n`, the program's number.
 fn start_program(home: str, ws: i64, app: str, command: str, cwd: str, env: Vec<str>, port: i64, log: str) -> Proc
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
-    let failed = step_failed("The program could not be started.", "Check that the workspace folder still exists.")
+    let failed = step_failed("The program could not be started.", "Check that the island folder still exists.")
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", GATE, "sh", command.clone()]
     cmd.cwd = cwd.clone()
@@ -166,7 +166,7 @@ fn start_program(home: str, ws: i64, app: str, command: str, cwd: str, env: Vec<
     }
     let pid = child.pid().to_i64()
     let started = if look(pid) is .Some(s) { s.started } else { 0 }
-    let p = Proc { id: 0, workspace: ws, app: app.clone(), command: command.clone(), pid: pid, started: started, port: port, status: "running", kill_at: 0, found: false }
+    let p = Proc { id: 0, island: ws, app: app.clone(), command: command.clone(), pid: pid, started: started, port: port, status: "running", kill_at: 0, found: false }
     let saved = try add_proc(home, p)
     // Unsaved, the gate is left to close.
     if saved is .Ok(id) {

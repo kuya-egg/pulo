@@ -21,7 +21,7 @@ fn operate(home: str, lib: str, id: i64)
     let .Some(op) = find_op(home, id)? else { return }
     // Only the process the daemon wrote down may run it, so there is never a second one.
     if op.status != "running" || op.pid != Sys.getpid().to_i64() { return }
-    let .Some(w) = find_workspace(home, op.workspace)? else {
+    let .Some(w) = find_island(home, op.island)? else {
         // A destroy that had removed everything but its own last mark.
         for i in 0..op.steps.len() { op.steps[i].status = "done" }
         finish(home, op, "")?
@@ -71,7 +71,7 @@ fn done(home: str, mut op: Op, name: str, detail: str) needs { std.sys.Clock, st
     save(home, op)?
 }
 
-/// Marks the operation done and the workspace with what it now is, in one go.
+/// Marks the operation done and the island with what it now is, in one go.
 fn finish(home: str, op: Op, state: str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
     let db = open(home)?
     defer bsqlite.Database.close(move db)
@@ -79,13 +79,13 @@ fn finish(home: str, op: Op, state: str) needs { std.sys.Clock, std.sys.Fs } fai
     let notes = std.json.encode(op.notes)
     db.transaction_immediate { tx =>
         if !state.is_empty() {
-            let _ = tx.exec_params("UPDATE workspaces SET state = ?, error = '', created = CASE WHEN ? = 'ready' THEN 1 ELSE created END WHERE id = ?", [txt(state), txt(state), num(op.workspace)])?
+            let _ = tx.exec_params("UPDATE workspaces SET state = ?, error = '', created = CASE WHEN ? = 'ready' THEN 1 ELSE created END WHERE id = ?", [txt(state), txt(state), num(op.island)])?
         }
         let _ = tx.exec_params("UPDATE operations SET status = 'done', steps = ?, notes = ? WHERE id = ? AND status = 'running'", [txt(steps), txt(notes), num(op.id)])?
     } catch { e => { fail records(e) } }
 }
 
-/// Records why an operation failed. A workspace that didn't come up is left with nothing running.
+/// Records why an operation failed. An island that didn't come up is left with nothing running.
 fn give_up(home: str, mut op: Op, w: Ws, why: Oops)
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
     for i in 0..op.steps.len() {
@@ -107,7 +107,7 @@ fn give_up(home: str, mut op: Op, w: Ws, why: Oops)
     let now = now_ms()
     let problem = std.json.encode(Problem { code: why.code.clone(), message: why.message.clone(), hint: why.hint.clone() })
     db.transaction_immediate { tx =>
-        // A refused destroy leaves the workspace as it was, and one app that won't start doesn't take
+        // A refused destroy leaves the island as it was, and one app that won't start doesn't take
         // the rest with it.
         if why.code != "uncommitted_changes" && op.kind != "restart" {
             let _ = tx.exec_params("UPDATE workspaces SET state = 'failed', error = ? WHERE id = ?", [txt(why.message), num(w.id)])?
@@ -128,7 +128,7 @@ fn run_command(w: Ws, what: str, command: str, env: Vec<str>, log: str)
     cmd.args = ["-c", command.clone()]
     cmd.cwd = w.path.clone()
     cmd.env = .Some(env.clone())
-    let failed = step_failed("The $what command could not be started.", "Check that the workspace folder still exists.")
+    let failed = step_failed("The $what command could not be started.", "Check that the island folder still exists.")
     let out = std.sys.Stream.File { path: log.clone(), append: true }
     let exit = try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: .MergeStdout, detached: false, own_group: false, reset_sigpipe: true })?
@@ -152,7 +152,7 @@ fn hold_box(home: str, op: Op, p: Project, w: Ws) needs { Sys, std.os.Libc, std.
     let _ = change(home, "INSERT OR REPLACE INTO holds (op, mb) VALUES (?, ?)", [num(op.id), num(mb)])?
 }
 
-/// Makes the box, with the ports its services and apps keep for as long as the workspace lives.
+/// Makes the box, with the ports its services and apps keep for as long as the island lives.
 fn reserve(home: str, lib: str, mut op: Op, p: Project, w: Ws, m: manifest.Manifest)
     needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Oops } {
     let h = std.crypto.Sha256.new()
@@ -230,7 +230,7 @@ fn make_worktree(home: str, p: Project, w: Ws, reuse: bool) needs { std.sys.Env,
     make_dirs(std.path.parent(w.path) ?? ".")?
     if has_branch(p.root, w.branch)? {
         if !reuse && commit_of(p.root, "refs/heads/${w.branch}")? != .Some(w.base.clone()) {
-            fail oops(409, "branch_exists", "The branch ${w.branch} already exists.", "Remove this workspace, then create it with --reuse-branch or another name.")
+            fail oops(409, "branch_exists", "The branch ${w.branch} already exists.", "Remove this island, then create it with --reuse-branch or another name.")
         }
         let _ = git_must(p.root, ["worktree", "add", "--quiet", w.path.clone(), w.branch.clone()], [])?
     } else {
@@ -284,10 +284,10 @@ fn run_setup(home: str, p: Project, w: Ws, m: manifest.Manifest)
     if m.setup.is_empty() { return }
     let log = "${log_dir(home, w.id)}/setup.log"
     remove_tree(log)?
-    run_command(w, "setup", m.setup, layered([base_env(), workspace_env(home, p, w, m)?]), log)?
+    run_command(w, "setup", m.setup, layered([base_env(), island_env(home, p, w, m)?]), log)?
 }
 
-/// Makes sure the seed disk for this worktree exists, and notes it on the workspace.
+/// Makes sure the seed disk for this worktree exists, and notes it on the island.
 fn seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest) -> str
     needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     if m.services.is_empty() && m.seed_run.is_empty() { return "nothing to seed" }
@@ -302,9 +302,9 @@ fn seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest) -> str
     if built { "already built" } else { "built" }
 }
 
-/// Puts a fresh copy of the workspace's seed disk in its box, which must be stopped.
+/// Puts a fresh copy of the island's seed disk in its box, which must be stopped.
 fn fresh_disk(home: str, w: Ws) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
-    let now = workspace(home, w.id)?
+    let now = island(home, w.id)?
     if now.seed_key.is_empty() { return }
     let from = seed_path(home, w.project, now.seed_key)
     if !exists(from) { fail step_failed("The seed disk of ${w.name} is gone.", "Remove it with 'pulo rm ${w.name}' and create it again.") }
@@ -322,7 +322,7 @@ fn ports_of(home: str, group: i64) -> Vec<str> needs { Sys, boxes.Sys, engine.Po
     out
 }
 
-/// Stops the workspace's apps, or only the one called `only`.
+/// Stops the island's apps, or only the one called `only`.
 fn stop_apps(home: str, w: Ws, only: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let now = now_ms()
     for p in procs_of(home, w.id)? { if picked(p, only) && p.status != "exited" { ask_to_stop(home, p, now)? } }
@@ -363,7 +363,7 @@ fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, mut op: Op, on
         for x in ports { if x.name == a.name { port = x.port } }
         if listening(port) { fail step_failed("Port $port, kept for ${a.name}, is already in use.", "Stop what uses it ('pulo ports'), then try again.") }
         let .Some(real) = resolved("${w.path}/${a.dir}") else { fail step_failed("The folder ${a.dir} of app ${a.name} doesn't exist in ${w.name}.", "Fix apps.${a.name}.dir in pulo.yaml.") }
-        if !is_inside(real, w.path) { fail step_failed("The folder ${a.dir} of app ${a.name} leads outside the workspace.", "Fix apps.${a.name}.dir in pulo.yaml.") }
+        if !is_inside(real, w.path) { fail step_failed("The folder ${a.dir} of app ${a.name} leads outside the island.", "Fix apps.${a.name}.dir in pulo.yaml.") }
         let log = "${log_dir(home, w.id)}/${a.name}.log"
         make_dirs(log_dir(home, w.id))?
         remove_tree(log)?
@@ -423,7 +423,7 @@ fn create(home: str, lib: str, mut op: Op, p: Project, w: Ws)
         run_setup(home, p, w, m)?
         done(home, mut op, "setup", "")?
     }
-    if !is_done(op, "seed") || (!is_done(op, "disk") && workspace(home, w.id)?.seed_key.is_empty()) {
+    if !is_done(op, "seed") || (!is_done(op, "disk") && island(home, w.id)?.seed_key.is_empty()) {
         begin(home, mut op, "seed")?
         let how = seed(home, lib, p, w, m)?
         done(home, mut op, "seed", how)?
@@ -535,7 +535,7 @@ fn reset(home: str, mut op: Op, p: Project, w: Ws)
             }
             make_dirs("$home/tmp")?
             back_up(w.path, w.name, w.branch, w.base, "$home/tmp/index.${w.id}")?
-            // Whatever the agent switched to is left as it is; the reset is of the workspace's branch.
+            // Whatever the agent switched to is left as it is; the reset is of the island's branch.
             let _ = git_must(w.path, ["symbolic-ref", "HEAD", "refs/heads/${w.branch}"], [])?
             let _ = git(w.path, ["rebase", "--quit"])?
             // Before the reset, while the ignore rules are still the ones the backup used: a file
@@ -558,7 +558,7 @@ fn reset(home: str, mut op: Op, p: Project, w: Ws)
     begin(home, mut op, "apps")?
     start_apps(home, p, w, m, mut op, "")?
     done(home, mut op, "apps", "")?
-    if !m.seed_inputs.is_empty() && inputs_hash(w.path, m.seed_inputs)? != workspace(home, w.id)?.inputs {
+    if !m.seed_inputs.is_empty() && inputs_hash(w.path, m.seed_inputs)? != island(home, w.id)?.inputs {
         let note = "Files the data is built from have changed on this branch; run its migrations again."
         if !op.notes.contains(note) { op.notes.push(note.clone()) }
     }

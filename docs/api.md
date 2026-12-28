@@ -12,26 +12,26 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 
 ## Calls
 
-`{p}` is a project's number, `{id}` a workspace's or operation's.
+`{p}` is a project's number, `{id}` an island's or operation's. Paths, fields and codes still use an island's old name, workspace.
 
 | Call | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/status` | | `{"version", "pid"}` |
-| `GET /v1/overview` | | `{"projects": [Project], "workspaces": [Workspace]}`: everything, for one look |
+| `GET /v1/overview` | | `{"projects": [Project], "workspaces": [Island]}`: everything, for one look |
 | `GET /v1/stats` | | `{"at_ms", "mac", "limit", "workspaces"}`: what everything uses now; see [Stats](#stats) |
 | `GET /v1/settings` | | Settings; see [Settings and limits](#settings-and-limits) |
 | `PUT /v1/settings` | any of `memory_mb`, `cpus`, `keep_free_mb`, `idle_minutes` | Settings, with `running_over` |
 | `GET /v1/disk` | | `{"bytes", "free"}`: what boxes, seeds, images and logs take, and what the disk has left. Code isn't counted, and copies that share their blocks are each counted whole. 0 when it can't be told |
 | `POST /v1/projects/open` | `{"dir"}` | `{"project", "workspace"}`; `workspace` is the name when `dir` is inside one, else `""` |
 | `POST /v1/projects/{p}/trust` | `{"commands": [...]}` | `{"project"}`, only while these are exactly the current commands |
-| `GET /v1/projects/{p}/workspaces` | | `{"workspaces": [Workspace]}` |
+| `GET /v1/projects/{p}/workspaces` | | `{"workspaces": [Island]}` |
 | `POST /v1/projects/{p}/workspaces` | `{"name", "from": "", "reuse_branch": false, "by_agent": false}` | 202 Operation |
-| `GET /v1/workspaces/{id}` | | Workspace |
+| `GET /v1/workspaces/{id}` | | Island |
 | `GET /v1/workspaces/{id}/changes` | | `{"changes": [...]}`: what removing would lose, looked at now |
 | `GET /v1/workspaces/{id}/env` | | `{"env": ["KEY=value"]}` |
-| `POST /v1/workspaces/{id}/start` | `{"by_agent": false}` | 202 Operation; on a workspace whose creation failed, it continues it |
+| `POST /v1/workspaces/{id}/start` | `{"by_agent": false}` | 202 Operation; on an island whose creation failed, it continues it |
 | `POST /v1/workspaces/{id}/restart` | `{"name"}` | 202 Operation; `name` is an app or a service |
-| `POST /v1/workspaces/{id}/ports` | | 201 `{"port"}`: a free port, kept until the workspace is stopped |
+| `POST /v1/workspaces/{id}/ports` | | 201 `{"port"}`: a free port, kept until the island is stopped |
 | `POST /v1/workspaces/{id}/stop` | | 202 Operation |
 | `POST /v1/workspaces/{id}/reset` | `{"code": false}` | 202 Operation |
 | `POST /v1/workspaces/{id}/destroy` | `{"force": false}` | 202 Operation |
@@ -48,17 +48,17 @@ Opening a folder registers its project; a new project needs a readable `pulo.yam
 
 `reset` with `code` first saves the changes under `refs/pulo/backup/<name>/`. Copied files you edited are kept under `~/.pulo/backups/`, and a note gives the folder. Pulo never deletes those.
 
-`restart` restarts one app by itself. Services share a VM, so restarting one restarts them all, and then the apps. When a restart fails, the rest of the workspace keeps running.
+`restart` restarts one app by itself. Services share a VM, so restarting one restarts them all, and then the apps. When a restart fails, the rest of the island keeps running.
 
-Slow work answers at once with an operation. Ask for it again until its `status` isn't `running`. A workspace runs one operation at a time.
+Slow work answers at once with an operation. Ask for it again until its `status` isn't `running`. An island runs one operation at a time.
 
 ## Links
 
-An island is a workspace as a person or agent sees it: a copy of a project with its code, apps, databases and ports. A link lets island A (`{id}`) use an app of island B (`to`): A's apps, setup and `run` programs get its address, such as `http://localhost:41005`, in the variable `name`. It goes one way, apps only, and B isn't touched. Both ways and in circles is fine; a link to itself isn't.
+An island is one copy of a project as a person or agent sees it: its code, apps, databases and ports. A link lets island A (`{id}`) use an app of island B (`to`): A's apps, setup and `run` programs get its address, such as `http://localhost:41005`, in the variable `name`. It goes one way, apps only, and B isn't touched. Both ways and in circles is fine; a link to itself isn't.
 
 - `app` may be left out when B has one app, and `name` for `<APP>_URL` in capitals, with `-` as `_`. A name fits `[A-Z][A-Z0-9_]*`, is at most 64 long, and isn't `PATH`, `HOME`, `PORT`, `NODE_OPTIONS`, `DYLD_*`, `LD_*` or `PULO_*`; otherwise `invalid_name`.
 - The same `name` again replaces the link. A name that `pulo.yaml` sets is replaced on that island.
-- The operation has the kind `restart`: a running A has its apps restarted. When A isn't running the operation is already `done`, with a note that the link takes effect at the next start, and it doesn't become the workspace's `operation`.
+- The operation has the kind `restart`: a running A has its apps restarted. When A isn't running the operation is already `done`, with a note that the link takes effect at the next start, and it doesn't become the island's `operation`.
 - While A runs another operation, the answer is `workspace_busy`. Stopping, resetting or removing A doesn't wait for a restart a link asked for.
 - A link is `ready` while B's app answers, and otherwise `waiting`; A keeps running. B keeps its ports across stop, start and reset. Its `url` is `""` while B has no port yet, as early in being made, and then A keeps what `pulo.yaml` says. When B gets its port, or a different one, the daemon restarts A's apps.
 - When B is removed, its links go. The daemon restarts A's apps without them, or does so once A is free, with a note; a stopped A has the note at its next start.
@@ -70,7 +70,7 @@ An island is a workspace as a person or agent sees it: a copy of a project with 
  "next": "CURSOR", "sources": ["db", "cache", "web", "run-2"]}
 ```
 
-- A workspace's logs as one stream, oldest first: `setup`, `seed`, its services, apps and `run-N`. `sources` lists those that have a log.
+- An island's logs as one stream, oldest first: `setup`, `seed`, its services, apps and `run-N`. `sources` lists those that have a log.
 - Without `after` it gives the last `lines` of the whole (1 to 500, 100 if not given). With `after`, set to the last answer's `next`, it gives only what is new, the oldest first: when there is more than one answer holds, the next call gives the rest. A source that started since is read from its start, and so is a log that was replaced (an app restarted) or cut short.
 - `at_ms` is when the line was written, within about 0.2 s, or `0` when that isn't known, such as for what a program wrote while the daemon wasn't running. Such lines keep their place in their own source. A line written a moment ago may be given by the next call instead, once its time is noted.
 - A line longer than 8192 bytes comes in pieces. A line without an end is given after 1 s of quiet.
@@ -96,14 +96,14 @@ Measured when asked: nothing is sampled while nobody asks, and there is no histo
 - `vm.memory` is what the VM costs the Mac: the physical footprint of the process macOS runs it in, the number Activity Monitor shows. A Mac can't take memory back from a VM until it stops, so this is often more than the services use. Pulo's own engine, about 20 MB for each VM, isn't counted.
 - A `service` is counted inside the VM, from its control group, without the file cache Linux would give up first. Its `memory` is part of `vm.memory`.
 - An `app` or `program` runs on the Mac, and is counted with everything it started. It has no limit, so its `memory_limit` is `0`.
-- A workspace's `memory` and `cpu_ms` are its VM's plus its apps' and programs'.
+- An island's `memory` and `cpu_ms` are its VM's plus its apps' and programs'.
 - `limit.memory` is the `memory_mb` setting. `limit.reserved` is what the limits of the running and starting VMs add up to, those of seeds being built and of `pulo box` too. Apps and programs are measured, not limited.
-- A workspace with nothing running has no `vm` and an empty `parts`. A stopped workspace in which a program started with `run` still runs has that program in `parts`, and no `vm`.
+- An island with nothing running has no `vm` and an empty `parts`. A stopped island in which a program started with `run` still runs has that program in `parts`, and no `vm`.
 - All boxes are asked at once and share a wait of 0.3 s. The services of one that hasn't answered by then are `-1`.
 
 ## Settings and limits
 
-A workspace's VM holds its databases and services, and has limits. Its apps and programs run on the Mac itself: they are measured, not limited.
+An island's VM holds its databases and services, and has limits. Its apps and programs run on the Mac itself: they are measured, not limited.
 
 ```json
 {"memory_mb": 12288, "cpus": 2, "keep_free_mb": 10240, "idle_minutes": 10,
@@ -113,21 +113,21 @@ A workspace's VM holds its databases and services, and has limits. Its apps and 
 
 | Setting | Meaning | Usual | Range |
 | --- | --- | --- | --- |
-| `memory_mb` | All running workspaces' VMs together | Half the Mac's memory | 1024 to the Mac's memory |
-| `cpus` | The most cores one workspace's VM may have; `vm.cpus` is lowered to it | 2 | 1 to the Mac's cores |
-| `keep_free_mb` | A workspace isn't made when the disk has less free than this | 10240 | 0 to 1048576 |
-| `idle_minutes` | A workspace is stopped this long after its last agent left; 0 for never | 10 | 0 to 10080 |
+| `memory_mb` | All running islands' VMs together | Half the Mac's memory | 1024 to the Mac's memory |
+| `cpus` | The most cores one island's VM may have; `vm.cpus` is lowered to it | 2 | 1 to the Mac's cores |
+| `keep_free_mb` | An island isn't made when the disk has less free than this | 10240 | 0 to 1048576 |
+| `idle_minutes` | An island is stopped this long after its last agent left; 0 for never | 10 | 0 to 10080 |
 
-`PUT` answers `invalid_request` with the allowed range when a value is outside it, and then changes nothing. Memory and cores apply from the next start: running workspaces go on, and `running_over` names those that wouldn't be started as they are (all of them, when together they are over). Restarting or resetting a running workspace takes no new memory, so it is allowed.
+`PUT` answers `invalid_request` with the allowed range when a value is outside it, and then changes nothing. Memory and cores apply from the next start: running islands go on, and `running_over` names those that wouldn't be started as they are (all of them, when together they are over). Restarting or resetting a running island takes no new memory, so it is allowed.
 
-`new`, `start`, `reset` and restarting a service fail with `over_limit` before anything is made or changed when the VM doesn't fit. The message has the numbers, and the hint names what takes the room, largest first. A starting workspace holds its room from the moment the call is accepted, so two starts can't both take the last of it. The room is looked up from the running operations and boxes each time, so nothing is left held when the daemon or a worker dies. A `new` is also refused with `over_limit` when the disk has less than `keep_free_mb` free. `pulo box` isn't limited, but its VMs count.
+`new`, `start`, `reset` and restarting a service fail with `over_limit` before anything is made or changed when the VM doesn't fit. The message has the numbers, and the hint names what takes the room, largest first. A starting island holds its room from the moment the call is accepted, so two starts can't both take the last of it. The room is looked up from the running operations and boxes each time, so nothing is left held when the daemon or a worker dies. A `new` is also refused with `over_limit` when the disk has less than `keep_free_mb` free. `pulo box` isn't limited, but its VMs count.
 
 
 ## Shapes
 
 **project**: `{"id", "name", "root", "trusted", "commands": ["setup: bun install", ...]}`. `root` is the main checkout. `name` comes from `pulo.yaml`, with `-2` added when another repo has it.
 
-**Workspace**:
+**Island**:
 
 ```json
 {"id": 1, "project": 1, "name": "agent-1", "status": "ready", "branch": "pulo/agent-1", "path": "/...",
@@ -140,7 +140,7 @@ A workspace's VM holds its databases and services, and has limits. Its apps and 
  "uses": [{"from": "web", "to": "db"}]}
 ```
 
-`links` are the island's [links](#links); `replaces` says that `pulo.yaml` sets that variable too. `uses` says which app uses which app or service of its own workspace, from `needs` and from `${services.X…}` and `${apps.X…}` in the variables it is given; a variable a link replaces doesn't count.
+`links` are the island's [links](#links); `replaces` says that `pulo.yaml` sets that variable too. `uses` says which app uses which app or service of its own island, from `needs` and from `${services.X…}` and `${apps.X…}` in the variables it is given; a variable a link replaces doesn't count.
 
 `status` is `creating`, `starting`, `stopping`, `resetting`, `restarting` or `destroying` while an operation runs, and otherwise `ready`, `degraded` (an app or service isn't up, or an app's health path answers with an error; that app is `unhealthy`), `stopped` or `failed`. `operation` is the latest one, or `null`. `kept` means a person ran `pulo start`, so it isn't stopped when agents leave; `stop` clears it. `by_agent` means an agent made it and no person has started it since. `changes` counts changed, untracked and edited copied files; in a big repository it can be a moment old.
 
@@ -156,8 +156,8 @@ A workspace's VM holds its databases and services, and has limits. Its apps and 
 
 **Program**: `{"id", "command", "pid", "port", "status"}`, for commands started with `run`. Each gets a free port in `PORT`. `status` is `running`, `stopping` or `exited`.
 
-**Port**: `{"port", "address", "pid", "program", "workspace", "managed", "project"}`. `managed` means Pulo holds it: a program it started, or a workspace's service. `workspace` and `project` are `""` for a port that belongs to neither.
+**Port**: `{"port", "address", "pid", "program", "workspace", "managed", "project"}`. `managed` means Pulo holds it: a program it started, or an island's service. `workspace` and `project` are `""` for a port that belongs to neither.
 
 ## Agents
 
-An agent connects to `agents.sock`, sends its workspace's number and a newline, and gets `ok`. It keeps the connection open while it works. When the last agent of a workspace has been gone for `idle_minutes` (10 unless changed), the workspace is stopped, unless it is `kept`. One made or started with `by_agent` is also stopped when its agent never connects. A workspace no agent has been in is left alone. If the daemon goes away the connection ends, so an agent connects again; it then counts as if it had never left.
+An agent connects to `agents.sock`, sends its island's number and a newline, and gets `ok`. It keeps the connection open while it works. When the last agent of an island has been gone for `idle_minutes` (10 unless changed), the island is stopped, unless it is `kept`. One made or started with `by_agent` is also stopped when its agent never connects. An island no agent has been in is left alone. If the daemon goes away the connection ends, so an agent connects again; it then counts as if it had never left.

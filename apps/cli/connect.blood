@@ -26,12 +26,12 @@ args = ["mcp"]
 const SECTION_BEGIN: str = "<!-- pulo -->"
 const SECTION_END: str = "<!-- /pulo -->"
 const SECTION: str = r#"<!-- pulo -->
-This project uses Pulo: each agent gets a workspace of its own, with its own folder, databases and ports.
+This project uses Pulo: each agent gets an island of its own, with its own folder, databases and ports.
 Use the pulo MCP tools for all of it. Without those tools, work as usual and skip this section.
 
-- In the main checkout, make a workspace with workspace_create first, then work in its folder. workspace_info says where it is.
+- In the main checkout, make an island with island_create first, then work in its folder. island_info says where it is.
 - Start servers and other long-running programs with run, so Pulo knows their ports. Read their output with logs.
-- Never guess a port. port_request reserves one for the workspace, and ports lists what is listening.
+- Never guess a port. port_request reserves one for the island, and ports lists what is listening.
 - Never stop a program you did not start. Other agents may be using it. Stop only what run started, with stop.
 <!-- /pulo -->"#
 

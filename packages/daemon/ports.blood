@@ -31,7 +31,7 @@ fn parse_lsof(out: str) -> Vec<Port> {
     ports
 }
 
-/// Every listening port, with the workspace it belongs to.
+/// Every listening port, with the island it belongs to.
 fn list_ports(home: str) -> Vec<Port> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
     let cmd = std.sys.command("/usr/sbin/lsof")
     cmd.args = ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
@@ -40,7 +40,7 @@ fn list_ports(home: str) -> Vec<Port> needs { Sys, boxes.Sys, engine.Posix, std.
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { fail internal("The Mac's ports could not be listed.") } }
     let ports = parse_lsof(out.stdout)
     let known = live_procs(home)?
-    let places = workspaces(home)?
+    let places = islands(home)?
     let owners = projects(home)?
     for i in 0..ports.len() {
         let pid = ports[i].pid
@@ -48,7 +48,7 @@ fn list_ports(home: str) -> Vec<Port> needs { Sys, boxes.Sys, engine.Posix, std.
         let owner: i64 = 0
         for p in known {
             let ours = if p.found { false } else if seen is .Some(s) { s.group == p.pid && s.started >= p.started } else { false }
-            if ours { owner = p.workspace; ports[i].managed = true }
+            if ours { owner = p.island; ports[i].managed = true }
         }
         // A service's port is held by its box's engine.
         if !ports[i].managed {

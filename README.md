@@ -4,7 +4,7 @@
 
 An island for every coding agent.
 
-Pulo will give each AI agent on your Mac its own copy of a project, with its own code, databases, ports and URLs, and show you all of them in one window. You won't need Docker.
+An island is one agent's own copy of a project, with its own code, databases, ports and URLs, running on your Mac. Pulo gives each AI agent one and shows you all of them in one window. You won't need Docker.
 
 > **Status:** in development. Everything works from the terminal and in the Mac app. There is no download yet. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
 
@@ -30,11 +30,11 @@ agent-1 is ready in 1.9 s
 - **Its own code:** a Git worktree on a branch of its own.
 - **Its own databases:** real container images in a small Linux VM, filled with your seed data. No Docker needed.
 - **Its own ports:** Pulo picks free ones, and `pulo ports` shows who uses every port on your Mac.
-- **Within bounds:** `pulo settings` sets how much memory and how many cores the VMs may use. A workspace that doesn't fit isn't started, and Pulo says what to stop. Apps run on your Mac itself, so they are measured but not limited.
+- **Within bounds:** `pulo settings` sets how much memory and how many cores the VMs may use. An island that doesn't fit isn't started, and Pulo says what to stop. Apps run on your Mac itself, so they are measured but not limited.
 - **One log:** `pulo logs agent-1 -f` follows its databases, apps and programs as one stream.
-- **In view:** `pulo stats` shows the CPU and memory of each workspace's VM, databases, apps and programs.
+- **In view:** `pulo stats` shows the CPU and memory of each island's VM, databases, apps and programs.
 - **A way back:** when an agent wrecks its database, `pulo reset agent-1` restores it in about 1.5 seconds. The other agents don't notice.
-- **No leftovers:** 10 minutes after an agent leaves or crashes (`pulo settings` changes that), Pulo stops everything in its workspace. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
+- **No leftovers:** 10 minutes after an agent leaves or crashes (`pulo settings` changes that), Pulo stops everything in its island. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
 
@@ -53,7 +53,7 @@ The variable replaces whatever `pulo.yaml` set under that name, and Pulo restart
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
 
-One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make a workspace, open its app, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
+One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make an island, open its app, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
 
 When something is wrong, it says what, and offers what usually helps:
 
@@ -72,18 +72,18 @@ open dist/Pulo.app
 pulo init
 ```
 
-This writes a starter `pulo.yaml` and adds Pulo to your agents' settings: Claude Code, and Cursor and Codex when the project has a `.cursor` or `.codex` folder. It shows every change before making it. Commit the files, because a new workspace only holds what is committed.
+This writes a starter `pulo.yaml` and adds Pulo to your agents' settings: Claude Code, and Cursor and Codex when the project has a `.cursor` or `.codex` folder. It shows every change before making it. Commit the files, because a new island only holds what is committed.
 
 Agents start `pulo` by name, so it must be on your `PATH`. `pulo init` prints the command to link it when it isn't.
 
-Then ask for something like *"make a workspace called fix-login and fix the login bug there"*. Through Pulo, an agent can:
+Then ask for something like *"make an island called fix-login and fix the login bug there"*. Through Pulo, an agent can:
 
-- make its own workspace, start it, and reset its data
+- make its own island, start it, and reset its data
 - see every port on your Mac and who uses it, and reserve a free one
 - start and stop programs, restart apps and databases, and read their logs
 - link its island to another island's app, and remove the link
 
-It can't remove a workspace, reset code, approve commands, or touch another agent's workspace or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
+It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
 ## Try it
 
@@ -104,10 +104,10 @@ Run `pulo` to see every command.
 ## Good to know
 
 - Your apps run on your Mac as you, not in the VM. Only databases and other services do.
-- Pulo stops a workspace by itself only after an agent has been in it and left. To keep one running anyway, use `pulo start agent-1`; `pulo stop agent-1` ends that.
-- Stopping or removing a workspace also stops any program that holds a port from inside its folder, even one you started there yourself.
+- Pulo stops an island by itself only after an agent has been in it and left. To keep one running anyway, use `pulo start agent-1`; `pulo stop agent-1` ends that.
+- Stopping or removing an island also stops any program that holds a port from inside its folder, even one you started there yourself.
 - `pulo reset agent-1 --code` puts the files back too. It first saves them as a commit under `refs/pulo/backup/agent-1/`.
-- After your Mac restarts, bring a workspace back with `pulo start agent-1`.
+- After your Mac restarts, bring an island back with `pulo start agent-1`.
 
 ## Still to come for v0.1
 

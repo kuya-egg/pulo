@@ -46,10 +46,10 @@ fn settings_table(s: client.Settings) -> str {
     let u = s.usual
     let rows: Vec<Vec<str>> = [
         ["SETTING", "NOW", "USUAL", ""]
-        ["memory", size(s.memory_mb * mb), size(u.memory_mb * mb), "all running workspaces' VMs together, up to ${size(s.most.memory_mb * mb)}"]
-        ["cpus", "${s.cpus}", "${u.cpus}", "the most cores one workspace's VM may have, up to ${s.most.cpus}"]
-        ["keep-free", size(s.keep_free_mb * mb), size(u.keep_free_mb * mb), "disk that must be free to make a workspace"]
-        ["idle", minutes_text(s.idle_minutes), minutes_text(u.idle_minutes), "when to stop a workspace its last agent has left"]
+        ["memory", size(s.memory_mb * mb), size(u.memory_mb * mb), "all running islands' VMs together, up to ${size(s.most.memory_mb * mb)}"]
+        ["cpus", "${s.cpus}", "${u.cpus}", "the most cores one island's VM may have, up to ${s.most.cpus}"]
+        ["keep-free", size(s.keep_free_mb * mb), size(u.keep_free_mb * mb), "disk that must be free to make an island"]
+        ["idle", minutes_text(s.idle_minutes), minutes_text(u.idle_minutes), "when to stop an island its last agent has left"]
     ]
     "${columns(rows)}\nApps and programs run on the Mac itself, so these limits don't cover them.\n"
 }

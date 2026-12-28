@@ -20,10 +20,10 @@ It fixes three problems:
 
 - **Our own engine.** Pulo runs container images itself. It doesn't need or include Docker, OrbStack, Podman or Kiri.
 - **All Blood.** The app, daemon, engine, Linux guest, proxy and MCP server are written in Blood. The exceptions are listed under [What isn't Blood](#what-isnt-blood).
-- **One small VM per workspace.** Each agent gets its own Linux, so agents share no kernel, network or database.
+- **One small VM per island.** Each agent gets its own Linux, so agents share no kernel, network or database.
 - **Compose is for deploying, not for local work.** `pulo.yaml` lists the images to run. `pulo import` converts an existing Compose file once, and `pulo export compose` writes one for a server.
 - **Data runs in containers; apps run on the Mac.** Dev servers are normal processes inside each worktree. This avoids sharing Mac folders with Linux, which is slow and hard to get right.
-- **Reset is a disk swap.** Pulo replaces the workspace's VM disk with a copy of a seeded one, so a reset works for any database, not only Postgres.
+- **Reset is a disk swap.** Pulo replaces the island's VM disk with a copy of a seeded one, so a reset works for any database, not only Postgres.
 
 ## Scope
 
@@ -31,7 +31,7 @@ It fixes three problems:
 
 - macOS 15 or later on Apple Silicon
 - arm64 Linux images from public registries
-- Workspaces: create, stop, start, reset and destroy
+- Islands: create, stop, start, reset and destroy
 - Port tracking for the whole Mac, including programs Pulo didn't start
 - Automatic cleanup when an agent finishes
 - CLI, MCP server and a one-window Mac app
@@ -42,7 +42,7 @@ It fixes three problems:
 
 - Building images from a Dockerfile
 - A Docker-compatible API or `docker` command
-- Freezing a running VM and resuming it later. Apple's framework offers this, but [others found](https://encore.dev/blog/firecracker-apple-silicon) it needs a permission Apple doesn't give outside developers. A stopped workspace boots again instead.
+- Freezing a running VM and resuming it later. Apple's framework offers this, but [others found](https://encore.dev/blog/firecracker-apple-silicon) it needs a permission Apple doesn't give outside developers. A stopped island boots again instead.
 - Mounting Mac folders into containers
 - amd64 images, private registries, GPUs and Kubernetes
 - Local CI, and managing Node, Python or other runtimes
@@ -58,11 +58,11 @@ These are goals to measure, not results.
 | --- | --- |
 | Start a VM | Under 1 s |
 | Postgres ready, image already downloaded | Under 3 s |
-| Create a workspace, excluding the project's own setup command | Under 10 s |
-| Reset a workspace with a 100 MB database | Under 5 s |
-| Workspaces running at once | 3 |
-| Memory for one workspace's VM with Postgres and Valkey, idle | Under 400 MB |
-| Effect of a reset on other workspaces | No dropped connections or restarts |
+| Create an island, excluding the project's own setup command | Under 10 s |
+| Reset an island with a 100 MB database | Under 5 s |
+| Islands running at once | 3 |
+| Memory for one island's VM with Postgres and Valkey, idle | Under 400 MB |
+| Effect of a reset on other islands | No dropped connections or restarts |
 | Left behind after destroy | No processes, containers, ports or data |
 
 ## The engine
@@ -96,16 +96,16 @@ flowchart TD
   end
 ```
 
-1. The daemon starts one engine process per workspace, and each one runs a single VM through Apple's Virtualization framework. If one crashes, the others keep running.
+1. The daemon starts one engine process per island, and each one runs a single VM through Apple's Virtualization framework. If one crashes, the others keep running.
 2. `pulo-guest` is the first program in the VM. It takes instructions over vsock, a private channel between the Mac and the VM.
 3. The daemon downloads images and checks them. Their layers are unpacked once, into the project's seed disk.
 4. The guest starts each container directly, using Linux namespaces, cgroups and overlayfs.
 5. The engine process listens on `127.0.0.1:<port>` and forwards connections to the container over vsock.
-6. Stopping a workspace shuts down its VM and returns all of its memory to the Mac.
+6. Stopping an island shuts down its VM and returns all of its memory to the Mac.
 
 Each VM gets 2 CPUs and may use up to 2 GB of memory by default, or more when its services' limits add up to more. It only takes what it uses. `vm.cpus` and `vm.memory` in `pulo.yaml` change that.
 
-The person sets how much memory all workspaces' VMs may use together (half the Mac's unless changed) and the most cores one VM may have (2). Pulo checks before every start and refuses one that doesn't fit, naming what to stop. It also refuses to make a workspace when the disk has less than 10 GB free. Apps and programs run on the Mac itself: they are measured, not limited.
+The person sets how much memory all islands' VMs may use together (half the Mac's unless changed) and the most cores one VM may have (2). Pulo checks before every start and refuses one that doesn't fit, naming what to stop. It also refuses to make an island when the disk has less than 10 GB free. Apps and programs run on the Mac itself: they are measured, not limited.
 
 ### Images
 
@@ -123,10 +123,10 @@ macOS can copy a file on its own disk format, APFS, without duplicating the cont
 
 1. Start a VM with an empty disk, unpack the images, start the services and run the project's seed commands.
 2. Stop the services cleanly and shut down the VM. Its disk is now the **seed disk** and is never written to again.
-3. Every new workspace starts from a copy of the seed disk, with images and data already in place.
-4. A reset shuts down that workspace's VM, replaces its disk with a new copy and starts it again.
+3. Every new island starts from a copy of the seed disk, with images and data already in place.
+4. A reset shuts down that island's VM, replaces its disk with a new copy and starts it again.
 
-The seed key is a hash of the image digests, service settings, seed commands and seed input files. A new key builds a new seed disk. Each workspace remembers which one it started from, so a reset always brings back the same data. A seed disk that no workspace uses is deleted, except the project's newest.
+The seed key is a hash of the image digests, service settings, seed commands and seed input files. A new key builds a new seed disk. Each island remembers which one it started from, so a reset always brings back the same data. A seed disk that no island uses is deleted, except the project's newest.
 
 ### What isn't Blood
 
@@ -146,7 +146,7 @@ If Blood can't do something the engine needs, that piece is written in Rust, beh
 ### What Pulo protects
 
 - **Your Mac from containers.** Containers run in a VM as your normal user, with no root helper on the Mac. No Mac folder is visible inside the VM.
-- **Agents' containers from each other.** Each workspace has its own VM, with its own kernel, network and disk. There is no route between them.
+- **Agents' containers from each other.** Each island has its own VM, with its own kernel, network and disk. There is no route between them.
 - **The VM from containers.** Containers lose all Linux capabilities except a short list, can't gain new privileges, and run behind a system-call filter with memory and process limits. There is no privileged mode.
 - **Your network.** Everything listens on `127.0.0.1` only.
 - **The control API.** Its socket is readable only by your user and is never available inside a container.
@@ -156,8 +156,8 @@ If Blood can't do something the engine needs, that piece is written in Rust, beh
 
 ### What it doesn't protect
 
-- Agents and apps run on the Mac as you. They can read your files, keys and other workspaces.
-- Containers in the same workspace share a Linux kernel and network. They are not protected from each other as strongly.
+- Agents and apps run on the Mac as you. They can read your files, keys and other islands.
+- Containers in the same island share a Linux kernel and network. They are not protected from each other as strongly.
 - Blood is pre-alpha, and this engine is new and unaudited. Don't use Pulo for untrusted images, real customer data or production.
 
 The README must say this near the top.
@@ -192,19 +192,19 @@ Every command accepts `--json`.
 | `pulo init` | Writes `pulo.yaml` and connects your agents to Pulo |
 | `pulo import <compose-file>` | Converts a Compose file and lists anything it couldn't convert |
 | `pulo trust` | Shows the project's commands and approves them |
-| `pulo new <name> [--from <ref>] [--reuse-branch]` | Creates a workspace |
-| `pulo ls` | Lists workspaces |
+| `pulo new <name> [--from <ref>] [--reuse-branch]` | Creates an island |
+| `pulo ls` | Lists islands |
 | `pulo show <name>` | Prints paths, URLs, ports and connection strings |
 | `pulo path <name>` | Prints the worktree path |
 | `pulo env <name>` | Prints the environment as `KEY=value` lines |
 | `pulo logs <name> [app-or-service] [-f]` | Shows every log as one stream, or one of them; `-f` follows |
 | `pulo settings [set <name> <value>]` | Shows or changes what Pulo may use: `memory`, `cpus`, `keep-free`, `idle` |
-| `pulo stats [name] [--watch]` | Shows the CPU and memory of each workspace, its VM, services, apps and programs |
+| `pulo stats [name] [--watch]` | Shows the CPU and memory of each island, its VM, services, apps and programs |
 | `pulo run <name> -- <command>` | Runs a command that Pulo tracks and can stop |
 | `pulo stop <name>` and `pulo start <name>` | Stops or starts everything; keeps data |
 | `pulo reset <name> [--code]` | Restores data; `--code` also restores files |
 | `pulo rm <name> [--force]` | Removes everything except the Git branch |
-| `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links a workspace to an app of another; see [Links](#links) |
+| `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links an island to an app of another; see [Links](#links) |
 | `pulo disconnect <name> <VAR>` | Removes a link |
 | `pulo ports` | Shows every listening port on the Mac and who owns it |
 | `pulo seed` | Rebuilds the seed disk |
@@ -220,7 +220,7 @@ If the branch `pulo/<name>` already exists, `pulo new` refuses and suggests anot
 
 ## Links
 
-An island is a workspace as people and agents see it: an agent's copy of a project with its code, apps, databases and ports. A link lets one island use an app of another, typically a front end's island using an API's island of another project.
+An island is one copy of a project as people and agents see it: its code, apps, databases and ports. A link lets one island use an app of another, typically a front end's island using an API's island of another project.
 
 ```bash
 pulo connect web-fix shop-api/new-prices.api   # web-fix now has API_URL
@@ -283,20 +283,20 @@ apps:
 
 | Field | Rule |
 | --- | --- |
-| `name` | `[a-z][a-z0-9-]{0,30}`, the same as workspace names |
+| `name` | `[a-z][a-z0-9-]{0,30}`, the same as island names |
 | `repo.copy` | Must stay inside the repo, including through symlinks |
 | `services.<name>.data` | Folder to include in snapshots. The image's own data folders are included without it |
 | `services.<name>.ready` | Command run inside the container; without it, an open port counts |
 | `services.<name>.memory` | Defaults to `512m`, within the VM's limit |
-| `vm.memory`, `vm.cpus` | Limits for each workspace's VM. Memory defaults to what the services add up to, at least 2 GB. Cores default to 2 and are lowered to the person's setting |
+| `vm.memory`, `vm.cpus` | Limits for each island's VM. Memory defaults to what the services add up to, at least 2 GB. Cores default to 2 and are lowered to the person's setting |
 | `apps.<name>.run` | Must stay in the foreground and listen on `$PORT` |
 | `apps.<name>.health` | Path that must return 2xx or 3xx; without it, an open port counts |
 | `needs` | Waits for those services or apps to be ready; cycles are errors |
 
 - `${secret.<name>}` is a random password that Pulo creates for each project.
 - `${services.<name>.address}` is `127.0.0.1:<port>` for apps on the Mac.
-- Containers in the same workspace reach each other by service name, such as `db:5432`.
-- Pulo chooses all Mac ports. The file can't set one, so two workspaces can't clash.
+- Containers in the same island reach each other by service name, such as `db:5432`.
+- Pulo chooses all Mac ports. The file can't set one, so two islands can't clash.
 
 ## Deploying with Compose
 
@@ -326,42 +326,42 @@ Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` 
 
 `pulo init` offers to add the MCP server to the project's agent settings, along with a short note in `AGENTS.md`. It shows the change before writing it.
 
-`pulo mcp` works out the workspace from the folder it runs in. In a workspace, its tools act on that workspace only. In the main checkout, they act on the workspaces the session has created. There can be several, because subagents share their parent's connection. An agent whose session restarted gets its workspace back by creating it again under the same name, as long as an agent made it, no person has started it, and no other agent is in it.
+`pulo mcp` works out the island from the folder it runs in. In an island, its tools act on that island only. In the main checkout, they act on the islands the session has created. There can be several, because subagents share their parent's connection. An agent whose session restarted gets its island back by creating it again under the same name, as long as an agent made it, no person has started it, and no other agent is in it.
 
 | Tool | What it does |
 | --- | --- |
-| `workspace_info` | Returns the status, paths, URLs, ports and connection strings |
-| `workspace_list` | Lists the project's workspaces and what each one runs |
-| `workspace_create` | Creates a workspace |
-| `workspace_start` | Starts a stopped or failed workspace |
-| `workspace_reset` | Restores data, never code |
+| `island_info` | Returns the status, paths, URLs, ports and connection strings |
+| `island_list` | Lists the project's islands and what each one runs |
+| `island_create` | Creates an island |
+| `island_start` | Starts a stopped or failed island |
+| `island_reset` | Restores data, never code |
 | `ports` | Lists every port in use on the Mac, with its owner |
-| `port_request` | Reserves a free port for this workspace |
+| `port_request` | Reserves a free port for this island |
 | `logs` | Returns up to 500 recent lines from an app or service |
 | `restart` | Restarts an app, or the services together, and returns their health |
 | `run` and `stop` | Start and stop a long-running command that Pulo tracks |
 | `connect` and `disconnect` | Link the session's own island to an app of any island on the Mac, or remove the link |
 
-No tool destroys a workspace. That stays with you.
+No tool destroys an island. That stays with you.
 
 ### Cleanup
 
 1. Pulo starts apps and `run` commands in their own process groups, so it can stop each one with its children.
-2. A workspace counts as in use while an agent is connected through MCP, or after you've run `pulo start` or chosen "Keep running" in the app. One you've just created with `pulo new` keeps running until an agent has come and gone.
-3. When the last agent disconnects, Pulo waits 10 minutes (the `idle` setting) and then stops the workspace: apps, containers and ports. Data and code stay.
-4. A program that opened a port from inside the workspace folder, but wasn't started by Pulo, is stopped too. Pulo checks its working folder, process ID and start time first.
-5. Pulo never stops a program outside its workspaces unless you ask it to in the app.
+2. An island counts as in use while an agent is connected through MCP, or after you've run `pulo start` or chosen "Keep running" in the app. One you've just created with `pulo new` keeps running until an agent has come and gone.
+3. When the last agent disconnects, Pulo waits 10 minutes (the `idle` setting) and then stops the island: apps, containers and ports. Data and code stay.
+4. A program that opened a port from inside the island folder, but wasn't started by Pulo, is stopped too. Pulo checks its working folder, process ID and start time first.
+5. Pulo never stops a program outside its islands unless you ask it to in the app.
 
 `pulo stop` turns the automatic stop back on.
 
 ## Mac app
 
-One window. The left side lists projects and their workspaces. The right side shows the selected one.
+One window. The left side lists projects and their islands. The right side shows the selected one.
 
-- **Workspace:** status, branch, connected agent, uncommitted files, app URLs, services, live logs and the current operation's steps
+- **Island:** status, branch, connected agent, uncommitted files, app URLs, services, live logs and the current operation's steps
 - **This Mac:** every listening port and its owner, grouped by project, plus the disk space Pulo uses
 - **Actions:** new, open URL, copy path, copy connection string, start, stop, restart, reset, destroy
-- **States to design:** first launch, no project, no workspaces, creating, ready, stopped, failed with the failing step, daemon unreachable
+- **States to design:** first launch, no project, no islands, creating, ready, stopped, failed with the failing step, daemon unreachable
 - **Keyboard:** `⌘N` new, `⌘R` reset, `⌘⌫` destroy, `⌘L` logs, arrow keys to move
 - **Confirmation:** destroy always asks; reset asks only when it would discard code
 
@@ -371,9 +371,9 @@ Remove looks for unsaved work again after you say yes, and asks once more if an 
 
 Visual direction: pure Mac. Grouped cards as in System Settings, system colours and text styles, one accent (Pulo's sea green, unless the person picked their own), no gradients or glow of ours. A state always has a shape and a word, never only a colour. A message at the top of a page comes with the buttons that do what it advises. Closing the window leaves the daemon running.
 
-## Workspace lifecycle
+## Island lifecycle
 
-Each operation is a list of recorded steps that are safe to run twice, so a crash is recoverable. One operation runs per workspace at a time.
+Each operation is a list of recorded steps that are safe to run twice, so a crash is recoverable. One operation runs per island at a time.
 
 | Status | Meaning | Allowed next |
 | --- | --- | --- |
@@ -399,11 +399,11 @@ Each operation is a list of recorded steps that are safe to run twice, so a cras
 
 | What | Address |
 | --- | --- |
-| App, by name | `http://<app>.<workspace>.<project>.localhost:7700` |
+| App, by name | `http://<app>.<island>.<project>.localhost:7700` |
 | App, direct | `http://localhost:<port>` |
 | Service | `127.0.0.1:<port>` |
 
-- Ports come from 41000–41999. Pulo checks that each is free and keeps it for the life of the workspace.
+- Ports come from 41000–41999. Pulo checks that each is free and keeps it for the life of the island.
 - The proxy is part of the daemon and supports WebSockets. It accepts only hostnames it knows.
 - Chrome and Firefox resolve `.localhost` names themselves, but other tools vary, so `${apps.*.url}` always gives the direct address.
 - Dev servers may listen on IPv6 only, so health checks and the proxy try both `127.0.0.1` and `::1`.
@@ -434,15 +434,15 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 ```text
 ~/.pulo/                    # mode 0700
 ├── pulo.sock               # API, mode 0600
-├── state.db                # projects, workspaces, ports, operations, events
+├── state.db                # projects, islands, ports, operations, events
 ├── secrets.json            # generated passwords, mode 0600
 ├── images/                 # downloaded layers, by digest
 ├── vm/                     # kernel and guest
 ├── boxes/                  # one folder per VM: settings, disk and service logs
 ├── seeds/<project>/        # seed disks
-├── logs/<workspace>/       # setup, seed and app logs
+├── logs/<island>/          # setup, seed and app logs
 ├── backups/<project>/      # copied files you had changed before a reset with --code
-└── worktrees/<project>/<workspace>/
+└── worktrees/<project>/<island>/
 ```
 
 State is in SQLite, with foreign keys turned on for every connection. App logs rotate at 10 MB, keeping one old file. Pulo keeps the latest 10,000 events.
@@ -492,13 +492,13 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 
 **Done when** `pulo` can pull, run, stop and remove Postgres, Valkey and Mailpit on a Mac with no Docker, and one VM can't reach another.
 
-### M2: Workspaces (done)
+### M2: Islands (done)
 
 **Done when** the demo works in the terminal: destroy one agent's data, restore it, and the other two serve every request without a failure.
 
 ### M3: Agents (done)
 
-**Done when** an agent sets up its own workspace through MCP, sees the ports other agents use, and leaves nothing running after it disconnects.
+**Done when** an agent sets up its own island through MCP, sees the ports other agents use, and leaves nothing running after it disconnects.
 
 ### M4: Mac app (done)
 
@@ -520,12 +520,12 @@ A README that opens with the demo and states the security limits, a signed and n
 | --- | --- |
 | Unit | Manifest rules, names, step order, port choice, image parsing |
 | Hostile input | Broken manifests, wrong digests, layers that try to escape their folder, downloads and unpacking cut off halfway |
-| Isolation | From inside a container: reach another workspace, the Mac, the API socket, the private channel or extra privileges |
+| Isolation | From inside a container: reach another island, the Mac, the API socket, the private channel or extra privileges |
 | Failure | Every step of create, reset and destroy failing, then a retry |
 | Crash | Kill the daemon, guest and VM during each operation |
 | End to end | A script that performs the demo |
 
-Cases that are easy to miss: two creates at once, a reset during an open transaction, a deleted worktree folder, a port taken while a workspace was stopped, a full data disk, the Mac going to sleep, and an agent that crashes instead of disconnecting.
+Cases that are easy to miss: two creates at once, a reset during an open transaction, a deleted worktree folder, a port taken while an island was stopped, a full data disk, the Mac going to sleep, and an agent that crashes instead of disconnecting.
 
 ## Risks
 

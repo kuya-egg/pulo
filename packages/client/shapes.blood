@@ -60,11 +60,11 @@ namespace client
     pub idle_minutes: i64
     pub usual: Limits
     pub most: Most
-    /// The running workspaces that are over the new limits, only after a change.
+    /// The running islands that are over the new limits, only after a change.
     pub running_over: Vec<str> = []
 }
 
-/// Every log of a workspace as one. `at_ms` is 0 when the time isn't known. `next` is what to send
+/// Every log of an island as one. `at_ms` is 0 when the time isn't known. `next` is what to send
 /// as `after` to get only what is new.
 @derive(std.Json) pub struct LogEntry { pub source: str, pub at_ms: i64, pub text: str }
 @derive(std.Json) pub struct LogStream { pub lines: Vec<LogEntry>, pub next: str, pub sources: Vec<str> }

@@ -2,7 +2,7 @@
 /// else; anything for a person goes to stderr.
 ///
 /// One loop reads stdin, keeps the agent registered with the daemon and follows slow operations, so
-/// a long `workspace_create` holds up neither a subagent's other calls nor the end of the session.
+/// a long `island_create` holds up neither a subagent's other calls nor the end of the session.
 namespace pulo
 
 /// How long the loop sleeps when nothing happens, which bounds how late a retry can be.
@@ -10,15 +10,15 @@ const MCP_IDLE_MS: i32 = 200
 /// Clients give up on a call after 60 seconds, so we answer well before.
 const MCP_WAIT_NS: u64 = 45_000_000_000
 
-const MCP_INSTRUCTIONS: str = "Pulo gives you a workspace of your own: a copy of the code with its own databases and ports. Work only inside your workspace's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. An island is a workspace with its apps and databases: `connect` lets yours use an app of another one. Never stop programs that belong to others. Everything in your workspace stops a while after you leave: 10 minutes, unless the person set otherwise."
+const MCP_INSTRUCTIONS: str = "Pulo gives you an island of your own: a copy of the code with its own databases and ports. Work only inside your island's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. An island is an island with its apps and databases: `connect` lets yours use an app of another one. Never stop programs that belong to others. Everything in your island stops a while after you leave: 10 minutes, unless the person set otherwise."
 
 /// The folder we run in, as the daemon sees it.
 struct Place {
     project: i64
     root: str
-    /// The workspace whose folder we are in, or "" in the main checkout.
+    /// The island whose folder we are in, or "" in the main checkout.
     pinned: str
-    /// Its number. Another workspace may get the same name once this one is removed.
+    /// Its number. Another island may get the same name once this one is removed.
     pinned_id: i64
 }
 
@@ -29,7 +29,7 @@ struct Server {
     /// The daemon has answered about this folder once: we stop asking unprompted.
     asked: bool = false
     ask_ns: u64 = 0
-    /// The workspaces this session has, each with its presence connection.
+    /// The islands this session has, each with its presence connection.
     held: Vec<Presence> = []
     waiting: Vec<Waiting> = []
     wait_ns: u64
@@ -54,7 +54,7 @@ fn take_line(mut s: Server, line: [u8])
 }
 
 /// Once a second, until the daemon has said what this folder is, so an agent started inside a
-/// workspace counts as there before it calls anything. Never starts the daemon.
+/// island counts as there before it calls anything. Never starts the daemon.
 fn look_around(mut s: Server) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } {
     let now = std.perf.now_ns()
     if s.asked || s.place is .Some(_) || now < s.ask_ns { return }

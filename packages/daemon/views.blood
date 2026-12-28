@@ -13,7 +13,7 @@ namespace daemon
 @derive(std.Json) struct LinkShown { name: str, to: i64, island: str, app: str, url: str, status: str, replaces: bool }
 @derive(std.Json) struct UsesShown { from: str, to: str }
 @derive(std.Json) struct OperationShown { id: i64, workspace: i64, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
-@derive(std.Json) struct WorkspaceShown {
+@derive(std.Json) struct IslandShown {
     id: i64
     project: i64
     name: str
@@ -32,8 +32,8 @@ namespace daemon
     operation: Option<OperationShown>
     error: str
 }
-@derive(std.Json) struct WorkspaceList { workspaces: Vec<WorkspaceShown> }
-@derive(std.Json) struct Overview { projects: Vec<ProjectShown>, workspaces: Vec<WorkspaceShown> }
+@derive(std.Json) struct IslandList { workspaces: Vec<IslandShown> }
+@derive(std.Json) struct Overview { projects: Vec<ProjectShown>, workspaces: Vec<IslandShown> }
 @derive(Copy, std.Json) struct Disk { bytes: i64, free: i64 }
 @derive(std.Json) struct Changes { changes: Vec<str> }
 @derive(std.Json) struct EnvShown { env: Vec<str> }
@@ -57,7 +57,7 @@ fn operation_shown(o: Op) -> OperationShown {
     let steps = o.steps.clone()
     // A running step holds when it started, not how long it took.
     for i in 0..steps.len() { if steps[i].ms < 0 { steps[i].ms = 0 } }
-    OperationShown { id: o.id, workspace: o.workspace, kind: o.kind.clone(), status: o.status.clone(), steps: move steps, error: move problem, notes: o.notes.clone() }
+    OperationShown { id: o.id, workspace: o.island, kind: o.kind.clone(), status: o.status.clone(), steps: move steps, error: move problem, notes: o.notes.clone() }
 }
 
 /// How long an app's word about itself is good for in the overview, which the window asks for every
@@ -76,7 +76,7 @@ fn unwell_lately(home: str, p: Proc, a: App) -> bool needs { std.sys.Clock, std.
 }
 
 /// `lately`: what an app said a moment ago will do.
-fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
+fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> IslandShown
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     let op = latest_op(home, w.id)?
     let running = if op is .Some(o) && o.status == "running" { o.kind.clone() } else { "" }
@@ -127,7 +127,7 @@ fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
     // The variables that lead to another island, so no longer to what pulo.yaml says.
     let linked: Vec<str> = []
     for l in links_of(home, w.id)? {
-        let .Some(other) = find_workspace(home, l.target)? else { continue }
+        let .Some(other) = find_island(home, l.target)? else { continue }
         let port: i64 = 0
         for a in apps(home, other.id)? { if a.name == l.app { port = a.port } }
         let ready = port != 0 && other.state == "ready" && listening(port)
@@ -142,7 +142,7 @@ fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
     if op is .Some(o) { operation = .Some(operation_shown(o)) }
     let commands: Vec<ProgramShown> = []
     for p in programs { if p.app.is_empty() { commands.push(program_shown(p)) } }
-    WorkspaceShown {
+    IslandShown {
         id: w.id, project: w.project, name: w.name.clone(), status: status.clone(), branch: w.branch.clone(), path: w.path.clone()
         kept: w.kept, by_agent: made_by_agent(home, w.id)?, agents: w.agents, changes: changes, services: move services, apps: move shown_apps, programs: move commands
         links: move links, uses: move uses, operation: move operation, error: w.error.clone()

@@ -2,7 +2,7 @@
 /// refuses and says why.
 namespace daemon
 
-/// The state of a workspace's folder.
+/// The state of an island's folder.
 enum Checkout {
     /// Nothing is there, or an empty folder.
     Absent
@@ -45,7 +45,7 @@ fn text_or_nothing(path: str) -> str needs { std.sys.Fs } {
     read ?? ""
 }
 
-/// What is at the workspace's path. Git is only run there once this says it is ours: a `.git`
+/// What is at the island's path. Git is only run there once this says it is ours: a `.git`
 /// pointing anywhere else could make it run whatever that repository's settings say.
 fn checkout(root: str, path: str) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
     let .Some(at) = lstat(path)? else { return .Absent }
@@ -220,7 +220,7 @@ fn record_copies(home: str, w: Ws, entries: Vec<str>) needs { std.sys.Clock, std
 fn keep_edited_copies(home: str, p: Project, w: Ws) -> str needs { Sys, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let edited = edited_copies(home, p, w)?
     if edited.is_empty() { return "" }
-    // Outside the workspace's own folders, so that removing it later doesn't take them.
+    // Outside the island's own folders, so that removing it later doesn't take them.
     let dir = "$home/backups/${p.name}/${w.name}-${now_ms() / 1000}"
     make_dirs(dir)?
     provide { std.mem.Arena } {

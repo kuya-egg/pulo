@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The workspace commands against a pretend daemon (tests/fake_daemon.py). Build first: tools/build.sh.
+"""The island commands against a pretend daemon (tests/fake_daemon.py). Build first: tools/build.sh.
 
 commands.py [CASE...]   runs all cases at once, or only those named. Stops itself after 45 seconds.
 
@@ -136,7 +136,7 @@ def connect():
     assert read(c.root + "/.codex/config.toml") == FRESH_TOML
     agents = read(c.root + "/AGENTS.md")
     assert agents.startswith("<!-- pulo -->\nThis project uses Pulo") and agents.endswith("<!-- /pulo -->\n"), agents
-    assert "workspace_create" in agents and "port_request" in agents and "Never stop a program" in agents
+    assert "island_create" in agents and "port_request" in agents and "Never stop a program" in agents
     before = [read(c.root + "/" + f) for f in (".mcp.json", ".cursor/mcp.json", ".codex/config.toml", "AGENTS.md")]
     # Twice changes nothing: nothing is asked and nothing is written.
     again = c.run("init", "--yes").stdout
@@ -323,7 +323,7 @@ def new():
         assert both["operation"]["status"] == "done" and both["workspace"]["name"] == "agent-2", both
         assert posted(fake, "/workspaces")[-1] == {"name": "agent-2", "from": "main", "reuse_branch": True}
         assert "already exists" in c.run("new", "agent-1", code=1).stderr
-        assert "can't be a workspace name" in c.run("new", "Bad", code=2).stderr
+        assert "can't be an island name" in c.run("new", "Bad", code=2).stderr
         # On a terminal the running step has a line of its own, which is then replaced.
         fake.step_seconds, fake.detail = 0.3, "pulling postgres"
         live = c.terminal("new", "agent-3")
@@ -350,7 +350,7 @@ def failing():
 def reading():
     c = Case()
     with c.fake() as fake:
-        assert "No workspaces" in c.run("ls").stdout
+        assert "No islands" in c.run("ls").stdout
         one = fake.add("agent-1", changes=2, programs=[{"id": 1, "command": "npm test", "pid": 4001, "port": 50901, "status": "running"}])
         fake.add("agent-2", status="failed", apps=[], error="setup failed", path=c.home + "/a b/\u00e9  c")
         table = c.run("ls").stdout.splitlines()
@@ -369,8 +369,8 @@ def reading():
         assert "GREETING" not in show and "PATH=" not in show, show
         assert c.run("env", cwd=one["path"]).stdout.startswith("PATH=")
         assert json.loads(c.run("show", "agent-1", "--json").stdout)["id"] == 1
-        assert "Say which workspace" in c.run("show", code=2).stderr
-        assert "no workspace called nope" in c.run("path", "nope", code=1).stderr
+        assert "Say which island" in c.run("show", code=2).stderr
+        assert "no island called nope" in c.run("path", "nope", code=1).stderr
         fake.ports = [{"port": 50005, "address": "127.0.0.1", "pid": 77, "program": "node", "workspace": "agent-1", "managed": True, "project": "notes"},
                       {"port": 5000, "address": "*", "pid": 8, "program": "other", "workspace": "", "managed": False, "project": ""}]
         ports = c.run("ports").stdout.splitlines()
@@ -429,7 +429,7 @@ def logs():
         no_controls(c.run("logs", "agent-1", "--json").stdout)
         fake.stream = [("web", "n%d" % i) for i in range(250)]
         assert c.run("logs", "agent-1").stdout.splitlines() == ["web | n%d" % i for i in range(150, 250)]
-        # Followed: what is new, all of it, until the workspace is gone.
+        # Followed: what is new, all of it, until the island is gone.
         everything = subprocess.Popen([PULO, "logs", "agent-1", "-f"], env=c.env, cwd=c.root, stdout=subprocess.PIPE)
         try:
             def until(text):
@@ -560,7 +560,7 @@ def stats():
         assert "2.0 GB of the 12.0 GB" in "\n".join(lines)
         one = json.loads(c.run("stats", "agent-2", "--json").stdout)
         assert [w["id"] for w in one["workspaces"]] == [2] and one["limit"]["memory"] == 12884901888, one
-        assert "no workspace called nope" in c.run("stats", "nope", code=1).stderr
+        assert "no island called nope" in c.run("stats", "nope", code=1).stderr
 
 
 def settings():
@@ -619,7 +619,7 @@ def daemon():
         stopper = subprocess.Popen([PULO, "daemon", "stop"], env=c.env, stdout=subprocess.PIPE, text=True)
         assert fake.wait(timeout=5) == -signal.SIGTERM
         # The pretend daemon leaves its socket file; a connection to it is refused.
-        assert "Workspaces keep running" in stopper.communicate(timeout=10)[0]
+        assert "Islands keep running" in stopper.communicate(timeout=10)[0]
     finally:
         fake.kill()
     long = dict(c.env, PULO_HOME="/tmp/" + "x" * 120)

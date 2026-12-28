@@ -2,14 +2,14 @@
 namespace daemon
 
 const LEAST_MEMORY_MB: i64 = 1024
-/// A terabyte: more than this left free would refuse every workspace on any Mac.
+/// A terabyte: more than this left free would refuse every island on any Mac.
 const MOST_KEEP_FREE_MB: i64 = 1048576
 /// A week.
 const MOST_IDLE_MINUTES: i64 = 10080
 
-/// `memory_mb` is for all running workspaces' VMs together, `cpus` the most cores one of them may
-/// have, `keep_free_mb` what the disk must have left to make a workspace, and `idle_minutes` how long
-/// after its last agent left a workspace is stopped, 0 for never.
+/// `memory_mb` is for all running islands' VMs together, `cpus` the most cores one of them may
+/// have, `keep_free_mb` what the disk must have left to make an island, and `idle_minutes` how long
+/// after its last agent left an island is stopped, 0 for never.
 @derive(Copy, std.Json) struct Settings { memory_mb: i64, cpus: i64, keep_free_mb: i64, idle_minutes: i64 }
 @derive(Copy, std.Json) struct Most { memory_mb: i64, cpus: i64 }
 @derive(std.Json) struct SettingsShown {
@@ -19,7 +19,7 @@ const MOST_IDLE_MINUTES: i64 = 10080
     idle_minutes: i64
     usual: Settings
     most: Most
-    /// Only after a change: the running workspaces that are over the new limits.
+    /// Only after a change: the running islands that are over the new limits.
     @std.Json(omit_empty)
     running_over: Option<Vec<str>>
 }

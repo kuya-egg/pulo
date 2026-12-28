@@ -1,4 +1,4 @@
-/// Workspaces: records, the API, operations, programs, ports and cleanup.
+/// Islands: records, the API, operations, programs, ports and cleanup.
 Package {
     name: "daemon"
     version: "0.1.0"

@@ -8,7 +8,7 @@ const TRIES: i64 = 5
 const FIOCLEX: u64 = 0x20006601
 
 /// An agent's open connection. It ends when the agent does, however that happens.
-struct Agent { fd: i32, workspace: i64, heard: std.bytes.Bytes }
+struct Agent { fd: i32, island: i64, heard: std.bytes.Bytes }
 
 /// Starts `pulo daemon work OP`. Like any program it waits at a gate until it has been written down.
 fn spawn_worker(home: str, lib: str, op: i64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
@@ -16,7 +16,7 @@ fn spawn_worker(home: str, lib: str, op: i64) needs { Sys, boxes.Sys, engine.Pos
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", "IFS= read -r go && [ \"$$go\" = go ] && PULO_HOME=\"$$2\" PULO_LIB=\"$$3\" exec \"$$0\" daemon work \"$$1\"", program, "$op", home.clone(), lib.clone()]
     // Not wherever the daemon happened to be started: what a worker starts inherits this, and a
-    // program listening from inside a worktree is stopped with that workspace.
+    // program listening from inside a worktree is stopped with that island.
     cmd.cwd = home.clone()
     let log = std.sys.Stream.File { path: "$home/daemon.log", append: true }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: move log, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
@@ -64,14 +64,14 @@ fn drop_operation(home: str, o: Op) needs { std.sys.Clock, std.sys.Fs } fails { 
     let problem = std.json.encode(Problem { code: "internal", message: message.clone(), hint: "See daemon.log, then try again." })
     let steps = o.steps.clone()
     for i in 0..steps.len() { if steps[i].status == "running" { steps[i].status = "failed"; steps[i].ms = 0 } }
-    let _ = change(home, "UPDATE workspaces SET state = 'failed', error = ? WHERE id = ?", [txt(message), num(o.workspace)])?
+    let _ = change(home, "UPDATE workspaces SET state = 'failed', error = ? WHERE id = ?", [txt(message), num(o.island)])?
     let _ = change(home, "UPDATE operations SET status = 'failed', steps = ?, error = ? WHERE id = ?", [txt(std.json.encode(steps)), txt(problem), num(o.id)])?
 }
 
-/// Stops the workspaces whose agents have been gone long enough: as long as the person set, unless
+/// Stops the islands whose agents have been gone long enough: as long as the person set, unless
 /// `fixed` milliseconds are given, which tests do.
 fn check_idle(home: str, lib: str, fixed: Option<i64>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
-    for w in workspaces(home)? {
+    for w in islands(home)? {
         if w.kept || w.agents > 0 || w.idle_since == 0 { continue }
         // Asked only now: this runs many times a second, and mostly nothing is waiting.
         let grace = match fixed {
@@ -97,14 +97,14 @@ fn ready(fd: i32) -> bool needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } {
 
 fn say(fd: i32, line: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc } { let _ = Sys.write(fd, std.bytes.of_str(line)) catch { std.os.Errno { .. } => 0i64 } }
 
-/// Lets agents in, and notices when they go. An agent sends its workspace's number and a newline.
+/// Lets agents in, and notices when they go. An agent sends its island's number and a newline.
 fn check_agents(home: str, listener: i32, mut agents: Vec<Agent>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     while ready(listener) {
         let fd = Sys.accept(listener, .None, .None) catch { std.os.Errno { .. } => { break } }
         // A program that inherited this would hold it open when we die, and the agent would never
         // know to connect again.
         let _ = Sys.ioctl(fd, FIOCLEX)
-        agents.push(Agent { fd: fd, workspace: 0, heard: std.bytes.Bytes.new() })
+        agents.push(Agent { fd: fd, island: 0, heard: std.bytes.Bytes.new() })
     }
     let part: Vec<u8> = Vec.filled<u8>(64, 0)
     let i = agents.len()
@@ -113,25 +113,25 @@ fn check_agents(home: str, listener: i32, mut agents: Vec<Agent>) needs { Sys, b
         if !ready(agents[i].fd) { continue }
         let n = Sys.read(agents[i].fd, mut part) catch { std.os.Errno { .. } => 0i64 }
         let keep = n > 0
-        if keep && agents[i].workspace == 0 {
+        if keep && agents[i].island == 0 {
             agents[i].heard.push_bytes(part[0..n.to_u64()])
             let line = std.text.from_utf8_slice(agents[i].heard.view_of()) ?? "?"
             if line.ends_with("\n") {
                 let id = std.num.parse_i64(line.trim()) ?? 0
-                if find_workspace(home, id)? is .Some(_) {
+                if find_island(home, id)? is .Some(_) {
                     let _ = change(home, "UPDATE workspaces SET agents = agents + 1, idle_since = 0 WHERE id = ?", [num(id)])?
-                    agents[i].workspace = id
+                    agents[i].island = id
                     say(agents[i].fd, "ok\n")
                 } else {
-                    say(agents[i].fd, "error no such workspace\n")
+                    say(agents[i].fd, "error no such island\n")
                     keep = false
                 }
             } else if agents[i].heard.len() > 64 { keep = false }
         }
         if !keep {
             let _ = Sys.close(agents[i].fd)
-            if agents[i].workspace != 0 {
-                let _ = change(home, "UPDATE workspaces SET agents = agents - 1, idle_since = CASE WHEN agents = 1 THEN ? ELSE 0 END WHERE id = ?", [num(now_ms()), num(agents[i].workspace)])?
+            if agents[i].island != 0 {
+                let _ = change(home, "UPDATE workspaces SET agents = agents - 1, idle_since = CASE WHEN agents = 1 THEN ? ELSE 0 END WHERE id = ?", [num(now_ms()), num(agents[i].island)])?
             }
             let _ = try agents.swap_remove(i)
         }

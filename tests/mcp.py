@@ -19,7 +19,7 @@ from fake_daemon import Fake, Refused
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
-TOOLS = {"workspace_info", "workspace_list", "workspace_create", "workspace_start", "workspace_reset", "ports",
+TOOLS = {"island_info", "island_list", "island_create", "island_start", "island_reset", "ports",
          "port_request", "logs", "restart", "run", "stop", "connect", "disconnect"}
 
 homes = []
@@ -150,18 +150,18 @@ def case_catalog():
         tools = {t["name"]: t for t in mcp.ask("tools/list", {})["result"]["tools"]}
         assert set(tools) == TOOLS, set(tools)
         read_only = {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]}
-        assert read_only == {"workspace_info", "workspace_list", "ports", "logs"}, read_only
-        assert tools["workspace_reset"]["annotations"]["destructiveHint"] is True
-        assert tools["workspace_create"]["annotations"]["destructiveHint"] is False
+        assert read_only == {"island_info", "island_list", "ports", "logs"}, read_only
+        assert tools["island_reset"]["annotations"]["destructiveHint"] is True
+        assert tools["island_create"]["annotations"]["destructiveHint"] is False
         # Without a project, ports still works and everything else says why.
         text, shown = mcp.call("ports")
         assert "postgres" in text and "\x1b" not in text and shown["ports"][0]["port"] == 5432, text
-        for tool, arguments in (("workspace_info", {}), ("workspace_list", {}), ("workspace_create", {"name": "a"})):
+        for tool, arguments in (("island_info", {}), ("island_list", {}), ("island_create", {"name": "a"})):
             text, shown = mcp.refused(tool, **arguments)
             assert "pulo.yaml" in text and "pulo init" in text and shown["error"]["code"] == "invalid_manifest", text
         # The folder is looked up again until there is a project.
         daemon.refuse_open = None
-        assert "No workspaces" in mcp.call("workspace_list")[0]
+        assert "No islands" in mcp.call("island_list")[0]
         mcp.close()
 
 
@@ -182,10 +182,10 @@ def case_main_checkout():
     with Daemon(home) as daemon:
         daemon.add("theirs", kept=True)
         mcp = Mcp(home, daemon.root)
-        text, _ = mcp.refused("workspace_info")
-        assert "workspace_create" in text, text
+        text, _ = mcp.refused("island_info")
+        assert "island_create" in text, text
         daemon.step_seconds = 0.05
-        n = mcp.start("workspace_create", name="alpha")
+        n = mcp.start("island_create", name="alpha")
         until("presence while creating", lambda: daemon.agents(2) == 1)
         assert daemon.workspaces[2]["status"] != "ready"
         text, shown = mcp.result(n)
@@ -195,45 +195,45 @@ def case_main_checkout():
         assert daemon.bodies("/workspaces")[0] == {"name": "alpha", "from": "", "reuse_branch": False, "by_agent": True}
         assert daemon.hellos == ["2\n"], daemon.hellos
 
-        text, shown = mcp.call("workspace_info")
-        assert "DATABASE_URL=postgres://" in text and len(shown["env"]) == 5 and shown["workspace"]["path"] == path, text
-        text, _ = mcp.refused("workspace_info", workspace="theirs")
+        text, shown = mcp.call("island_info")
+        assert "DATABASE_URL=postgres://" in text and len(shown["env"]) == 5 and shown["island"]["path"] == path, text
+        text, _ = mcp.refused("island_info", island="theirs")
         assert "alpha" in text and daemon.agents(1) == 0, text
-        text, _ = mcp.refused("workspace_create", name="alpha")
+        text, _ = mcp.refused("island_create", name="alpha")
         assert "already have" in text, text
 
-        mcp.call("workspace_create", name="beta")
+        mcp.call("island_create", name="beta")
         until("presence in both", lambda: daemon.agents(2) == 1 and daemon.agents(3) == 1)
-        text, _ = mcp.refused("workspace_info")
+        text, _ = mcp.refused("island_info")
         assert "alpha, beta" in text, text
-        text, shown = mcp.call("workspace_list")
-        assert [w["name"] for w in shown["workspaces"]] == ["theirs", "alpha", "beta"], shown
-        assert shown["workspaces"][1]["agents"] == 1 and "s3cret" not in json.dumps(shown) + text, shown
+        text, shown = mcp.call("island_list")
+        assert [w["name"] for w in shown["islands"]] == ["theirs", "alpha", "beta"], shown
+        assert shown["islands"][1]["agents"] == 1 and "s3cret" not in json.dumps(shown) + text, shown
 
         daemon.logs["web"] = (["\x1b[32mlistening\x1b[0m"], "/nowhere")
-        text, shown = mcp.call("logs", workspace="alpha", name="web", lines=10)
+        text, shown = mcp.call("logs", island="alpha", name="web", lines=10)
         assert text == "listening" and shown["lines"] == ["listening"], text
-        mcp.refused("logs", workspace="alpha", name="../x")
-        mcp.refused("logs", workspace="alpha", name="web", lines=501)
-        mcp.refused("run", workspace="alpha", command=" ")
-        text, shown = mcp.call("run", workspace="alpha", command="npm run worker")
+        mcp.refused("logs", island="alpha", name="../x")
+        mcp.refused("logs", island="alpha", name="web", lines=501)
+        mcp.refused("run", island="alpha", command=" ")
+        text, shown = mcp.call("run", island="alpha", command="npm run worker")
         assert shown["program"]["port"] == 50901 and "run-1" in text, text
-        text, shown = mcp.call("stop", workspace="alpha", id=1)
+        text, shown = mcp.call("stop", island="alpha", id=1)
         assert shown["program"]["status"] == "exited", text
-        text, shown = mcp.call("port_request", workspace="beta")
-        assert shown == {"workspace": "beta", "port": 41007}, shown
-        text, shown = mcp.call("restart", workspace="alpha", name="web")
+        text, shown = mcp.call("port_request", island="beta")
+        assert shown == {"island": "beta", "port": 41007}, shown
+        text, shown = mcp.call("restart", island="alpha", name="web")
         assert shown["done"] and daemon.bodies("/restart") == [{"name": "web"}], text
-        text, shown = mcp.call("workspace_reset", workspace="alpha")
+        text, shown = mcp.call("island_reset", island="alpha")
         assert shown["done"] and daemon.bodies("/reset") == [{"code": False}] and "code is untouched" in text, text
 
         daemon.workspaces[2]["status"] = "stopped"
-        assert "workspace_start" in mcp.call("workspace_info", workspace="alpha")[0]
-        assert mcp.call("workspace_start", workspace="alpha")[1]["workspace"]["status"] == "ready"
+        assert "island_start" in mcp.call("island_info", island="alpha")[0]
+        assert mcp.call("island_start", island="alpha")[1]["island"]["status"] == "ready"
 
         # A person removed one: it is forgotten, and the other is the default again.
         del daemon.workspaces[3]
-        assert mcp.call("workspace_info")[1]["workspace"]["name"] == "alpha"
+        assert mcp.call("island_info")[1]["island"]["name"] == "alpha"
         mcp.close()
         until("presence ends with the client", lambda: not daemon.presence)
 
@@ -248,24 +248,24 @@ def case_islands():
         mcp = Mcp(home, mine["path"])
         text, shown = mcp.call("connect", to="shop/prices")
         assert "link API_URL: http://localhost:41005  app api of island prices, ready" in text, text
-        assert shown["workspace"]["links"][0]["url"] == "http://localhost:41005" and daemon.bodies("/links") == [{"to": theirs["id"], "app": "", "name": ""}]
-        assert "link API_URL" in mcp.call("workspace_info")[0]
+        assert shown["island"]["links"][0]["url"] == "http://localhost:41005" and daemon.bodies("/links") == [{"to": theirs["id"], "app": "", "name": ""}]
+        assert "link API_URL" in mcp.call("island_info")[0]
         text, _ = mcp.call("connect", to="other", app="web", name="WEB_URL")
         assert daemon.bodies("/links")[-1] == {"to": 3, "app": "web", "name": "WEB_URL"} and "WEB_URL" in text, text
         text, shown = mcp.call("disconnect", name="WEB_URL")
-        assert [x["name"] for x in shown["workspace"]["links"]] == ["API_URL"] and "removed" in text, text
+        assert [x["name"] for x in shown["island"]["links"]] == ["API_URL"] and "removed" in text, text
         text, shown = mcp.refused("connect", to="nope")
         assert "no island called nope" in text and "shop/prices (api)" in text, text
         mcp.refused("disconnect", name="../x")
         mcp.refused("disconnect", name="NOPE")
         # Only ever for its own island.
-        assert "mine only" in mcp.refused("connect", to="prices", workspace="other")[0]
-        assert "mine only" in mcp.refused("disconnect", name="API_URL", workspace="other")[0]
+        assert "mine only" in mcp.refused("connect", to="prices", island="other")[0]
+        assert "mine only" in mcp.refused("disconnect", name="API_URL", island="other")[0]
         assert not [r for r in daemon.requests if r[0] != "GET" and r[1].startswith(("/v1/workspaces/1/", "/v1/workspaces/3/"))]
         hostile = "\x1b[31mred\x1b[0m\u202e"
         mine["links"] = [{"name": hostile, "to": 1, "island": hostile, "app": hostile, "url": hostile, "status": hostile}]
         theirs["name"] = hostile
-        for text in (mcp.call("workspace_info")[0], mcp.refused("connect", to="nope")[0]):
+        for text in (mcp.call("island_info")[0], mcp.refused("connect", to="nope")[0]):
             assert "\x1b" not in text and "\u202e" not in text and "red" in text, repr(text)
         mcp.close()
 
@@ -279,16 +279,16 @@ def case_pinned():
         os.mkdir(inside)
         mcp = Mcp(home, inside)
         until("presence without a call", lambda: daemon.agents(1) == 1)
-        assert mcp.call("workspace_info")[1]["workspace"]["name"] == "mine"
-        assert mcp.call("workspace_info", workspace="mine")[1]["workspace"]["id"] == 1
-        for tool in ("workspace_info", "workspace_reset", "workspace_start"):
-            assert "theirs" in mcp.refused(tool, workspace="theirs")[0]
-        assert "main checkout" in mcp.refused("workspace_create", name="more")[0]
+        assert mcp.call("island_info")[1]["island"]["name"] == "mine"
+        assert mcp.call("island_info", island="mine")[1]["island"]["id"] == 1
+        for tool in ("island_info", "island_reset", "island_start"):
+            assert "theirs" in mcp.refused(tool, island="theirs")[0]
+        assert "main checkout" in mcp.refused("island_create", name="more")[0]
         assert not daemon.bodies("/reset") and not daemon.bodies("/start") and not daemon.bodies("/workspaces")
-        assert len(mcp.call("workspace_list")[1]["workspaces"]) == 2
+        assert len(mcp.call("island_list")[1]["islands"]) == 2
         # Removed by a person, and its name given to someone else's.
         daemon.workspaces[3] = dict(daemon.workspaces.pop(1), id=3)
-        assert "removed" in mcp.refused("workspace_reset")[0] and not daemon.bodies("/reset")
+        assert "removed" in mcp.refused("island_reset")[0] and not daemon.bodies("/reset")
         until("it no longer counts as there", lambda: not daemon.presence)
         mcp.close()
 
@@ -303,12 +303,12 @@ def case_rejoin():
         daemon.add("persons", by_agent=False)  # `pulo new`: nobody is in it, and still it isn't an agent's
         mcp = Mcp(home, daemon.root)
         for name in ("kept", "busy", "persons"):
-            text, shown = mcp.refused("workspace_create", name=name)
+            text, shown = mcp.refused("island_create", name=name)
             assert shown["error"]["code"] == "name_taken" and "another name" in text and "pulo rm" not in text, text
-        text, shown = mcp.call("workspace_create", name="old")
-        assert shown["joined"] and shown["workspace"]["status"] == "ready" and "back" in text, text
+        text, shown = mcp.call("island_create", name="old")
+        assert shown["joined"] and shown["island"]["status"] == "ready" and "back" in text, text
         assert daemon.bodies("/start") == [{"by_agent": True}]
-        text, shown = mcp.call("workspace_create", name="idle")
+        text, shown = mcp.call("island_create", name="idle")
         assert shown["joined"] and len(daemon.bodies("/start")) == 1, text
         until("presence in the joined", lambda: daemon.agents(1) == 1 and daemon.agents(4) == 1)
         assert daemon.agents(2) == 0 and daemon.agents(3) == 0
@@ -320,25 +320,25 @@ def case_slow_and_failed():
     with Daemon(home) as daemon:
         mcp = Mcp(home, daemon.root, PULO_MCP_WAIT_MS="700")
         daemon.step_seconds = 5
-        n = mcp.start("workspace_create", name="slow")
+        n = mcp.start("island_create", name="slow")
         until("accepted", lambda: daemon.agents(1) == 1)
         # Another call is answered while that one waits.
-        other = mcp.start("workspace_list")
+        other = mcp.start("island_list")
         assert "slow" in mcp.result(other)[0] and n not in mcp.replies
         text, shown = mcp.result(n)
         assert shown["done"] is False and shown["steps"][0]["status"] == "running", shown
-        assert "workspace_info" in text and "check: running" in text and daemon.workspaces[1]["path"] in text, text
+        assert "island_info" in text and "check: running" in text and daemon.workspaces[1]["path"] in text, text
 
         daemon.step_seconds = 0.0
         daemon.fail = ("setup", "step_failed", "setup exited with 1.", "See the setup log.")
-        text, shown = mcp.refused("workspace_create", name="broken")
+        text, shown = mcp.refused("island_create", name="broken")
         assert text.startswith("broken: ") and "setup exited with 1." in text and "See the setup log." in text, text
-        assert shown["workspace"] == "broken", shown
+        assert shown["island"] == "broken", shown
         until("presence in the failed one", lambda: daemon.agents(2) == 1)
 
         daemon.fail = None
         daemon.trusted = False
-        text, shown = mcp.refused("workspace_create", name="new")
+        text, shown = mcp.refused("island_create", name="new")
         assert "pulo trust" in text and "Don't run it yourself" in text and shown["error"]["code"] == "not_trusted", text
 
         daemon.trusted = True
@@ -348,7 +348,7 @@ def case_slow_and_failed():
             raise Refused("over_limit", "big needs 2 GB, and 11 GB of the 12 GB you allow Pulo are in use.", "Stop what you can: slow (2 GB).")
 
         daemon.create = full
-        text, shown = mcp.refused("workspace_create", name="big")
+        text, shown = mcp.refused("island_create", name="big")
         daemon.create = create
         assert shown["error"]["code"] == "over_limit" and "Ask the person to make room" in text and "slow (2 GB)" in text, text
         mcp.close()
@@ -359,7 +359,7 @@ def case_stdin_closes_while_waiting():
     with Daemon(home) as daemon:
         daemon.step_seconds = 30
         mcp = Mcp(home, daemon.root)
-        mcp.start("workspace_create", name="slow")
+        mcp.start("island_create", name="slow")
         until("accepted", lambda: daemon.agents(1) == 1)
         mcp.close()
         until("presence gone", lambda: not daemon.presence)
@@ -377,7 +377,7 @@ def case_daemon_restarts():
         daemon.__enter__()
         until("presence again", lambda: daemon.agents(1) == 1, seconds=3)
         assert time.monotonic() - began < 2.5
-        assert mcp.call("workspace_info")[1]["workspace"]["name"] == "mine"
+        assert mcp.call("island_info")[1]["island"]["name"] == "mine"
         assert len(daemon.hellos) == 2, daemon.hellos
         mcp.close()
 
@@ -391,7 +391,7 @@ def case_no_daemon_at_first():
     with daemon:
         # Nothing was called: the agent is counted as soon as there is a daemon.
         until("presence once the daemon is up", lambda: daemon.agents(1) == 1)
-        assert mcp.call("workspace_info")[1]["workspace"]["name"] == "mine"
+        assert mcp.call("island_info")[1]["island"]["name"] == "mine"
         mcp.close()
 
 
@@ -399,20 +399,20 @@ def case_session_restart():
     home = new_home()
     with Daemon(home) as daemon:
         first = Mcp(home, daemon.root)
-        first.call("workspace_create", name="alpha")
+        first.call("island_create", name="alpha")
         until("presence", lambda: daemon.agents(1) == 1)
         second = Mcp(home, daemon.root)
-        text, shown = second.refused("workspace_create", name="alpha")
+        text, shown = second.refused("island_create", name="alpha")
         assert shown["error"]["code"] == "name_taken" and daemon.agents(1) == 1, text
         # A crash: nothing says goodbye, and the daemon still learns of it.
         first.proc.send_signal(signal.SIGKILL)
         first.proc.wait(timeout=3)
         until("presence dropped by the crash", lambda: daemon.agents(1) == 0)
         daemon.workspaces[1]["kept"] = True
-        assert second.refused("workspace_create", name="alpha")[1]["error"]["code"] == "name_taken"
+        assert second.refused("island_create", name="alpha")[1]["error"]["code"] == "name_taken"
         daemon.workspaces[1]["kept"] = False
-        text, shown = second.call("workspace_create", name="alpha")
-        assert shown["joined"] and shown["workspace"]["path"] in text, text
+        text, shown = second.call("island_create", name="alpha")
+        assert shown["joined"] and shown["island"]["path"] in text, text
         until("presence of the new session", lambda: daemon.agents(1) == 1)
         assert len(daemon.workspaces) == 1
         second.close()
@@ -429,10 +429,10 @@ def case_bad_lines():
             reply = mcp.message()
             assert reply["error"]["code"] == code, (line[:40], reply)
         assert mcp.ask("ping", {})["result"] == {}
-        assert "No workspaces" in mcp.call("workspace_list")[0]
+        assert "No islands" in mcp.call("island_list")[0]
         # Arguments of the wrong shape are tool errors, not the end.
         assert "Bad arguments" in mcp.refused("logs", lines="many")[0]
-        assert "error" in mcp.ask("tools/call", {"name": "workspace_destroy", "arguments": {}})
+        assert "error" in mcp.ask("tools/call", {"name": "island_destroy", "arguments": {}})
         mcp.close()
 
 

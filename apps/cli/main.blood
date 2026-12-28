@@ -109,8 +109,8 @@ pub fn main() -> u8 {
     } {
         // Output into `head` must not kill us.
         std.sys.Process.ignore_sigpipe()
-        // Workspace commands come first: they own the short names.
-        if parse_workspace(std.os.args()) is .Some(command) { return run_workspace(command) }
+        // Island commands come first: they own the short names.
+        if parse_island(std.os.args()) is .Some(command) { return run_island(command) }
         let command = parse(std.os.args()) catch {
             Usage { why } => {
                 std.sys.Stdio.eprintln("error: $why. Run 'pulo' for help.")

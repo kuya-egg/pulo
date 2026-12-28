@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agents, for real: they make their own workspaces of examples/demo-app over MCP, see each other's
+"""Agents, for real: they make their own islands of examples/demo-app over MCP, see each other's
 ports, and leave nothing running when they go, even when they or the daemon crash.
 
 agents.py            this script plays the agents
@@ -74,16 +74,16 @@ def nothing_left(daemon):
 def scripted():
     prepare()
     one = Agent(W.REPO)
-    assert "trust" in one.tool("workspace_create", error=True, name="agent-1")
+    assert "trust" in one.tool("island_create", error=True, name="agent-1")
     W.pulo("trust", "--yes")
-    made = W.timed("an agent makes its own workspace", lambda: one.tool("workspace_create", name="agent-1"))
-    assert made["done"] and made["workspace"]["status"] == "ready", made
-    info = one.tool("workspace_info")
-    folder, web = info["workspace"]["path"], info["workspace"]["apps"][0]["port"]
+    made = W.timed("an agent makes its own island", lambda: one.tool("island_create", name="agent-1"))
+    assert made["done"] and made["island"]["status"] == "ready", made
+    info = one.tool("island_info")
+    folder, web = info["island"]["path"], info["island"]["apps"][0]["port"]
 
     two = Agent(W.REPO)
-    W.timed("a second agent makes another", lambda: two.tool("workspace_create", name="agent-2"))
-    assert "agent-1" in two.tool("workspace_reset", error=True, workspace="agent-1")
+    W.timed("a second agent makes another", lambda: two.tool("island_create", name="agent-2"))
+    assert "agent-1" in two.tool("island_reset", error=True, island="agent-1")
     ran = one.tool("run", command=SERVER)["program"]
     until("its server answers", lambda: W.open_port(ran["port"]) and W.open_port(ran["port"] - 500))
     seen = {p["port"]: p for p in two.tool("ports")["ports"]}
@@ -93,42 +93,42 @@ def scripted():
     W.say("the second agent sees the ports of the first, and got a free one of its own")
 
     linked = W.timed("the second agent links its island to the first", lambda: two.tool("connect", to="agent-1"))
-    assert linked["workspace"]["links"][0]["url"] == "http://localhost:%d" % web, linked
-    assert "WEB_URL=http://localhost:%d" % web in two.tool("workspace_info")["env"]
+    assert linked["island"]["links"][0]["url"] == "http://localhost:%d" % web, linked
+    assert "WEB_URL=http://localhost:%d" % web in two.tool("island_info")["env"]
     two.tool("disconnect", name="WEB_URL")
-    assert not two.tool("workspace_info")["workspace"]["links"]
+    assert not two.tool("island_info")["island"]["links"]
 
     # Without telling Pulo, from its own shell, as agents often do.
     stray = subprocess.Popen(["python3", "-m", "http.server", str(kept - 100), "--bind", "127.0.0.1"], cwd=folder,
                              start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     W.started.append(stray)
     W.psql(url_of(info), "drop table notes")
-    assert one.tool("workspace_info")["workspace"]["status"] == "degraded"
-    W.timed("the agent resets its own data", lambda: one.tool("workspace_reset"))
+    assert one.tool("island_info")["island"]["status"] == "degraded"
+    W.timed("the agent resets its own data", lambda: one.tool("island_reset"))
     W.timed("and restarts its database", lambda: one.tool("restart", name="db"))
     assert W.NOTES in W.get(web)[1]
 
     # The daemon crashes: nobody loses anything, and the agents still count afterwards.
     daemon = json.loads(W.pulo("daemon", "status", "--json"))["pid"]
     os.kill(daemon, W.signal.SIGKILL)
-    assert one.tool("workspace_info")["workspace"]["status"] == "ready"
+    assert one.tool("island_info")["island"]["status"] == "ready"
     until("both agents are back", lambda: show("agent-1")["agents"] == show("agent-2")["agents"] == 1, 4)
     time.sleep(GRACE + 1)
     assert show("agent-1")["status"] == show("agent-2")["status"] == "ready"
-    W.say("the daemon was killed; both agents stayed, and so did their workspaces")
+    W.say("the daemon was killed; both agents stayed, and so did their islands")
 
     one.p.kill()
-    until("the crashed agent's workspace is stopped", lambda: show("agent-1")["status"] == "stopped", GRACE + 8)
+    until("the crashed agent's island is stopped", lambda: show("agent-1")["status"] == "stopped", GRACE + 8)
     assert not any(W.open_port(p) for p in (web, ran["port"], ran["port"] - 500, kept - 100)) and stray.wait(3) is not None
     assert show("agent-2")["status"] == "ready"
     W.say("an agent crashed; everything it left is stopped, the other's still runs")
 
     back = Agent(W.REPO)
-    again = W.timed("its next session gets the workspace back", lambda: back.tool("workspace_create", name="agent-1"))
-    assert again["joined"] and again["workspace"]["status"] == "ready", again
-    assert back.tool("workspace_info")["workspace"]["path"] == folder and W.NOTES in W.get(web)[1]
+    again = W.timed("its next session gets the island back", lambda: back.tool("island_create", name="agent-1"))
+    assert again["joined"] and again["island"]["status"] == "ready", again
+    assert back.tool("island_info")["island"]["path"] == folder and W.NOTES in W.get(web)[1]
     inside = Agent(folder)
-    assert inside.tool("workspace_info")["workspace"]["name"] == "agent-1"
+    assert inside.tool("island_info")["island"]["name"] == "agent-1"
     until("one started in the folder counts too", lambda: show("agent-1")["agents"] == 2)
     for agent in (two, back, inside):
         agent.p.stdin.close()
@@ -146,9 +146,9 @@ def claude():
     config = os.path.join(W.HOME, "mcp.json")
     with open(config, "w") as f:
         json.dump({"mcpServers": {"pulo": {"command": W.PULO, "args": ["mcp"]}}}, f)
-    prompt = ("Set up your own workspace called fix-title. In it, start `python3 -m http.server $PORT --bind 127.0.0.1` as a long-running program, "
-              "then check that its port belongs to your workspace. Use only the pulo tools. Leave everything running. "
-              "Finish with one line: the workspace's folder, the app's URL and the port of the program you started.")
+    prompt = ("Set up your own island called fix-title. In it, start `python3 -m http.server $PORT --bind 127.0.0.1` as a long-running program, "
+              "then check that its port belongs to your island. Use only the pulo tools. Leave everything running. "
+              "Finish with one line: the island's folder, the app's URL and the port of the program you started.")
     done = subprocess.run(["claude", "-p", prompt, "--mcp-config", config, "--strict-mcp-config", "--allowedTools", "mcp__pulo",
                            "--max-turns", "15", "--output-format", "stream-json", "--verbose"], cwd=W.REPO, env=W.ENV,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=100)

@@ -1,4 +1,4 @@
-/// `pulo stats`: what each workspace uses. The daemon gives counters; rates are worked out here.
+/// `pulo stats`: what each island uses. The daemon gives counters; rates are worked out here.
 namespace pulo
 
 /// Between the two looks that give a CPU share, and between refreshes with `--watch`.
@@ -27,7 +27,7 @@ fn part_before(was: Option<client.Usage>, part: client.Part) -> i64 {
     -1
 }
 
-/// The CPU time of a workspace's VM: what its total has beyond the Mac programs'.
+/// The CPU time of an island's VM: what its total has beyond the Mac programs'.
 fn vm_cpu(w: client.Usage) -> i64 {
     if w.cpu_ms < 0 { return -1 }
     let left = w.cpu_ms
@@ -35,10 +35,10 @@ fn vm_cpu(w: client.Usage) -> i64 {
     left
 }
 
-/// The table for `now`, with CPU shares since `before`. `names` are the workspaces to show.
+/// The table for `now`, with CPU shares since `before`. `names` are the islands to show.
 fn stats_table(before: client.Stats, now: client.Stats, names: Vec<(i64, str)>) -> str {
     let ms = now.at_ms - before.at_ms
-    let rows: Vec<Vec<str>> = [["WORKSPACE", "WHAT", "CPU", "MEMORY", "LIMIT"]]
+    let rows: Vec<Vec<str>> = [["ISLAND", "WHAT", "CPU", "MEMORY", "LIMIT"]]
     for (id, name) in names {
         for w in now.workspaces {
             if w.id != id { continue }
@@ -66,7 +66,7 @@ fn stats_table(before: client.Stats, now: client.Stats, names: Vec<(i64, str)>) 
     "${columns(rows)}\nRunning VMs may use up to ${size(now.limit.reserved)} of the ${size(now.limit.memory)} Pulo allows them. This Mac has ${size(now.mac.memory)} and ${now.mac.cpus} cores.\nApps and programs run on the Mac itself: they are measured, not limited.\n"
 }
 
-/// The workspaces to show, by number: the one asked for, or every one there is.
+/// The islands to show, by number: the one asked for, or every one there is.
 fn stats_names(socket: str, only: Option<client.Workspace>) -> Vec<(i64, str)> needs { std.os.Libc } fails { client.Trouble } {
     if only is .Some(w) { return [(w.id, w.name.clone())] }
     let all = client.decode<client.Overview>(client.call(socket, "GET", "/v1/overview", "")?)?
@@ -85,7 +85,7 @@ fn show_stats(home: str, name: str, watch: bool, json: bool)
     let only: Option<client.Workspace> = .None
     let socket = if name == "" { reach_daemon(home)? } else {
         let s = open_project(home)?
-        only = .Some(find_workspace(s, name, "stats")?)
+        only = .Some(pick_island(s, name, "stats")?)
         s.socket.clone()
     }
     if json {
@@ -108,7 +108,7 @@ fn show_stats(home: str, name: str, watch: bool, json: bool)
         let now = client.decode<client.Stats>(stats_now(socket)?)?
         // One made since the names were asked for.
         if only is .None && (now.workspaces.any { w => !(names.any { n => n.0 == w.id }) }) { names = stats_names(socket, only)? }
-        if names.is_empty() { tell("No workspaces. Make one with 'pulo new NAME'.\n")? } else {
+        if names.is_empty() { tell("No islands. Make one with 'pulo new NAME'.\n")? } else {
             // On a terminal, over the last table.
             if watch && std.sys.Stdio.is_tty(1) { exact("\x1b[H\x1b[2J")? }
             tell(stats_table(before, now, names))?

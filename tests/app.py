@@ -366,6 +366,7 @@ def pointer_story(app, url, path):
     app.do("resultclick 0")
     app.see("Sheet: \n", "This Mac  Pulo uses")
     app.do("sideclick agent-1")
+    app.see("notes · Ready")
 
     app.do("menuclick %d 2" % MORE)  # the second line: Copy Path
     assert said("clipboard", "/") == path
