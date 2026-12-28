@@ -4,6 +4,7 @@ namespace appkit
 /// One line of the sidebar. A header is a title that cannot be selected.
 pub struct SideRow {
     symbol: str = "",
+    tint: Tint = .Plain,
     title: str = "",
     detail: str = "",
     header: bool = false,
@@ -153,6 +154,7 @@ pub fn Sidebar.set_rows(s: Sidebar, rows: [SideRow]) needs { Ui } {
         let signature = std.bytes.Bytes.new()
         for r in rows {
             add(mut signature, r.symbol)
+            add(mut signature, tint_word(r.tint))
             add(mut signature, r.title)
             add(mut signature, r.detail)
             add(mut signature, r.key)
@@ -174,7 +176,7 @@ pub fn Sidebar.set_rows(s: Sidebar, rows: [SideRow]) needs { Ui } {
         for i in 0..rows.len() {
             let key = if rows[i].key.is_empty() { rows[i].title.clone() } else { rows[i].key.clone() }
             if !rows[i].header && key == chosen && found.is_empty() { found.push(i) }
-            let values = text_list([rows[i].symbol.clone(), rows[i].title.clone(), rows[i].detail.clone(), if rows[i].header { "h" } else { "" }, key, "${std.num.min(rows[i].level, 1)}"])
+            let values = text_list([rows[i].symbol.clone(), rows[i].title.clone(), rows[i].detail.clone(), if rows[i].header { "h" } else { "" }, key, "${std.num.min(rows[i].level, 1)}", tint_word(rows[i].tint)])
             Cocoa.push(list, values)
             if i < Cocoa.count(old) && text_at(Cocoa.at(old, i), 3) != text_at(values, 3) { restart = true }
         }
@@ -455,6 +457,10 @@ fn fill_cell(field: Obj, text: str) needs { Raw } {
 
 const DETAIL_TAG: i64 = 7
 
+fn tint_word(t: Tint) -> str {
+    match t { .Plain => "", .Accent => "accent", .Good => "good", .Warning => "warning", .Bad => "bad", .Quiet => "quiet" }
+}
+
 /// Cells of one kind can show each other's rows.
 fn side_kind(values: Obj) -> str needs { Raw } {
     if text_at(values, 3) == "h" { "header" } else if text_at(values, 5) == "1" { "child" } else { "row" }
@@ -478,6 +484,10 @@ fn fill_side(cell: Obj, values: Obj) needs { Raw } {
     put_text(Cocoa.cell_text(cell), title)
     if text_at(values, 3) != "h" {
         Cocoa.set_image(Cocoa.cell_image(cell), symbol(text_at(values, 0), ""))
+        let color = text_at(values, 6)
+        // Left alone, a symbol takes the sidebar's own colour, which also suits a selected row.
+        if color == "" { Cocoa.set_tint(Cocoa.cell_image(cell), .None) }
+        else { tint(Cocoa.cell_image(cell), if color == "good" { .Good } else if color == "warning" { .Warning } else if color == "bad" { .Bad } else if color == "quiet" { .Quiet } else { .Accent }) }
         let detail = text_at(values, 2)
         if Cocoa.view_with_tag(cell, DETAIL_TAG) is .Some(d) { put_text(d, detail) }
         Cocoa.set_tooltip(cell, ns(if detail.is_empty() { title } else { "$title, $detail" }))

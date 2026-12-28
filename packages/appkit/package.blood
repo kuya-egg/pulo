@@ -20,6 +20,7 @@ Package {
     deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
     ffi: Ffi {
         symbols: [
+            "constraintGreaterThanOrEqualToAnchor:constant:", "setDistribution:", "setHuggingPriority:forOrientation:", "setTextContainerInset:", "NSBox", "NSProgressIndicator", "NSImageSymbolConfiguration", "setCustomSpacing:afterView:", "setEdgeInsets:", "setBoxType:", "setTitlePosition:", "setBorderWidth:", "setCornerRadius:", "setFillColor:", "quaternarySystemFillColor", "setControlSize:", "startAnimation:", "configurationWithPointSize:weight:", "setSymbolConfiguration:", "setContentTintColor:", "setBezelColor:", "controlAccentColor", "systemGreenColor", "systemOrangeColor", "systemRedColor", "tertiaryLabelColor", "centerXAnchor", "constraintLessThanOrEqualToConstant:",
             "NSAlert", "NSAppearance", "NSApplication", "NSButton", "NSColor", "NSDate", "NSEvent", "NSFont",
             "NSImage", "NSImageView", "NSIndexSet", "NSMenu", "NSMenuItem", "NSMutableArray",
             "NSMutableDictionary", "NSObject", "NSOpenPanel", "NSPasteboard", "NSPopUpButton", "NSProcessInfo",

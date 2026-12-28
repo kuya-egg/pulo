@@ -1,10 +1,12 @@
+<img src="docs/images/icon.png" width="96" alt="">
+
 # Pulo
 
 An island for every coding agent.
 
 Pulo will give each AI agent on your Mac its own copy of a project, with its own code, databases, ports and URLs, and show you all of them in one window. You won't need Docker.
 
-> **Status:** in development. Everything works from the terminal and in the Mac app, which still gets its final look. There is no download yet. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
+> **Status:** in development. Everything works from the terminal and in the Mac app. There is no download yet. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
 
 ## What it does
 
@@ -39,7 +41,11 @@ Commands from `pulo.yaml` only run after you've read and approved them with `pul
 
 One window for every agent. Add a project, approve its commands, make a workspace, open its app, copy a connection string, read its logs, and reset, restart, stop or remove it. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
 
-It's made of standard Mac controls, and it only talks to Pulo's daemon: closing or quitting it stops nothing.
+When something is wrong, it says what, and offers what usually helps:
+
+![An agent deleted its table. The app's page says so and has a Reset Data button.](docs/images/app-problem.png)
+
+It's made of standard Mac controls and follows your light or dark mode and accent colour, and it only talks to Pulo's daemon: closing or quitting it stops nothing.
 
 ```sh
 tools/build-app.sh       # builds dist/Pulo.app
@@ -90,7 +96,7 @@ Run `pulo` to see every command.
 
 ## Still to come for v0.1
 
-- The app's final look and icon, and a signed download
+- A signed download
 - Importing a Compose file, and exporting one for deployment
 
 Pulo is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. Pulo's container engine is new and unaudited, so it isn't suitable for untrusted images, real customer data or production.
@@ -106,7 +112,7 @@ blood test
 
 Name the folders: a bare `blood check` also reports seven helpers in Blood's own `objc` package, which Pulo doesn't use ([known issue](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/objc/README.md)).
 
-Building the Linux side also needs [uv](https://docs.astral.sh/uv/) and Docker or a compatible engine. The tests need Python 3 and `psql`; the older experiments also need `pgbench` and `jq`. They are only used to build Pulo, never to run it.
+Building the app needs Xcode, for its icon. Building the Linux side also needs [uv](https://docs.astral.sh/uv/) and Docker or a compatible engine. The tests need Python 3 and `psql`; the older experiments also need `pgbench` and `jq`. They are only used to build Pulo, never to run it.
 
 ```sh
 guest/kernel/build.sh    # builds the Linux kernel, once

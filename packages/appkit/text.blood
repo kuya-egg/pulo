@@ -31,6 +31,8 @@ pub fn App.log_view(_a: App) -> LogView needs { Ui } {
     objc.with_autorelease_pool() {
         let scroll = keep(mono_text())
         let text = Cocoa.document(scroll)
+        // Lines up with the pop-up above it: the text itself starts 5 points further in.
+        Cocoa.set_text_inset(text, objc.CgSize.new(15.0, 6.0))
         Cocoa.set_find_bar(text, true)
         Cocoa.set_incremental(text, true)
         LogView { scroll, text }

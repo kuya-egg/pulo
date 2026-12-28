@@ -106,21 +106,22 @@ fn many(n: u64, note: str) -> Vec<Vec<str>> {
 
 fn page(n: u64, round: u64) -> Vec<appkit.FormItem> {
     let items: Vec<appkit.FormItem> = [
+        .Row(appkit.Line { symbol: "exclamationmark.triangle.fill", tint: .Warning, strong: true, title: "Something is wrong", detail: "Round $round", buttons: [appkit.Button { id: 90, title: "Fix", primary: true }] }),
         .Heading { text: "Workspace" },
-        .Pair { name: "Branch", value: "pulo/agent-1" },
+        .Card([.Pair { name: "Branch", value: "pulo/agent-1" }, .Row(appkit.Line { symbol: appkit.BUSY, title: "Working", trailing: "$round s" })]),
         .Pair { name: "Folder", value: "/Users/someone/work/a-very-long-folder-name/that-goes-on/and-on/demo-app/.pulo/workspaces/agent-1" },
         .Pair { name: "Uncommitted changes", value: "$round files" },
         .Heading { text: "Services" },
     ]
     for i in 0..n {
-        items.push(.Row {
-            symbol: "cylinder", title: "postgres $i", detail: "running since $round, on localhost:54$i, with a detail long enough to wrap when the window is narrow",
+        items.push(.Row(appkit.Line {
+            symbol: "cylinder", tint: .Good, title: "postgres $i", detail: "running since $round, on localhost:54$i, with a detail long enough to wrap when the window is narrow",
             buttons: [
                 appkit.Button { id: 100 + i.to_i64(), title: "Restart" },
                 appkit.Button { id: 200 + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string" },
                 appkit.Button { id: 300 + i.to_i64(), title: "Stop", enabled: false },
             ],
-        })
+        }))
     }
     items.push(.Paragraph { text: "Every workspace has its own copy of the data. Reset puts it back as it was when the workspace was made." })
     items

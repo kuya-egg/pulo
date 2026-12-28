@@ -18,15 +18,15 @@ pub fn App.column(_a: App, views: [View]) -> View needs { Ui } {
         for v in views {
             manual(v.o)
             Cocoa.add_subview(box, v.o)
-            pin(Cocoa.top(v.o), above, gap)
+            pin(Cocoa.top(v.o), above, if v.fill { gap } else { gap + 8.0 })
             if v.fill {
                 pin(Cocoa.leading(v.o), Cocoa.leading(box), 0.0)
                 pin(Cocoa.trailing(v.o), Cocoa.trailing(box), 0.0)
                 gap = 0.0
             } else {
-                pin(Cocoa.leading(v.o), Cocoa.leading(box), 12.0)
-                Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(v.o), Cocoa.trailing(box), -12.0), true)
-                gap = 8.0
+                pin(Cocoa.leading(v.o), Cocoa.leading(box), 20.0)
+                Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(v.o), Cocoa.trailing(box), -20.0), true)
+                gap = 2.0
             }
             above = Cocoa.bottom(v.o)
         }

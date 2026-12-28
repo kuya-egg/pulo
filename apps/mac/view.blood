@@ -136,82 +136,183 @@ fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
         }
         // Only what works in every state: the menu is made before the row is selected.
         let menu: Vec<appkit.MenuItem> = if r.page is .Workspace { [item(REVEAL, "Show in Finder", ""), item(COPY_PATH, "Copy Path", ""), appkit.MenuItem.line(), item(REMOVE, "Remove…", "")] } else { [] }
-        out.push(appkit.SideRow { symbol: r.symbol.clone(), title: r.title.clone(), detail: r.detail.clone(), level: level, key: move key, menu: move menu })
+        out.push(appkit.SideRow { symbol: r.symbol.clone(), tint: status_tint(r.status), title: r.title.clone(), detail: r.detail.clone(), level: level, key: move key, menu: move menu })
     }
     out
 }
 
-/// A thing's state as a shape, for lists where the word stands beside it.
-fn item_symbol(status: str) -> str {
+/// A thing's state as a shape and a colour. The word stands beside it too.
+fn item_sign(status: str) -> (str, appkit.Tint) {
     match status {
-        "ready" => "checkmark.circle"
-        "running" => "play.circle"
-        "starting" => "ellipsis.circle"
-        "stopping" => "stop.circle"
-        "stopped" => "pause.circle"
-        "exited" => "moon.zzz"
-        "unhealthy" => "exclamationmark.triangle"
-        _ => "xmark.octagon"
+        "ready" => ("checkmark.circle.fill", .Good)
+        "running" => ("play.circle.fill", .Good)
+        "starting" => (appkit.BUSY.clone(), .Plain)
+        "stopping" => (appkit.BUSY.clone(), .Plain)
+        "stopped" => ("pause.circle", .Quiet)
+        "exited" => ("moon.zzz", .Quiet)
+        "unhealthy" => ("exclamationmark.triangle.fill", .Warning)
+        _ => ("xmark.octagon.fill", .Bad)
     }
 }
 
-fn row(symbol: str, title: str, detail: str, move buttons: Vec<appkit.Button>) -> appkit.FormItem {
-    .Row { symbol: symbol.clone(), title: title.clone(), detail: detail.clone(), buttons: buttons }
+fn capital(word: str) -> str {
+    if word.is_empty() || !std.text.is_ascii_alnum(word.byte(0)) { return word.clone() }
+    let first = std.text.ascii_upper_str(word[0..1].clone())
+    let rest = word[1..word.len()].clone()
+    "$first$rest"
+}
+
+fn status_tint(status: str) -> appkit.Tint {
+    match status {
+        "ready" => .Good
+        "degraded" => .Warning
+        "failed" => .Bad
+        "stopped" => .Plain
+        "" => .Plain
+        _ => .Accent
+    }
+}
+
+fn button(id: i64, title: str, primary: bool) -> appkit.Button { appkit.Button { id: id, title: title.clone(), primary: primary } }
+
+fn on_project(s: Screen) -> bool { s.selected >= 0 && s.rows[s.selected.to_u64()].page is .Project }
+
+/// The page's message, with the buttons that do what it advises.
+fn banner(s: Screen) -> appkit.Line {
+    let can = s.can
+    let line = appkit.Line { symbol: "info.circle.fill", tint: .Accent, strong: true, title: s.message.clone(), detail: s.message_hint.clone() }
+    let logs: Vec<appkit.Button> = if can.logs && !s.logs_shown { [button(LOGS, "Show Logs", false)] } else { [] }
+    if s.link is .Down {
+        line.symbol = "bolt.horizontal.circle.fill"
+        line.tint = .Bad
+        line.buttons = [button(RETRY, "Retry", true)]
+    } else if s.link is .Starting {
+        line.symbol = appkit.BUSY.clone()
+    } else if can.trust {
+        line.symbol = "lock.shield.fill"
+        line.tint = .Warning
+        line.buttons = [button(TRUST, "Trust", true)]
+    } else if on_project(s) {
+        line.symbol = "plus.circle.fill"
+        line.buttons = if can.create { [button(NEW, "New Workspace…", true)] } else { [] }
+    } else if s.status == "failed" {
+        line.symbol = "xmark.octagon.fill"
+        line.tint = .Bad
+        line.buttons = move logs
+        if can.start { line.buttons.push(button(START, "Start", true)) }
+    } else if s.status == "degraded" {
+        line.symbol = "exclamationmark.triangle.fill"
+        line.tint = .Warning
+        line.buttons = move logs
+        // The same thing the hint advises.
+        if (s.apps.any { a => a.status == "unhealthy" }) { if can.reset { line.buttons.push(button(RESET, "Reset Data", true)) } }
+        else if can.restart { line.buttons.push(button(RESTART, "Restart…", true)) }
+    } else if s.status == "stopped" {
+        line.symbol = "pause.circle.fill"
+        line.tint = .Quiet
+        if can.start { line.buttons = [button(START, "Start", true)] }
+    } else if s.status != "ready" {
+        line.symbol = appkit.BUSY.clone()
+    }
+    line
 }
 
 /// The whole right side but for the ports and the logs.
 fn page(s: Screen) -> Vec<appkit.FormItem> {
     let out: Vec<appkit.FormItem> = []
     let can = s.can
-    if s.message != "" { out.push(.Heading { text: s.message.clone() }) }
-    if s.message_hint != "" { out.push(.Paragraph { text: s.message_hint.clone() }) }
-    if s.link is .Down { out.push(row("bolt.horizontal.circle", "Pulo's daemon", "Not answering", [appkit.Button { id: RETRY, title: "Retry" }])) }
     if s.link is .Up && s.message != "" && !(s.rows.any { r => r.page is .Project }) {
-        out.push(row("folder.badge.plus", "Your first project", "A folder in Git, with a pulo.yaml", [appkit.Button { id: ADD, title: "Add Project…" }]))
+        out.push(.Empty(appkit.Line {
+            symbol: "folder.badge.plus", tint: .Quiet, title: "No Projects Yet"
+            detail: "Add a project that is in Git and has a pulo.yaml. Then give each agent its own copy of it."
+            buttons: [button(ADD, "Add Project…", true)]
+        }))
+        return out
     }
-    if can.trust { out.push(row("lock", "Commands", "Listed below", [appkit.Button { id: TRUST, title: "Trust" }])) }
-    let on_project = s.selected >= 0 && s.rows[s.selected.to_u64()].page is .Project
-    if on_project && can.create { out.push(row("plus.circle", "New workspace", "Its own code, databases and ports", [appkit.Button { id: NEW, title: "New Workspace…" }])) }
+    let said = s.clone()
+    // While something is being done, that is the message.
+    if said.message == "" && said.steps_title != "" { said.message = said.steps_title.clone() }
+    if said.message != "" { out.push(.Card([.Row(banner(said))])) }
+    else if on_project(s) && can.create {
+        out.push(.Card([.Row(appkit.Line { symbol: "plus.circle.fill", tint: .Accent, title: "New workspace", detail: "Its own code, databases and ports", buttons: [button(NEW, "New Workspace…", false)] })]))
+    }
     if !s.steps.is_empty() {
-        out.push(.Heading { text: s.steps_title.clone() })
-        for x in s.steps { out.push(row(x.symbol, x.name, if x.detail == "" { x.took } else if x.took == "" { x.detail } else { "${x.took}  ${x.detail}" }, [])) }
+        let rows: Vec<appkit.FormItem> = []
+        for x in s.steps {
+            let (symbol, tint): (str, appkit.Tint) = match x.symbol {
+                "checkmark" => ("checkmark.circle.fill", .Good)
+                "xmark" => ("xmark.circle.fill", .Bad)
+                "circle" => ("circle.dotted", .Quiet)
+                _ => (appkit.BUSY.clone(), .Plain)
+            }
+            rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, title: x.name.clone(), detail: x.detail.clone(), trailing: x.took.clone() }))
+        }
+        out.push(.Card(move rows))
     }
-    if !s.apps.is_empty() {
-        out.push(.Heading { text: "Apps" })
+    // While it is being made, that they aren't running yet says nothing.
+    let made = s.status != "creating"
+    if made && !s.apps.is_empty() {
+        let rows: Vec<appkit.FormItem> = []
         for i in 0..s.apps.len() {
             let a = s.apps[i].clone()
-            let n = i.to_i64()
-            out.push(row(item_symbol(a.status), a.name, "${a.value}  ${a.status}", [
-                appkit.Button { id: OPEN_APP + n, title: "Open", enabled: a.status == "ready" || a.status == "unhealthy" }
-                appkit.Button { id: RESTART_APP + n, title: "Restart", enabled: can.restart }
-            ]))
+            let buttons: Vec<appkit.Button> = []
+            if a.status == "ready" || a.status == "unhealthy" { buttons.push(button(OPEN_APP + i.to_i64(), "Open", false)) }
+            if can.restart { buttons.push(appkit.Button { id: RESTART_APP + i.to_i64(), symbol: "arrow.clockwise", label: "Restart" }) }
+            rows.push(thing(a, a.value, move buttons))
         }
+        out.push(.Heading { text: "Apps" })
+        out.push(.Card(move rows))
     }
-    if !s.services.is_empty() {
-        out.push(.Heading { text: "Services" })
+    if made && !s.services.is_empty() {
+        let rows: Vec<appkit.FormItem> = []
         for i in 0..s.services.len() {
             let x = s.services[i].clone()
-            let n = i.to_i64()
-            out.push(row(item_symbol(x.status), x.name, "${x.value}  ${x.status}", [
-                appkit.Button { id: COPY_SERVICE + n, title: "Copy Connection", enabled: can.copy_url }
-                appkit.Button { id: RESTART_SERVICE + n, title: "Restart", enabled: can.restart }
-            ]))
+            let buttons: Vec<appkit.Button> = []
+            if can.copy_url { buttons.push(appkit.Button { id: COPY_SERVICE + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string" }) }
+            if can.restart { buttons.push(appkit.Button { id: RESTART_SERVICE + i.to_i64(), symbol: "arrow.clockwise", label: "Restart" }) }
+            rows.push(thing(x, x.value, move buttons))
         }
+        out.push(.Heading { text: "Services" })
+        out.push(.Card(move rows))
     }
     if !s.programs.is_empty() {
-        out.push(.Heading { text: "Programs started by agents" })
+        let rows: Vec<appkit.FormItem> = []
         for i in 0..s.programs.len() {
             let x = s.programs[i].clone()
-            out.push(row(item_symbol(x.status), x.name, "${x.note}  ${x.value}  ${x.status}", [
-                appkit.Button { id: STOP_PROGRAM + i.to_i64(), title: "Stop", enabled: can.stop_program && x.status == "running" }
-            ]))
+            let (symbol, tint) = item_sign(x.status)
+            let buttons: Vec<appkit.Button> = if can.stop_program && x.status == "running" { [appkit.Button { id: STOP_PROGRAM + i.to_i64(), symbol: "stop.fill", label: "Stop" }] } else { [] }
+            rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, title: x.note.clone(), detail: "${x.name}, ${x.value}", trailing: capital(x.status), buttons: move buttons }))
         }
+        out.push(.Heading { text: "Started by Agents" })
+        out.push(.Card(move rows))
     }
     if !s.facts.is_empty() {
+        let rows: Vec<appkit.FormItem> = []
+        let runs: Vec<appkit.FormItem> = []
+        for (name, value) in s.facts {
+            if name == "Folder" && can.copy_path {
+                rows.push(.Row(appkit.Line { title: name.clone(), detail: value.clone(), buttons: [appkit.Button { id: REVEAL, symbol: "folder", label: "Show in Finder" }] }))
+            } else if on_project(s) && name != "Folder" {
+                // What runs is what matters, so it comes first; the name says when.
+                runs.push(.Row(appkit.Line { title: value.clone(), detail: name.clone() }))
+            } else {
+                rows.push(.Pair { name: name.clone(), value: value.clone() })
+            }
+        }
+        if !runs.is_empty() {
+            out.push(.Heading { text: "What It Runs on Your Mac" })
+            out.push(.Card(move runs))
+        }
         out.push(.Heading { text: "Details" })
-        for (name, value) in s.facts { out.push(.Pair { name: name.clone(), value: value.clone() }) }
+        out.push(.Card(move rows))
     }
     out
+}
+
+/// An app or service: its state, name and address.
+fn thing(x: Item, detail: str, move buttons: Vec<appkit.Button>) -> appkit.FormItem {
+    let (symbol, tint) = item_sign(x.status)
+    .Row(appkit.Line { symbol: move symbol, tint: tint, title: x.name.clone(), detail: detail.clone(), trailing: capital(x.status), buttons: buttons })
 }
 
 /// Shows `s`, changing only what differs, so that selections, scrolling and focus stay put.

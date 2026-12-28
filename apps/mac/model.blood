@@ -19,7 +19,7 @@ const LOG_LINES: u64 = 200
 /// The daemon.
 @derive(Eq) pub enum Link { Starting, Up, Down { why: str } }
 /// One sidebar line; `symbol` is an SF Symbol name.
-@derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool }
+@derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool, pub status: str = "" }
 /// An app, service or program. `id` is a program's number, 0 for the others.
 @derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0 }
 @derive(Eq) pub struct StepLine { pub symbol: str, pub name: str, pub took: str, pub detail: str }
@@ -47,6 +47,8 @@ const LOG_LINES: u64 = 200
     pub selected: i64
     pub title: str
     pub subtitle: str
+    /// The workspace's, as the daemon says it; "" on other pages.
+    pub status: str
     /// Empty states and errors in full sentences; "" when there is none.
     pub message: str
     pub message_hint: str
@@ -921,7 +923,7 @@ fn human_ms(ms: i64) -> str {
 fn status_word(status: str) -> str {
     match status {
         "ready" => "Ready"
-        "degraded" => "Degraded"
+        "degraded" => "Problem"
         "stopped" => "Stopped"
         "failed" => "Failed"
         "creating" => "Creating…"
@@ -937,10 +939,10 @@ fn status_word(status: str) -> str {
 /// Each status has a shape of its own, so colour is never the only difference.
 fn status_symbol(status: str) -> str {
     match status {
-        "ready" => "checkmark.circle"
-        "degraded" => "exclamationmark.triangle"
+        "ready" => "checkmark.circle.fill"
+        "degraded" => "exclamationmark.triangle.fill"
         "stopped" => "pause.circle"
-        "failed" => "xmark.octagon"
+        "failed" => "xmark.octagon.fill"
         "creating" => "plus.circle.dashed"
         "starting" => "play.circle"
         "stopping" => "stop.circle"
@@ -957,6 +959,31 @@ fn step_symbol(status: str) -> str {
         "running" => "arrow.triangle.2.circlepath"
         "failed" => "xmark"
         _ => "circle"
+    }
+}
+
+/// What a step does, for someone who doesn't know how Pulo works inside.
+fn step_words(kind: str, step: str) -> str {
+    match "$kind $step" {
+        "create reserve" => "Get the images and ports"
+        "create worktree" => "Copy the code"
+        "create copy" => "Copy your private files"
+        "create setup" => "Run setup"
+        "create seed" => "Fill the databases"
+        "create disk" => "Hand over the data"
+        "stop apps" => "Stop apps and programs"
+        "stop services" => "Stop services"
+        "reset stop" => "Stop the apps"
+        "reset power" => "Switch off the databases"
+        "reset code" => "Look after the code"
+        "reset disk" => "Put the data back"
+        "restart apps" => "Start apps"
+        "destroy check" => "Look for unsaved work"
+        "destroy stop" => "Stop everything"
+        "destroy box" => "Delete the data"
+        "destroy worktree" => "Delete the folder"
+        "destroy records" => "Tidy up"
+        _ => if step == "services" { "Start services" } else if step == "apps" { "Start apps" } else if kind == "restart" { "Restart $step" } else { step.clone() }
     }
 }
 
@@ -984,7 +1011,7 @@ fn rows(m: Model) -> Vec<Row> {
         })
         for w in m.workspaces {
             if w.project != p.id { continue }
-            out.push(Row { page: .Workspace { id: w.id }, title: client.clean(w.name, false), detail: status_word(w.status), symbol: status_symbol(w.status), header: false })
+            out.push(Row { page: .Workspace { id: w.id }, title: client.clean(w.name, false), detail: status_word(w.status), symbol: status_symbol(w.status), header: false, status: w.status.clone() })
         }
     }
     out.push(Row { page: .Mac, title: "This Mac", detail: "", symbol: "desktopcomputer", header: false })
@@ -993,7 +1020,7 @@ fn rows(m: Model) -> Vec<Row> {
 
 fn blank(link: Link) -> Screen {
     Screen {
-        link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
+        link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
         steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_text: "", logs_shown: false, can: Can {}
     }
 }
@@ -1007,6 +1034,7 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     let w = m.workspaces[i].clone()
     let name = client.clean(w.name, false)
     s.title = name.clone()
+    s.status = w.status.clone()
     let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
     s.subtitle = "$project · ${status_word(w.status)}"
     s.facts.push(("Branch", client.clean(w.branch, false)))
@@ -1015,7 +1043,11 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     s.facts.push(("Uncommitted changes", "${w.changes}"))
     for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "" }) }
     for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "" }) }
+    let gone: u64 = 0
+    for x in w.programs { if x.status == "exited" { gone += 1 } }
     for x in w.programs {
+        // Of those that have ended, only the last few still matter.
+        if x.status == "exited" { gone -= 1; if gone >= 3 { continue } }
         s.programs.push(Item { name: "run-${x.id}", value: "port ${x.port}", status: client.clean(x.status, false), note: client.clean(x.command, false), id: x.id })
     }
 
@@ -1023,10 +1055,14 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     if w.operation is .Some(op) {
         let running = op.status == "running"
         if running || op.status == "failed" {
-            s.steps_title = if running { "${status_word(running_status(op.kind))} $name" } else { "${kind_word(op.kind)} failed" }
+            s.steps_title = if running { "${status_word(running_status(op.kind)).replace("…", "")} $name…" } else { "${kind_word(op.kind)} failed" }
             for step in op.steps {
-                let took = if step.status == "waiting" || (step.status == "running" && step.ms <= 0) { "" } else { human_ms(step.ms) }
-                s.steps.push(StepLine { symbol: step_symbol(step.status), name: client.clean(step.name, false), took: took, detail: client.clean(step.detail, true) })
+                let took = if step.status == "waiting" || step.ms < 50 { "" } else { human_ms(step.ms) }
+                s.steps.push(StepLine {
+                    symbol: step_symbol(step.status), name: client.clean(step_words(op.kind, step.name), false), took: took
+                    // The folder is under Details, and why it failed is at the top of the page.
+                    detail: if step.name == "worktree" || step.status == "failed" { "" } else { client.clean(step.detail, true) }
+                })
             }
         }
         if op.status == "failed" {
@@ -1071,7 +1107,12 @@ fn project_screen(m: Model, mut s: Screen, i: u64) {
     s.subtitle = client.clean(p.root, false)
     s.facts.push(("Folder", client.clean(p.root, false)))
     // Exactly, with anything that could hide or disguise part of a command spelled out.
-    for c in p.commands { s.facts.push(("Command", client.visible(c))) }
+    for c in p.commands {
+        let said = client.visible(c)
+        // `app web: npm start`: what it is for, and what is run.
+        let at = said.find(": ") catch { std.NotFound { .. } => { s.facts.push(("command", said)); continue } }
+        s.facts.push((said[0..at].clone(), said[at + 2..said.len()].clone()))
+    }
     if !p.trusted {
         tell(mut s, "The commands of $name haven't been approved.", "They run on your Mac. Read them, then press Trust.")
     } else if !(m.workspaces.any { w => w.project == p.id }) {

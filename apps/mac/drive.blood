@@ -55,6 +55,7 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         "light" => { ui.app.set_appearance(.Light); true }
         "dark" => { ui.app.set_appearance(.Dark); true }
         "size" => { let words = rest.split(" "); ui.window.set_size(number(words[0]).to_f64(), number(words[1]).to_f64()); true }
+        "activate" => { ui.app.activate(); true }
         "terminate" => { ui.app.request_quit(); true }
         "close" => { ui.window.close(); true }
         "reopen" => { ui.app.request_reopen(); true }

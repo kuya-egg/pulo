@@ -46,6 +46,9 @@ pub extern service Cocoa {
     @objc_class("NSWorkspace") fn workspace_class() -> objc.ObjcClass
     @objc_class("NSURL") fn url_class() -> objc.ObjcClass
     @objc_class("NSPasteboard") fn pasteboard_class() -> objc.ObjcClass
+    @objc_class("NSBox") fn box_class() -> objc.ObjcClass
+    @objc_class("NSProgressIndicator") fn progress_class() -> objc.ObjcClass
+    @objc_class("NSImageSymbolConfiguration") fn symbol_config_class() -> objc.ObjcClass
 
     // Objects, strings and collections.
     @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
@@ -154,6 +157,9 @@ pub extern service Cocoa {
     @objc("widthAnchor") fn width(v: Obj) -> Obj
     @objc("heightAnchor") fn height(v: Obj) -> Obj
     @objc("centerYAnchor") fn center_y(v: Obj) -> Obj
+    @objc("centerXAnchor") fn center_x(v: Obj) -> Obj
+    @objc("constraintGreaterThanOrEqualToAnchor:constant:") fn at_least(a: Obj, b: Obj, plus: f64) -> Obj
+    @objc("constraintLessThanOrEqualToConstant:") fn at_most_fixed(a: Obj, value: f64) -> Obj
     @objc("constraintEqualToAnchor:constant:") fn equal(a: Obj, b: Obj, plus: f64) -> Obj
     @objc("constraintLessThanOrEqualToAnchor:constant:") fn at_most(a: Obj, b: Obj, plus: f64) -> Obj
     @objc("constraintEqualToConstant:") fn fixed(a: Obj, value: f64) -> Obj
@@ -167,6 +173,30 @@ pub extern service Cocoa {
     @objc("setOrientation:") fn set_orientation(stack: Obj, orientation: i64)
     @objc("setAlignment:") fn set_alignment(stack: Obj, attribute: i64)
     @objc("setSpacing:") fn set_spacing(stack: Obj, value: f64)
+    @objc("setDistribution:") fn set_distribution(stack: Obj, how: i64)
+    @objc("setHuggingPriority:forOrientation:") fn set_stack_hugging(stack: Obj, priority: f32, orientation: i64)
+    @objc("setTextContainerInset:") fn set_text_inset(text: Obj, move inset: objc.CgSize)
+    @objc("setCustomSpacing:afterView:") fn set_spacing_after(stack: Obj, value: f64, v: Obj)
+    /// `NSEdgeInsets` is four doubles, as a rectangle is: top, left, bottom, right.
+    @objc("setEdgeInsets:") fn set_insets(stack: Obj, move insets: objc.CgRect)
+
+    @objc("setBoxType:") fn set_box_type(box: Obj, kind: u64)
+    @objc("setTitlePosition:") fn set_title_position(box: Obj, position: u64)
+    @objc("setBorderWidth:") fn set_border_width(box: Obj, value: f64)
+    @objc("setCornerRadius:") fn set_corner_radius(box: Obj, value: f64)
+    @objc("setFillColor:") fn set_fill(box: Obj, color: Obj)
+    @objc("quaternarySystemFillColor") fn card_color(c: objc.ObjcClass) -> Obj
+    @objc("setControlSize:") fn set_control_size(o: Obj, size: u64)
+    @objc("startAnimation:") fn start_animation(wheel: Obj, sender: Option<Obj>)
+    @objc("configurationWithPointSize:weight:") fn symbol_size(c: objc.ObjcClass, points: f64, weight: f64) -> Obj
+    @objc("setSymbolConfiguration:") fn set_symbol_configuration(picture: Obj, configuration: Obj)
+    @objc("setContentTintColor:") fn set_tint(o: Obj, color: Option<Obj>)
+    @objc("setBezelColor:") fn set_bezel_color(button: Obj, color: Obj)
+    @objc("controlAccentColor") fn accent_color(c: objc.ObjcClass) -> Obj
+    @objc("systemGreenColor") fn green(c: objc.ObjcClass) -> Obj
+    @objc("systemOrangeColor") fn orange(c: objc.ObjcClass) -> Obj
+    @objc("systemRedColor") fn red(c: objc.ObjcClass) -> Obj
+    @objc("tertiaryLabelColor") fn tertiary_color(c: objc.ObjcClass) -> Obj
 
     @objc("setDocumentView:") fn set_document(scroll: Obj, v: Obj)
     @objc("documentView") fn document(scroll: Obj) -> Obj

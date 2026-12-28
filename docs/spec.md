@@ -345,7 +345,7 @@ The window is made of AppKit's own controls, called from Blood, not drawn by us.
 
 Remove looks for unsaved work again after you say yes, and asks once more if an agent has changed something meanwhile.
 
-Visual direction: black and white, one restrained accent, no gradients or glow. Closing the window leaves the daemon running.
+Visual direction: pure Mac. Grouped cards as in System Settings, system colours and text styles, one accent (Pulo's sea green, unless the person picked their own), no gradients or glow of ours. A state always has a shape and a word, never only a colour. A message at the top of a page comes with the buttons that do what it advises. Closing the window leaves the daemon running.
 
 ## Workspace lifecycle
 
@@ -476,11 +476,11 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 
 **Done when** an agent sets up its own workspace through MCP, sees the ports other agents use, and leaves nothing running after it disconnects.
 
-### M4: Mac app
+### M4: Mac app (done)
 
 **Done when** every designed state renders in a test, and the app follows a reset started from the CLI.
 
-The functions are done and tested. Left: the final look, an icon, VoiceOver and keyboard checks by hand.
+Left for M5: checking VoiceOver and the keyboard by hand.
 
 ### Compose export
 
