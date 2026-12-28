@@ -1,0 +1,52 @@
+/// `mac probe DIR` fetches the description of the newest macOS that this Mac can run in a VM, then
+/// builds and validates a VM for it in DIR. Nothing is downloaded, installed or started.
+/// `mac probe DIR MODEL` skips Apple and builds the VM from the hardware model an earlier run saved.
+namespace ci_apple_mac
+
+/// The newest supported restore image's description.
+fn latest() -> Obj needs { Mac, std.sys.Stdio, objc.BlockRuntime } fails { Failed, std.os.Errno } {
+    let n = news()?
+    let to = n.to
+    let done = Mac.on_image() { image, error => answer(to, image, error) }
+    Mac.fetch_latest(Mac.restore_class(), done)
+    objc.block_release(move done)
+    let image = image_of(n, "Apple did not describe a restore image")?
+    image
+}
+
+/// Builds the VM in `dir` and says whether macOS accepts its settings.
+fn check(dir: str, model: Obj, cpus: u64, memory: u64) needs { Mac, std.sys.Stdio, std.sys.Fs } fails { Failed, std.os.Errno, std.sys.IoError } {
+    let config = configure(new_machine(dir, model)?, .None, cpus, memory)?
+    let error: Vec<u64> = [0]
+    if Mac.validate(config, mut error) {
+        say("macOS VM configuration: valid ($cpus CPUs, ${memory / 1048576} MB, $DISK_GB GB disk, NAT)")
+    } else {
+        say("macOS VM configuration: refused: ${explain(error)}")
+    }
+}
+
+fn account_answer(password: str) -> str needs { Mac } {
+    let _ = provisioned_options(password) catch { Failed { why } => { return "refused: $why" } }
+    "accepted"
+}
+
+fn probe(dir: str) needs { Mac, std.sys.Stdio, std.sys.Fs, objc.BlockRuntime } fails { Failed, std.os.Errno, std.sys.IoError } {
+    let began = std.perf.now_ns()
+    let image = latest()?
+    let ms = (std.perf.now_ns() - began) / 1_000_000
+    let v = Mac.os_version(image)
+    say("url: ${string(Mac.absolute(Mac.url(image)))}")
+    say("macOS: ${v.major}.${v.minor}.${v.patch} build ${string(Mac.build_version(image))}")
+    say("supported on this Mac: ${Mac.supported(image)}")
+    say("asked Apple in: $ms ms")
+    let .Some(wanted) = Mac.requirements(image) else { fail Failed { why: "no hardware model in it works on this Mac" } }
+    let model = Mac.hardware_model(wanted)
+    let cpus = Mac.min_cpus(wanted)
+    let memory = Mac.min_memory(wanted)
+    say("hardware model: supported ${Mac.supported(model)}, ${Mac.length(Mac.data(model))} bytes of data")
+    say("minimum: $cpus CPUs, ${memory / 1048576} MB memory")
+    keep(model, std.path.join(dir, "hardware.model"))?
+    check(dir, model, cpus, memory)?
+    say("account without the setup assistant: ${account_answer("throwaway-1234")}")
+    say("account with an empty password: ${account_answer("")}")
+}

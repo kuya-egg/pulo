@@ -1,14 +1,20 @@
-/// `probe DIR` fetches the description of the newest macOS that this Mac can run in a VM, then
-/// builds and validates a VM for it in DIR. Nothing is downloaded, installed or started.
-/// `probe DIR MODEL` skips Apple and builds the VM from the hardware model an earlier run saved.
-namespace ci_apple_probe
+/// The parts of Virtualization.framework a macOS VM needs, and the VM's settings.
+namespace ci_apple_mac
 
 const DISK_GB: u64 = 100
-const TIMEOUT_MS: i32 = 60_000
 
 @derive(Copy)
 @repr(transparent)
 struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+struct Queue { priv raw: u64 }
+
+/// The C library's `struct attrlist`.
+@repr(C)
+@derive(Copy)
+struct AttrList { count: u16, reserved: u16, common: u32, volume: u32, directory: u32, file: u32, fork: u32 }
 
 /// Foundation's `NSOperatingSystemVersion`.
 @repr(C)
@@ -20,6 +26,11 @@ struct Version { major: i64, minor: i64, patch: i64 }
 @derive(Copy)
 struct PollFd { fd: i32, events: i16, revents: i16 }
 
+/// The C library's `struct statvfs`.
+@repr(C)
+@derive(Copy)
+struct StatVfs { bsize: u64, frsize: u64, blocks: u32, bfree: u32, bavail: u32, files: u32, ffree: u32, favail: u32, fsid: u64, flag: u64, namemax: u64 }
+
 extern service Mac {
     @objc_class("NSString") fn string_class() -> objc.ObjcClass
     @objc_class("NSURL") fn url_class() -> objc.ObjcClass
@@ -27,6 +38,7 @@ extern service Mac {
     @objc_class("NSData") fn data_class() -> objc.ObjcClass
     @objc_class("VZMacHardwareModel") fn model_class() -> objc.ObjcClass
     @objc_class("VZMacOSRestoreImage") fn restore_class() -> objc.ObjcClass
+    @objc_class("VZMacOSInstaller") fn installer_class() -> objc.ObjcClass
     @objc_class("VZVirtualMachine") fn vm_class() -> objc.ObjcClass
     @objc_class("VZVirtualMachineConfiguration") fn config_class() -> objc.ObjcClass
     @objc_class("VZMacPlatformConfiguration") fn platform_class() -> objc.ObjcClass
@@ -40,6 +52,7 @@ extern service Mac {
     @objc_class("VZVirtioNetworkDeviceConfiguration") fn network_class() -> objc.ObjcClass
     @objc_class("VZNATNetworkDeviceAttachment") fn nat_class() -> objc.ObjcClass
     @objc_class("VZBridgedNetworkInterface") fn bridge_class() -> objc.ObjcClass
+    @objc_class("VZMACAddress") fn address_class() -> objc.ObjcClass
     @objc_class("VZMacKeyboardConfiguration") fn keyboard_class() -> objc.ObjcClass
     @objc_class("VZMacTrackpadConfiguration") fn trackpad_class() -> objc.ObjcClass
     @objc_class("VZMacOSVirtualMachineStartOptions") fn options_class() -> objc.ObjcClass
@@ -50,13 +63,13 @@ extern service Mac {
     @objc("initWithUTF8String:") fn init_text(o: Obj, text: std.ffi.CStr) -> Obj
     @objc("initFileURLWithPath:") fn init_url(o: Obj, path: Obj) -> Obj
     @objc("addObject:") fn add(list: Obj, item: Obj)
-    @objc("count") fn count(list: Obj) -> u64
     @objc("length") fn length(data: Obj) -> u64
     @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
     @objc("localizedDescription") fn describe(error: Obj) -> Obj
     @objc("localizedFailureReason") fn reason(error: Obj) -> Option<Obj>
 
     @objc("fetchLatestSupportedWithCompletionHandler:") fn fetch_latest(cls: objc.ObjcClass, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("loadFileURL:completionHandler:") fn load_image(cls: objc.ObjcClass, url: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
     @objc("URL") fn url(image: Obj) -> Obj
     @objc("absoluteString") fn absolute(url: Obj) -> Obj
     @objc("buildVersion") fn build_version(image: Obj) -> Obj
@@ -70,15 +83,18 @@ extern service Mac {
 
     @objc("writeToFile:atomically:") fn save(data: Obj, path: Obj, atomically: bool) -> bool
     @objc("initWithContentsOfFile:") fn init_contents(o: Obj, path: Obj) -> Option<Obj>
-    @objc("initWithDataRepresentation:") fn init_model(o: Obj, data: Obj) -> Option<Obj>
+    @objc("initWithDataRepresentation:") fn init_from_data(o: Obj, data: Obj) -> Option<Obj>
+    @objc("initWithString:") fn init_address(o: Obj, text: Obj) -> Option<Obj>
 
     @objc("setHardwareModel:") fn set_hardware(platform: Obj, model: Obj)
     @objc("setMachineIdentifier:") fn set_identifier(platform: Obj, identifier: Obj)
     @objc("setAuxiliaryStorage:") fn set_auxiliary(platform: Obj, storage: Obj)
-    @objc("initCreatingStorageAtURL:hardwareModel:options:error:") fn init_auxiliary(o: Obj, url: Obj, model: Obj, options: u64, @ptr mut error: [u64]) -> Option<Obj>
+    @objc("initCreatingStorageAtURL:hardwareModel:options:error:") fn create_auxiliary(o: Obj, url: Obj, model: Obj, options: u64, @ptr mut error: [u64]) -> Option<Obj>
+    @objc("initWithContentsOfURL:") fn open_auxiliary(o: Obj, url: Obj) -> Obj
     @objc("initWithURL:readOnly:error:") fn init_disk(o: Obj, url: Obj, read_only: bool, @ptr mut error: [u64]) -> Option<Obj>
     @objc("initWithAttachment:") fn init_block(o: Obj, attachment: Obj) -> Obj
     @objc("setAttachment:") fn set_attachment(device: Obj, attachment: Obj)
+    @objc("setMACAddress:") fn set_address(device: Obj, address: Obj)
     @objc("initWithWidthInPixels:heightInPixels:pixelsPerInch:") fn init_display(o: Obj, width: i64, height: i64, ppi: i64) -> Obj
     @objc("setDisplays:") fn set_displays(graphics: Obj, list: Obj)
 
@@ -93,6 +109,15 @@ extern service Mac {
     @objc("setPointingDevices:") fn set_pointers(config: Obj, list: Obj)
     @objc("validateWithError:") fn validate(config: Obj, @ptr mut error: [u64]) -> bool
 
+    @objc("initWithConfiguration:queue:") fn init_vm(o: Obj, config: Obj, queue: Queue) -> Obj
+    @objc("initWithVirtualMachine:restoreImageURL:") fn init_installer(o: Obj, vm: Obj, image: Obj) -> Obj
+    @objc("installWithCompletionHandler:") fn install(installer: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("progress") fn progress(installer: Obj) -> Obj
+    @objc("fractionCompleted") fn fraction(progress: Obj) -> f64
+    @objc("cancel") fn cancel(progress: Obj)
+    @objc("startWithOptions:completionHandler:") fn start(vm: Obj, options: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("state") fn state(vm: Obj) -> i64
+
     @objc("setFullName:") fn set_full_name(o: Obj, text: Obj)
     @objc("setUsername:") fn set_username(o: Obj, text: Obj)
     @objc("setPassword:") fn set_password(o: Obj, text: Obj)
@@ -101,14 +126,20 @@ extern service Mac {
     @objc("setGuestProvisioningOptions:error:") fn set_provisioning(o: Obj, provisioning: Obj, @ptr mut error: [u64]) -> bool
 
     @objc_block("repeatable") fn on_image(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("repeatable") fn on_done(f: (Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc_block("repeatable") fn work(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
 
     fn retain(o: Obj) -> Obj = "objc_retain"
-    fn release(o: Obj) = "objc_release"
+    fn queue_create(label: std.ffi.CStr, attr: Option<std.ffi.Ptr<u8>>) -> Queue = "dispatch_queue_create"
+    fn queue_sync(queue: Queue, work: objc.ObjcBlock<fn() -> ()>) = "dispatch_sync"
     fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
     fn poll(@ptr mut fds: [PollFd], count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn truncate(path: std.ffi.CStr, bytes: i64) -> i32 fails { std.os.Errno } = "truncate"
+    fn statvfs(path: std.ffi.CStr, @ptr mut out: [StatVfs]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
+    fn getattrlist(path: std.ffi.CStr, @ptr mut wanted: [AttrList], @ptr mut into: [u8], size: u64, options: u64) -> i32 fails { std.os.Errno } = "getattrlist"
 }
 
 struct Failed { why: str }
@@ -117,7 +148,7 @@ fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => {} }
 }
 
-// The probe runs for seconds and exits, so the objects it owns are left to the exit.
+// The program makes a handful of objects and runs until the VM is done, so they are left to the exit.
 fn text(s: str) -> Obj needs { Mac } fails { Failed } {
     provide { std.mem.Arena } {
         let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => { fail Failed { why: "text contains a NUL" } } }
@@ -148,56 +179,38 @@ fn explain(error: Vec<u64>) -> str needs { Mac } {
     }
 }
 
-/// Fetches the newest supported restore image's description. Apple answers on a thread of its own,
-/// which hands the object over through a pipe.
-fn latest() -> Obj needs { Mac, std.sys.Stdio, objc.BlockRuntime } fails { Failed, std.os.Errno } {
-    let ends: Vec<i32> = [0, 0]
-    let _ = Mac.pipe(mut ends)?
-    let out = ends[1]
-    let done = Mac.on_image() { image, error =>
-        let raw = if image is .Some(i) { Mac.retain(i).raw } else { 0u64 }
-        if error is .Some(e) { std.sys.Stdio.eprintln("macOS: ${Mac.utf8(Mac.describe(e)) ?? "unknown error"}") }
-        let b = std.bytes.Bytes.with_capacity(8)
-        b.push_u64_le(raw)
-        let _ = Mac.write(out, b.view_of()) catch { std.os.Errno { .. } => 0i64 }
-    }
-    Mac.fetch_latest(Mac.restore_class(), done)
-    let fds: Vec<PollFd> = [PollFd { fd: ends[0], events: 1, revents: 0 }]
-    let ready = Mac.poll(mut fds, 1, TIMEOUT_MS) catch { std.os.Errno { .. } => -1i32 }
-    let b: Vec<u8> = Vec.filled<u8>(8, 0)
-    let n = if ready > 0 { Mac.read(ends[0], mut b) catch { std.os.Errno { .. } => 0i64 } } else { 0i64 }
-    objc.block_release(move done)
-    if n != 8 { fail Failed { why: "Apple did not answer within 60 seconds" } }
-    let raw: u64 = 0
-    for i in 0..8 { raw = raw * 256 + b[7 - i].to_u64() }
-    if raw == 0 { fail Failed { why: "no restore image" } }
-    Obj { raw: raw }
-}
+/// An empty sparse disk, and the auxiliary storage and identifier of a new Mac.
+struct Machine { disk: str, model: Obj, identifier: Obj, auxiliary: Obj }
 
-fn configure(dir: str, model: Obj, cpus: u64, memory: u64) -> Obj needs { Mac, std.sys.Stdio, std.sys.Fs } fails { Failed, std.os.Errno, std.sys.IoError } {
+fn new_machine(dir: str, model: Obj) -> Machine needs { Mac, std.sys.Fs } fails { Failed, std.os.Errno, std.sys.IoError } {
     let error: Vec<u64> = [0]
-    let auxiliary = file_url(std.path.join(dir, "auxiliary.img"))?
-    let .Some(storage) = Mac.init_auxiliary(Mac.alloc(Mac.auxiliary_class()), auxiliary, model, 1, mut error) else {
+    let url = file_url(std.path.join(dir, "auxiliary.img"))?
+    let .Some(auxiliary) = Mac.create_auxiliary(Mac.alloc(Mac.auxiliary_class()), url, model, 1, mut error) else {
         fail Failed { why: "auxiliary storage: ${explain(error)}" }
     }
-    let platform = Mac.init(Mac.alloc(Mac.platform_class()))
-    Mac.set_hardware(platform, model)
-    Mac.set_identifier(platform, Mac.init(Mac.alloc(Mac.identifier_class())))
-    Mac.set_auxiliary(platform, storage)
-
     let disk = std.path.join(dir, "disk.img")
     std.sys.Fs.write(disk, [])?
     provide { std.mem.Arena } {
         let c = std.ffi.CStr.from_str(disk) catch { std.Malformed { .. } => { fail Failed { why: "path contains a NUL" } } }
         let _ = Mac.truncate(c, (DISK_GB * 1_000_000_000).to_i64())?
     }
-    let .Some(attachment) = Mac.init_disk(Mac.alloc(Mac.disk_class()), file_url(disk)?, false, mut error) else {
+    Machine { disk: disk, model: model, identifier: Mac.init(Mac.alloc(Mac.identifier_class())), auxiliary: auxiliary }
+}
+
+fn configure(m: Machine, address: Option<Obj>, cpus: u64, memory: u64) -> Obj needs { Mac } fails { Failed } {
+    let error: Vec<u64> = [0]
+    let platform = Mac.init(Mac.alloc(Mac.platform_class()))
+    Mac.set_hardware(platform, m.model)
+    Mac.set_identifier(platform, m.identifier)
+    Mac.set_auxiliary(platform, m.auxiliary)
+    let .Some(attachment) = Mac.init_disk(Mac.alloc(Mac.disk_class()), file_url(m.disk)?, false, mut error) else {
         fail Failed { why: "disk: ${explain(error)}" }
     }
     let graphics = Mac.init(Mac.alloc(Mac.graphics_class()))
     Mac.set_displays(graphics, one(Mac.init_display(Mac.alloc(Mac.display_class()), 1920, 1200, 80)))
     let network = Mac.init(Mac.alloc(Mac.network_class()))
     Mac.set_attachment(network, Mac.init(Mac.alloc(Mac.nat_class())))
+    if address is .Some(a) { Mac.set_address(network, a) }
 
     let config = Mac.init(Mac.alloc(Mac.config_class()))
     Mac.set_platform(config, platform)
@@ -212,15 +225,19 @@ fn configure(dir: str, model: Obj, cpus: u64, memory: u64) -> Obj needs { Mac, s
     config
 }
 
-/// The hardware model saved in the file at `path`.
-fn saved_model(path: str) -> Obj needs { Mac } fails { Failed } {
+/// The object of class `cls` saved as data in the file at `path`.
+fn saved(cls: objc.ObjcClass, path: str) -> Obj needs { Mac } fails { Failed } {
     let .Some(data) = Mac.init_contents(Mac.alloc(Mac.data_class()), text(path)?) else { fail Failed { why: "can't read $path" } }
-    let .Some(model) = Mac.init_model(Mac.alloc(Mac.model_class()), data) else { fail Failed { why: "$path holds no hardware model" } }
-    model
+    let .Some(o) = Mac.init_from_data(Mac.alloc(cls), data) else { fail Failed { why: "$path doesn't hold what it should" } }
+    o
+}
+
+fn keep(o: Obj, path: str) needs { Mac } fails { Failed } {
+    if !Mac.save(Mac.data(o), text(path)?, true) { fail Failed { why: "can't write $path" } }
 }
 
 /// The account macOS 27 makes by itself on a guest's first start, in place of the setup assistant.
-fn provisioning(password: str) -> str needs { Mac } fails { Failed } {
+fn provisioned_options(password: str) -> Obj needs { Mac } fails { Failed } {
     let account = Mac.init(Mac.alloc(Mac.provisioning_class()))
     Mac.set_full_name(account, text("CI")?)
     Mac.set_username(account, text("ci")?)
@@ -229,61 +246,62 @@ fn provisioning(password: str) -> str needs { Mac } fails { Failed } {
     Mac.set_remote_login(account, true)
     let options = Mac.init(Mac.alloc(Mac.options_class()))
     let error: Vec<u64> = [0]
-    if Mac.set_provisioning(options, account, mut error) { "accepted" } else { "refused: ${explain(error)}" }
+    if !Mac.set_provisioning(options, account, mut error) { fail Failed { why: "account: ${explain(error)}" } }
+    options
 }
 
-/// Builds the VM in `dir` and says whether macOS accepts its settings.
-fn check(dir: str, model: Obj, cpus: u64, memory: u64) needs { Mac, std.sys.Stdio, std.sys.Fs } fails { Failed, std.os.Errno, std.sys.IoError } {
-    let config = configure(dir, model, cpus, memory)?
-    let error: Vec<u64> = [0]
-    if Mac.validate(config, mut error) {
-        say("macOS VM configuration: valid ($cpus CPUs, ${memory / 1048576} MB, $DISK_GB GB disk, NAT)")
+// Apple answers on threads of its own, which report through a pipe: a kind and a number.
+
+@derive(Copy)
+struct News { from: i32, to: i32 }
+
+fn news() -> News needs { Mac } fails { std.os.Errno } {
+    let ends: Vec<i32> = [0, 0]
+    let _ = Mac.pipe(mut ends)?
+    News { from: ends[0], to: ends[1] }
+}
+
+const OK: u8 = 1
+const FAILED: u8 = 2
+const NOTHING: u8 = 0
+
+fn send(to: i32, kind: u8, value: u64) needs { Mac } {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(kind)
+    b.push_u64_le(value)
+    let _ = Mac.write(to, b.view_of()) catch { std.os.Errno { .. } => 0i64 }
+}
+
+@derive(Copy)
+struct Told { kind: u8, value: u64 }
+
+/// The next message, or `NOTHING` when there is none within `timeout_ms`.
+fn hear(n: News, timeout_ms: i32) -> Told needs { Mac } fails { std.os.Errno } {
+    let fds: Vec<PollFd> = [PollFd { fd: n.from, events: 1, revents: 0 }]
+    if Mac.poll(mut fds, 1, timeout_ms)? <= 0 { return Told { kind: NOTHING, value: 0 } }
+    let b: Vec<u8> = Vec.filled<u8>(9, 0)
+    if Mac.read(n.from, mut b)? != 9 { return Told { kind: NOTHING, value: 0 } }
+    let value: u64 = 0
+    for i in 0..8 { value = value * 256 + b[8 - i].to_u64() }
+    Told { kind: b[0], value: value }
+}
+
+fn report(error: Option<Obj>, what: str, to: i32) needs { Mac, std.sys.Stdio } {
+    if error is .Some(e) {
+        std.sys.Stdio.eprintln("$what: ${Mac.utf8(Mac.describe(e)) ?? "unknown error"} ${if Mac.reason(e) is .Some(r) { string(r) } else { "" }}")
+        send(to, FAILED, 0)
     } else {
-        say("macOS VM configuration: refused: ${explain(error)}")
+        send(to, OK, 0)
     }
 }
 
-fn probe(dir: str) needs { Mac, std.sys.Stdio, std.sys.Fs, objc.BlockRuntime } fails { Failed, std.os.Errno, std.sys.IoError } {
-    let began = std.perf.now_ns()
-    let image = latest()?
-    let ms = (std.perf.now_ns() - began) / 1_000_000
-    let v = Mac.os_version(image)
-    say("url: ${string(Mac.absolute(Mac.url(image)))}")
-    say("macOS: ${v.major}.${v.minor}.${v.patch} build ${string(Mac.build_version(image))}")
-    say("supported on this Mac: ${Mac.supported(image)}")
-    say("asked Apple in: $ms ms")
-    let .Some(wanted) = Mac.requirements(image) else { fail Failed { why: "no hardware model in it works on this Mac" } }
-    let model = Mac.hardware_model(wanted)
-    let cpus = Mac.min_cpus(wanted)
-    let memory = Mac.min_memory(wanted)
-    say("hardware model: supported ${Mac.supported(model)}, ${Mac.length(Mac.data(model))} bytes of data")
-    say("minimum: $cpus CPUs, ${memory / 1048576} MB memory")
-    let _ = Mac.save(Mac.data(model), text(std.path.join(dir, "hardware.model"))?, true)
-    check(dir, model, cpus, memory)?
-    say("account without the setup assistant: ${provisioning("throwaway-1234")?}")
-    say("account with an empty password: ${provisioning("")?}")
+/// The restore image one of Apple's two ways of finding it hands over.
+fn image_of(n: News, what: str) -> Obj needs { Mac } fails { Failed, std.os.Errno } {
+    let told = hear(n, 120_000)?
+    if told.kind != OK { fail Failed { why: what.clone() } }
+    Obj { raw: told.value }
 }
 
-fn run(args: Vec<str>) needs { Mac, std.sys.Stdio, std.sys.Fs, objc.BlockRuntime } fails { Failed, std.os.Errno, std.sys.IoError } {
-    if args.len() == 2 {
-        check(args[0], saved_model(args[1])?, 2, 4096 * 1048576)?
-    } else {
-        probe(args[0])?
-    }
-}
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let args = std.os.args()
-        if args.len() == 0 || args.len() > 2 {
-            std.sys.Stdio.eprintln("usage: probe DIR [MODEL]")
-            return 2
-        }
-        run(args) catch {
-            Failed { why } => { std.sys.Stdio.eprintln("probe failed: $why"); return 1 }
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("probe failed: errno $code"); return 1 }
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("probe failed: can't write in ${args[0]}"); return 1 }
-        }
-        0
-    }
+fn answer(to: i32, image: Option<Obj>, error: Option<Obj>) needs { Mac, std.sys.Stdio } {
+    if image is .Some(i) { send(to, OK, Mac.retain(i).raw) } else { report(error, "macOS", to) }
 }

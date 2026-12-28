@@ -1,0 +1,9 @@
+# Run by act inside a job's VM. GitHub never sees it: only the repository's root workflows run there.
+on: push
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+      - run: xcodebuild test -scheme Tiny -destination platform=macOS -derivedDataPath build

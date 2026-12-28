@@ -1,4 +1,4 @@
 Workspace {
-    members: ["probe"]
+    members: ["mac"]
     toolchain: "0.0.25"
 }
