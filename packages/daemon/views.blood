@@ -9,6 +9,9 @@ namespace daemon
 @derive(std.Json) struct ServiceShown { name: str, status: str, address: str }
 @derive(std.Json) struct AppShown { name: str, status: str, url: str, port: i64 }
 @derive(std.Json) struct ProgramShown { id: i64, command: str, pid: i64, port: i64, status: str }
+/// `replaces`: pulo.yaml sets this variable too, and the link's address is given instead.
+@derive(std.Json) struct LinkShown { name: str, to: i64, island: str, app: str, url: str, status: str, replaces: bool }
+@derive(std.Json) struct UsesShown { from: str, to: str }
 @derive(std.Json) struct OperationShown { id: i64, workspace: i64, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
 @derive(std.Json) struct WorkspaceShown {
     id: i64
@@ -24,6 +27,8 @@ namespace daemon
     services: Vec<ServiceShown>
     apps: Vec<AppShown>
     programs: Vec<ProgramShown>
+    links: Vec<LinkShown>
+    uses: Vec<UsesShown>
     operation: Option<OperationShown>
     error: str
 }
@@ -115,6 +120,24 @@ fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
             if changes != w.changes { let _ = change(home, "UPDATE workspaces SET changes = ? WHERE id = ?", [num(changes), num(w.id)])? }
         }
     }
+    let links: Vec<LinkShown> = []
+    let uses: Vec<UsesShown> = []
+    // A broken pulo.yaml says nothing about what uses what.
+    let manifest_now: Option<manifest.Manifest> = try load_manifest(p.root)
+    // The variables that lead to another island, so no longer to what pulo.yaml says.
+    let linked: Vec<str> = []
+    for l in links_of(home, w.id)? {
+        let .Some(other) = find_workspace(home, l.target)? else { continue }
+        let port: i64 = 0
+        for a in apps(home, other.id)? { if a.name == l.app { port = a.port } }
+        let ready = port != 0 && other.state == "ready" && listening(port)
+        if port != 0 { linked.push(l.name.clone()) }
+        let replaces = if manifest_now is .Some(m) { manifest.sets(m, l.name) } else { false }
+        links.push(LinkShown { name: l.name.clone(), to: other.id, island: other.name.clone(), app: l.app.clone(), url: if port == 0 { "" } else { "http://localhost:$port" }, status: if ready { "ready" } else { "waiting" }, replaces: replaces })
+    }
+    if manifest_now is .Some(m) {
+        for u in manifest.uses(m, linked) { uses.push(UsesShown { from: u.from.clone(), to: u.to.clone() }) }
+    }
     let operation: Option<OperationShown> = .None
     if op is .Some(o) { operation = .Some(operation_shown(o)) }
     let commands: Vec<ProgramShown> = []
@@ -122,6 +145,6 @@ fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
     WorkspaceShown {
         id: w.id, project: w.project, name: w.name.clone(), status: status.clone(), branch: w.branch.clone(), path: w.path.clone()
         kept: w.kept, by_agent: made_by_agent(home, w.id)?, agents: w.agents, changes: changes, services: move services, apps: move shown_apps, programs: move commands
-        operation: move operation, error: w.error.clone()
+        links: move links, uses: move uses, operation: move operation, error: w.error.clone()
     }
 }

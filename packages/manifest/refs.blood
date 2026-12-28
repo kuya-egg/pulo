@@ -39,6 +39,39 @@ priv fn is_secret_name(name: str) -> bool {
     ok
 }
 
+/// The app `from` uses `to`, another app or a service of the same island.
+pub struct Uses { pub from: str, pub to: str }
+
+/// What each app uses: what it `needs`, and what the env it is given points at. A variable named in
+/// `linked` leads to another island, so what pulo.yaml says it holds doesn't count.
+pub fn uses(m: Manifest, linked: Vec<str>) -> Vec<Uses> {
+    let out: Vec<Uses> = []
+    for app in m.apps {
+        let to: Vec<str> = []
+        for need in app.needs { if !to.contains(need) { to.push(need.clone()) } }
+        // The app's own env wins over the one every app is given.
+        let env = app.env.clone()
+        for entry in m.env { if !(app.env.any { own => variable(own) == variable(entry) }) { env.push(entry.clone()) } }
+        for entry in env {
+            if linked.contains(variable(entry)) { continue }
+            for name in (try references(entry, 0)).ok() ?? [] {
+                let parts = name.split(".")
+                if parts.len() != 3 || parts[1] == app.name { continue }
+                if !to.contains(parts[1]) { to.push(parts[1].clone()) }
+            }
+        }
+        for name in to { out.push(Uses { from: app.name.clone(), to: name.clone() }) }
+    }
+    out
+}
+
+/// Whether pulo.yaml gives any command a variable of this name.
+pub fn sets(m: Manifest, name: str) -> bool {
+    (m.env.any { e => variable(e) == name }) || (m.apps.any { a => a.env.any { e => variable(e) == name } })
+}
+
+priv fn variable(entry: str) -> str { entry.split("=")[0].clone() }
+
 /// Names used as ${secret.NAME} anywhere, sorted, once each.
 pub fn secrets(m: Manifest) -> Vec<str> {
     let out: Vec<str> = []

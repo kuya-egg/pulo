@@ -10,7 +10,7 @@ const MCP_IDLE_MS: i32 = 200
 /// Clients give up on a call after 60 seconds, so we answer well before.
 const MCP_WAIT_NS: u64 = 45_000_000_000
 
-const MCP_INSTRUCTIONS: str = "Pulo gives you a workspace of your own: a copy of the code with its own databases and ports. Work only inside your workspace's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. Never stop programs that belong to others. Everything in your workspace stops a while after you leave: 10 minutes, unless the person set otherwise."
+const MCP_INSTRUCTIONS: str = "Pulo gives you a workspace of your own: a copy of the code with its own databases and ports. Work only inside your workspace's folder. Start servers and watchers with `run`, not in your own shell. Use $$PORT or `port_request` instead of guessing a port. An island is a workspace with its apps and databases: `connect` lets yours use an app of another one. Never stop programs that belong to others. Everything in your workspace stops a while after you leave: 10 minutes, unless the person set otherwise."
 
 /// The folder we run in, as the daemon sees it.
 struct Place {

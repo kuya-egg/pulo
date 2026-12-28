@@ -20,7 +20,7 @@ from fake_daemon import Fake, Refused
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
 TOOLS = {"workspace_info", "workspace_list", "workspace_create", "workspace_start", "workspace_reset", "ports",
-         "port_request", "logs", "restart", "run", "stop"}
+         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect"}
 
 homes = []
 processes = []
@@ -236,6 +236,38 @@ def case_main_checkout():
         assert mcp.call("workspace_info")[1]["workspace"]["name"] == "alpha"
         mcp.close()
         until("presence ends with the client", lambda: not daemon.presence)
+
+
+def case_islands():
+    home = new_home()
+    with Daemon(home) as daemon:
+        daemon.projects = {2: "shop"}
+        theirs = daemon.add("prices", project=2, kept=True, apps=[{"name": "api", "status": "ready", "url": "http://localhost:41005", "port": 41005}])
+        mine = daemon.add("mine", kept=True)
+        daemon.add("other", kept=True)
+        mcp = Mcp(home, mine["path"])
+        text, shown = mcp.call("connect", to="shop/prices")
+        assert "link API_URL: http://localhost:41005  app api of island prices, ready" in text, text
+        assert shown["workspace"]["links"][0]["url"] == "http://localhost:41005" and daemon.bodies("/links") == [{"to": theirs["id"], "app": "", "name": ""}]
+        assert "link API_URL" in mcp.call("workspace_info")[0]
+        text, _ = mcp.call("connect", to="other", app="web", name="WEB_URL")
+        assert daemon.bodies("/links")[-1] == {"to": 3, "app": "web", "name": "WEB_URL"} and "WEB_URL" in text, text
+        text, shown = mcp.call("disconnect", name="WEB_URL")
+        assert [x["name"] for x in shown["workspace"]["links"]] == ["API_URL"] and "removed" in text, text
+        text, shown = mcp.refused("connect", to="nope")
+        assert "no island called nope" in text and "shop/prices (api)" in text, text
+        mcp.refused("disconnect", name="../x")
+        mcp.refused("disconnect", name="NOPE")
+        # Only ever for its own island.
+        assert "mine only" in mcp.refused("connect", to="prices", workspace="other")[0]
+        assert "mine only" in mcp.refused("disconnect", name="API_URL", workspace="other")[0]
+        assert not [r for r in daemon.requests if r[0] != "GET" and r[1].startswith(("/v1/workspaces/1/", "/v1/workspaces/3/"))]
+        hostile = "\x1b[31mred\x1b[0m\u202e"
+        mine["links"] = [{"name": hostile, "to": 1, "island": hostile, "app": hostile, "url": hostile, "status": hostile}]
+        theirs["name"] = hostile
+        for text in (mcp.call("workspace_info")[0], mcp.refused("connect", to="nope")[0]):
+            assert "\x1b" not in text and "\u202e" not in text and "red" in text, repr(text)
+        mcp.close()
 
 
 def case_pinned():

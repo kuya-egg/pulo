@@ -92,6 +92,12 @@ def scripted():
     assert kept not in seen
     W.say("the second agent sees the ports of the first, and got a free one of its own")
 
+    linked = W.timed("the second agent links its island to the first", lambda: two.tool("connect", to="agent-1"))
+    assert linked["workspace"]["links"][0]["url"] == "http://localhost:%d" % web, linked
+    assert "WEB_URL=http://localhost:%d" % web in two.tool("workspace_info")["env"]
+    two.tool("disconnect", name="WEB_URL")
+    assert not two.tool("workspace_info")["workspace"]["links"]
+
     # Without telling Pulo, from its own shell, as agents often do.
     stray = subprocess.Popen(["python3", "-m", "http.server", str(kept - 100), "--bind", "127.0.0.1"], cwd=folder,
                              start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

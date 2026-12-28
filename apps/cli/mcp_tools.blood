@@ -181,6 +181,7 @@ fn summary(w: client.Workspace) -> str {
     for a in w.apps { out.push("\napp ${client.clean(a.name, false)}: ${client.clean(a.url, false)} (${client.clean(a.status, false)})") }
     for x in w.services { out.push("\nservice ${client.clean(x.name, false)}: ${client.clean(x.address, false)} (${client.clean(x.status, false)})") }
     for p in w.programs { out.push("\nrun-${p.id}: ${client.clean(p.command, false)}, port ${p.port}, ${client.clean(p.status, false)}") }
+    for l in w.links { out.push("\nlink ${client.clean(l.name, false)}: ${client.clean(link_text(l), false)}") }
     if w.error != "" { out.push("\nerror: ${client.clean(w.error, false)}") }
     if w.status == "stopped" || w.status == "failed" { out.push("\nIt isn't running. Start it with workspace_start.") }
     out
@@ -244,14 +245,18 @@ fn begin(mut s: Server, call_id: mcp.CallId, socket: str, w: client.Workspace, t
 }
 
 /// The end of a create that needed no operation: the workspace is there to be used.
-fn ready_shown(w: client.Workspace, joined: bool, tool: str, steps: Vec<client.Step>) -> mcp.Tool.Result fails { client.Trouble } {
+fn ready_shown(w: client.Workspace, joined: bool, tool: str, steps: Vec<client.Step>, notes: Vec<str>) -> mcp.Tool.Result fails { client.Trouble } {
     let name = client.clean(w.name, false)
     let head = if tool == "workspace_create" {
         if joined { "You have $name back: it already existed with no agent in it." } else { "$name is ready." }
     } else if tool == "workspace_start" { "$name is started." }
     else if tool == "workspace_reset" { "The data of $name is back to how it started; the code is untouched." }
+    else if tool == "connect" { "The link of island $name is made." }
+    else if tool == "disconnect" { "The link of island $name is removed." }
     else { "Restarted in $name." }
-    let text = "$head\n${summary(w)}"
+    let text = head.clone()
+    for note in notes { text.push("\nnote: ${client.clean(note, false)}") }
+    text.push("\n${summary(w)}")
     if tool == "workspace_create" { text.push("\n${folder_rule(w)}") }
     answer<OperationShown>(OperationShown { workspace: w.clone(), done: true, joined: joined, steps: steps.clone() }, move text)?
 }
@@ -282,7 +287,7 @@ fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Opt
             wait_for_op(mut s, call_id, socket, running.clone(), w.id, w.name, "workspace_create", true)
             return .None
         }
-        return .Some(ready_shown(w, true, "workspace_create", [])?)
+        return .Some(ready_shown(w, true, "workspace_create", [], [])?)
     }
     let order = std.json.encode(AgentNewOrder { name: a.name.clone(), from: a.from.clone(), reuse_branch: false, by_agent: true })
     let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/projects/$project/workspaces", order)?)?
@@ -360,6 +365,23 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let text = "Started run-${p.id} in ${client.clean(w.name, false)} (pid ${p.pid}) with PORT=${p.port}: ${client.clean(p.command, false)}\nCheck it with logs (name run-${p.id}); end it with stop (id ${p.id})."
             .Some(answer<ProgramShown>(ProgramShown { workspace: w.name.clone(), program: p.clone() }, move text)?)
         }
+        "connect" => {
+            let a = arguments<ConnectArgs>(request)?
+            let w = target(mut s, socket, a.workspace)?
+            let all = client.decode<client.Overview>(client.call(socket, "GET", "/v1/overview", "")?)?
+            let other = find_island(all, w.project, a.to)?
+            begin(mut s, id, socket, w, "connect", "links", std.json.encode(client.LinkOrder { to: other.id, app: a.app.clone(), name: a.name.clone() }))?
+            .None
+        }
+        "disconnect" => {
+            let a = arguments<DisconnectArgs>(request)?
+            // The name goes into the request's path.
+            if !plain_variable(a.name) { fail client.Trouble { code: 2, why: "Bad arguments: `name` is a link's variable, such as API_URL." } }
+            let w = target(mut s, socket, a.workspace)?
+            let op = client.decode<client.Operation>(client.call(socket, "DELETE", "/v1/workspaces/${w.id}/links/${a.name}", "")?)?
+            wait_for_op(mut s, id, socket, move op, w.id, w.name, "disconnect", false)
+            .None
+        }
         // The session only passes on names from the catalog, so this is `stop`.
         _ => {
             let a = arguments<StopArgs>(request)?
@@ -415,7 +437,7 @@ fn outcome(s: Server, at: u64) -> mcp.Tool.Result needs { std.os.Libc } fails { 
         return failure(for_agent(move problem, project_root(s)), w.name)
     }
     let now = get_workspace(w.socket, w.workspace)?
-    if w.op.status == "done" { return ready_shown(now, w.joined, w.tool, w.op.steps)? }
+    if w.op.status == "done" { return ready_shown(now, w.joined, w.tool, w.op.steps, w.op.notes)? }
     let text = "Still working on ${client.clean(w.name, false)} (${client.clean(w.op.kind, false)}); it goes on. Call workspace_info to see when it is done.\nSteps so far:${step_text(w.op.steps)}"
     if w.tool == "workspace_create" { text.push("\nfolder: ${now.path}\n${folder_rule(now)}") }
     answer<OperationShown>(OperationShown { workspace: move now, done: false, joined: w.joined, steps: w.op.steps.clone() }, move text)?

@@ -286,3 +286,18 @@ test "lines are right past 256" {
     refused("${body}env:\n  A: \"x\\ty\"\n  B:\n", 70005, "has no value")
     refused("${body}env: &e\n  A: 1\n", 70003, "anchors")
 }
+
+fn said(m: Manifest, linked: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for u in uses(m, linked) { out.push("${u.from}>${u.to}") }
+    std.text.join(out, " ")
+}
+
+test "what each app uses" {
+    let m = parse("version: 1\nname: a\nservices:\n  db: {image: x}\n  cache: {image: x}\napps:\n  api:\n    run: x\n  web:\n    run: x\n    needs: [api]\n    env:\n      API_URL: $${apps.api.url}\n      DB: none\nenv:\n  DB: $${services.db.address}\n  REDIS: $${services.cache.port}:$${secret.s}\n")?
+    // web overrides DB, and api is used by both the need and the address.
+    assert said(m, []) == "api>db api>cache web>api web>cache"
+    // A linked variable leads elsewhere; what web needs stays.
+    assert said(m, ["DB", "API_URL", "REDIS"]) == "web>api"
+    assert sets(m, "DB") && sets(m, "API_URL") && !sets(m, "PORT")
+}

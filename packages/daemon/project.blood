@@ -107,8 +107,14 @@ fn base_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-/// What the manifest's `env` adds for a workspace, with everything filled in.
+/// What a workspace's commands are given: the manifest's `env` and the links, which win.
 fn workspace_env(home: str, p: Project, w: Ws, m: manifest.Manifest) -> Vec<str>
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Oops } {
+    layered([own_env(home, p, w, m)?, link_vars(home, w.id)?])
+}
+
+/// What the manifest's `env` adds for a workspace, with everything filled in.
+fn own_env(home: str, p: Project, w: Ws, m: manifest.Manifest) -> Vec<str>
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Oops } {
     let secrets = secrets_of(home, p.name, manifest.secrets(m))?
     let spec = box_spec(home, box_id(w.id))?

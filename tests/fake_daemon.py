@@ -41,6 +41,7 @@ class Fake:
         self.trusted = True
         self.commands = ["setup: npm ci", "seed: node db/seed.js", "app web: node server.js"]
         self.workspaces = {}
+        self.projects = {}          # other projects, number -> name
         self.operations = {}
         self.requests = []          # (method, path, body)
         self.step_seconds = 0.0
@@ -74,7 +75,7 @@ class Fake:
             "services": [{"name": "db", "status": "ready", "address": "127.0.0.1:%d" % (50000 + 3 * n)},
                          {"name": "cache", "status": "ready", "address": "127.0.0.1:%d" % (50001 + 3 * n)}],
             "apps": [{"name": "web", "status": "ready", "url": "http://localhost:%d" % (50002 + 3 * n), "port": 50002 + 3 * n}],
-            "programs": [], "operation": None, "error": "",
+            "programs": [], "links": [], "uses": [{"from": "web", "to": "db"}], "operation": None, "error": "",
         }
         w.update(changes)
         self.workspaces[n] = w
@@ -124,7 +125,7 @@ class Fake:
                 self.wfile.write(data)
                 self.close_connection = True
 
-            do_GET = do_POST = do_PUT = answer
+            do_GET = do_POST = do_PUT = do_DELETE = answer
 
         class Server(socketserver.ThreadingUnixStreamServer):
             daemon_threads = True
@@ -202,7 +203,8 @@ class Fake:
         if (method, path) == ("GET", "/v1/overview"):
             project = {"id": 1, "name": self.name, "root": self.root, "trusted": self.trusted, "commands": self.commands}
             workspaces = [self.show(w) for w in list(self.workspaces.values())]
-            return 200, {"projects": [project], "workspaces": workspaces}
+            others = [dict(project, id=n, name=name) for n, name in self.projects.items()]
+            return 200, {"projects": [project, *others], "workspaces": workspaces}
         if (method, path) == ("GET", "/v1/stats"):
             return 200, self.stats()
         if path == "/v1/settings" and method == "GET":
@@ -225,7 +227,7 @@ class Fake:
                 self.trusted = True
                 return 200, {}
             if m[2] == "workspaces" and method == "GET":
-                return 200, {"workspaces": [self.show(w) for w in self.workspaces.values()]}
+                return 200, {"workspaces": [self.show(w) for w in self.workspaces.values() if w["project"] == 1]}
             if m[2] == "workspaces" and method == "POST":
                 order = dict(body) if isinstance(body, dict) else body
                 by_agent = self.by_agent(order)
@@ -339,6 +341,16 @@ class Fake:
                 count = int(query.get("lines", ["100"])[0])
                 return 200, {"lines": lines[-count:], "path": path}
         if method == "POST":
+            if rest == "/links":
+                order = self.want(body, to=int, app=str, name=str)
+                other = self.workspaces[order["to"]]
+                app = order["app"] or other["apps"][0]["name"]
+                url = next(a["url"] for a in other["apps"] if a["name"] == app)
+                name = order["name"] or app.upper().replace("-", "_") + "_URL"
+                link = {"name": name, "to": other["id"], "island": other["name"], "app": app, "url": url, "status": "ready", "replaces": name == "API_URL"}
+                done = self.begin("restart", w)
+                w["links"] = [x for x in w["links"] if x["name"] != name] + [link]
+                return 202, done
             if rest == "/start":
                 left = dict(body) if isinstance(body, dict) else body
                 self.by_agent(left)
@@ -376,6 +388,13 @@ class Fake:
                 program = {"id": n, "command": command, "pid": 4000 + n, "port": 50900 + n, "status": "running"}
                 w["programs"].append(program)
                 return 201, program
+        if method == "DELETE" and rest.startswith("/links/"):
+            left = [x for x in w["links"] if x["name"] != rest[len("/links/"):]]
+            if left == w["links"]:
+                raise Refused("not_found", "%s has no link called %s." % (w["name"], rest[len("/links/"):]))
+            done = self.begin("restart", w)
+            w["links"] = left
+            return 202, done
         raise Refused("not_found", "There is nothing at this address.")
 
     def begin(self, kind, w):

@@ -343,11 +343,18 @@ fn stop_apps(home: str, w: Ws, only: str) needs { Sys, boxes.Sys, engine.Posix, 
 fn picked(p: Proc, only: str) -> bool { !p.app.is_empty() && (only.is_empty() || p.app == only) }
 
 /// Starts the apps in order, each one healthy before those after it; or only the one called `only`.
-fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, only: str)
+fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, mut op: Op, only: str)
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     stop_apps(home, w, only)?
     if m.apps.is_empty() { return }
-    let shared = workspace_env(home, p, w, m)?
+    // One app started alone leaves the others with what they were given.
+    let linked = if only.is_empty() {
+        let (vars, notes) = take_links(home, w)?
+        for note in notes { if !op.notes.contains(note) { op.notes.push(note.clone()) } }
+        save(home, op)?
+        vars.clone()
+    } else { link_vars(home, w.id)? }
+    let shared = own_env(home, p, w, m)?
     let known = values(secrets_of(home, p.name, manifest.secrets(m))?, box_spec(home, box_id(w.id))?.services, apps(home, w.id)?)
     let ports = apps(home, w.id)?
     for a in m.apps {
@@ -360,7 +367,7 @@ fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, only: str)
         let log = "${log_dir(home, w.id)}/${a.name}.log"
         make_dirs(log_dir(home, w.id))?
         remove_tree(log)?
-        let env = layered([base_env(), shared.clone(), resolve(a.env, known)?, ["PORT=$port"]])
+        let env = layered([base_env(), shared.clone(), resolve(a.env, known)?, linked.clone(), ["PORT=$port"]])
         let program = start_program(home, w.id, a.name, a.run, real, env, port, log)?
         let limit = health_ms()
         let until = now_ms() + limit
@@ -432,7 +439,7 @@ fn create(home: str, lib: str, mut op: Op, p: Project, w: Ws)
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?
-    start_apps(home, p, w, m, "")?
+    start_apps(home, p, w, m, mut op, "")?
     done(home, mut op, "apps", "")?
     finish(home, op, "ready")?
 }
@@ -449,7 +456,7 @@ fn start(home: str, mut op: Op, p: Project, w: Ws)
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?
-    start_apps(home, p, w, m, "")?
+    start_apps(home, p, w, m, mut op, "")?
     done(home, mut op, "apps", "")?
     finish(home, op, "ready")?
 }
@@ -470,7 +477,8 @@ fn stop(home: str, mut op: Op, w: Ws)
     finish(home, op, if w.created { "stopped" } else { "" })?
 }
 
-/// The first step names what to restart. A second one says it is a service.
+/// The first step names what to restart. A second one says it is a service. With `arg`, links asked
+/// for it, and all the apps are meant.
 fn restart(home: str, mut op: Op, p: Project, w: Ws)
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     let m = load_manifest(p.root)?
@@ -480,7 +488,7 @@ fn restart(home: str, mut op: Op, p: Project, w: Ws)
     let service = op.steps.len() > 1
     begin(home, mut op, name)?
     // Before anything is stopped: pulo.yaml may have changed since the app was started.
-    if !service && !(m.apps.any { a => a.name == name }) { fail step_failed("pulo.yaml no longer has an app called $name.", "Run 'pulo stop ${w.name}', then 'pulo start ${w.name}'.") }
+    if !service && !op.arg && !(m.apps.any { a => a.name == name }) { fail step_failed("pulo.yaml no longer has an app called $name.", "Run 'pulo stop ${w.name}', then 'pulo start ${w.name}'.") }
     if service {
         require_box(home, w)?
         // Not for one app: which port is whose may only change while none of them runs.
@@ -493,7 +501,11 @@ fn restart(home: str, mut op: Op, p: Project, w: Ws)
         done(home, mut op, name, "")?
         begin(home, mut op, "apps")?
     }
-    start_apps(home, p, w, m, if service { "" } else { name.clone() })?
+    if op.arg {
+        stop_apps(home, w, "")?
+        record_apps(home, w, m)?
+    }
+    start_apps(home, p, w, m, mut op, if service || op.arg { "" } else { name.clone() })?
     done(home, mut op, if service { "apps" } else { name.clone() }, "")?
     finish(home, op, "ready")?
 }
@@ -544,7 +556,7 @@ fn reset(home: str, mut op: Op, p: Project, w: Ws)
     start_services(home, w)?
     done(home, mut op, "services", "")?
     begin(home, mut op, "apps")?
-    start_apps(home, p, w, m, "")?
+    start_apps(home, p, w, m, mut op, "")?
     done(home, mut op, "apps", "")?
     if !m.seed_inputs.is_empty() && inputs_hash(w.path, m.seed_inputs)? != workspace(home, w.id)?.inputs {
         let note = "Files the data is built from have changed on this branch; run its migrations again."
@@ -578,10 +590,19 @@ fn destroy(home: str, mut op: Op, p: Project, w: Ws)
     op.steps[step_at(op, "records")].status = "done"
     let steps = std.json.encode(op.steps)
     db.transaction_immediate { tx =>
-        for table in ["apps", "made_by_agents", "ports", "programs"] { let _ = tx.exec_params("DELETE FROM $table WHERE workspace = ?", [num(w.id)])? }
+        // Islands that used this one's apps: their links go, and the daemon restarts their apps.
+        let users = tx.query_params("SELECT w.name, l.name FROM links l JOIN workspaces w ON w.id = l.workspace WHERE l.target = ?", [num(w.id)])?
+        for i in 0..users.len() {
+            let note = "${text_at(users, i, 0)} no longer has ${text_at(users, i, 1)}, which led here."
+            if !op.notes.contains(note) { op.notes.push(note.clone()) }
+        }
+        let _ = tx.exec_params("INSERT OR REPLACE INTO unlinked (workspace, name, island) SELECT workspace, name, ? FROM links WHERE target = ?", [txt(w.name), num(w.id)])?
+        let _ = tx.exec_params("DELETE FROM linked WHERE (workspace, name) IN (SELECT workspace, name FROM links WHERE target = ?)", [num(w.id)])?
+        let _ = tx.exec_params("DELETE FROM links WHERE target = ?", [num(w.id)])?
+        for table in ["links", "linked", "unlinked", "apps", "made_by_agents", "ports", "programs"] { let _ = tx.exec_params("DELETE FROM $table WHERE workspace = ?", [num(w.id)])? }
         let _ = tx.exec("DELETE FROM health WHERE program NOT IN (SELECT id FROM programs)")?
         let _ = tx.exec_params("DELETE FROM workspaces WHERE id = ?", [num(w.id)])?
-        let _ = tx.exec_params("UPDATE operations SET status = 'done', steps = ? WHERE id = ? AND status = 'running'", [txt(steps), num(op.id)])?
+        let _ = tx.exec_params("UPDATE operations SET status = 'done', steps = ?, notes = ? WHERE id = ? AND status = 'running'", [txt(steps), txt(std.json.encode(op.notes)), num(op.id)])?
     } catch { e => { fail records(e) } }
     tidy_seeds(home, w.project)?
 }

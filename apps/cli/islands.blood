@@ -1,0 +1,69 @@
+/// Finding an island by name, anywhere on this Mac: for links, which often lead to another project.
+namespace pulo
+
+fn project_name_of(all: client.Overview, id: i64) -> str {
+    for p in all.projects { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+/// Each island as `project/island`, with its apps.
+fn island_list(all: client.Overview) -> str {
+    let out: Vec<str> = []
+    for w in all.workspaces {
+        let apps: Vec<str> = []
+        for a in w.apps { apps.push(a.name.clone()) }
+        let has = if apps.is_empty() { "" } else { " (${std.text.join(apps, ", ")})" }
+        out.push("${project_name_of(all, w.project)}/${w.name}$has")
+    }
+    std.text.join(out, ", ")
+}
+
+/// `island` or `project/island`. A plain name means the island of project `here` first, and else
+/// the only one of that name on the Mac.
+fn find_island(all: client.Overview, here: i64, wanted: str) -> client.Workspace fails { client.Trouble } {
+    let parts = wanted.split("/")
+    let found: Vec<client.Workspace> = []
+    for w in all.workspaces {
+        let named = if parts.len() == 2 { project_name_of(all, w.project) == parts[0] && w.name == parts[1] } else { w.name == wanted }
+        if !named { continue }
+        if w.project == here && parts.len() == 1 { return w.clone() }
+        found.push(w.clone())
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.is_empty() {
+        let list = island_list(all)
+        fail client.trouble("There is no island called ${client.clean(wanted, false)}. ${if list == "" { "There are none yet." } else { "Islands: $list." }}")
+    }
+    let several: Vec<str> = []
+    for w in found { several.push("${project_name_of(all, w.project)}/${w.name}") }
+    fail client.trouble("Several islands are called ${client.clean(wanted, false)}: say ${std.text.join(several, " or ")}.")
+}
+
+/// What a link's variable may be made of, so that it can go into a request's path. The daemon has
+/// the whole rule.
+fn plain_variable(s: str) -> bool {
+    !s.is_empty() && (std.bytes.of_str(s).all { b => std.text.is_ascii_alnum(b) || b == 95 })
+}
+
+/// One line about a link: where it leads and how it is.
+fn link_text(l: client.Link) -> str {
+    let to = "app ${l.app} of island ${l.island}"
+    let replaces = if l.replaces { " (in place of the ${l.name} in pulo.yaml)" } else { "" }
+    if l.url == "" { "waiting for $to, which has no address yet$replaces" }
+    else { "${l.url}  $to, ${l.status}$replaces" }
+}
+
+fn island(id: i64, project: i64, name: str) -> client.Workspace {
+    client.Workspace { id: id, project: project, name: name.clone(), status: "ready", branch: "", path: "", changes: 0, services: [], apps: [], programs: [], error: "" }
+}
+
+test "islands are found by name, the project's own first" {
+    let all = client.Overview {
+        projects: [client.Project { id: 1, name: "shop", root: "", trusted: true, commands: [] }, client.Project { id: 2, name: "blog", root: "", trusted: true, commands: [] }]
+        workspaces: [island(1, 1, "api"), island(2, 2, "api"), island(3, 2, "docs")]
+    }
+    assert find_island(all, 1, "api")?.id == 1 && find_island(all, 2, "api")?.id == 2
+    assert find_island(all, 1, "docs")?.id == 3 && find_island(all, 1, "blog/api")?.id == 2
+    for wanted in ["web", "shop/docs", "api/x/y", ""] { assert (try find_island(all, 1, wanted)) is .Err(_) }
+    assert (try find_island(all, 3, "api")) is .Err(_)
+}

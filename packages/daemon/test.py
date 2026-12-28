@@ -2,11 +2,12 @@
 """The daemon on real Git repos: every workspace operation, and the daemon and its workers killed in
 the middle of them. Boxes are the real ones, with a small Python program in the place of each VM.
 
-test.py [CASE...]   runs all cases at once, or only those named. Stops itself after 50 seconds.
-test.py vm          the one case with real VMs: run tools/build.sh first. Needs psql.
+test.py [CASE...]   runs all cases at once, or only those named. Stops itself after 90 seconds.
+test.py vm          two workspaces with real VMs: run tools/build.sh first. Needs psql.
+test.py vm_links    two projects with real VMs, one linked to the other: run tools/build.sh first.
 
 DAEMON=path skips the build. Needs the images in ~/.cache/pulo/test-images (tests/pulo.py gets
-them). Uses ports 49000-49999.
+them). Uses ports 48500-49999.
 """
 import concurrent.futures, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -81,6 +82,20 @@ http.server.ThreadingHTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_f
 """,
     # Writes a file as it is asked to stop.
     "late.py": "import signal,sys,time\ndef end(*a):\n    open('late.txt','w').write('late')\n    sys.exit(0)\nsignal.signal(signal.SIGTERM,end)\nprint('up', flush=True)\ntime.sleep(60)\n",
+    # Says where API_URL points, and what answers there.
+    "front.py": """import http.server,os,time,urllib.request
+time.sleep(float(os.environ.get('DELAY','0')))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        out = b'ok'
+        if self.path != '/health':
+            try: said = urllib.request.urlopen(os.environ['API_URL'], timeout=2).read().decode()
+            except Exception: said = 'unreachable'
+            out = (os.environ['API_URL']+' '+said).encode()
+        self.send_response(200); self.send_header('Content-Length',str(len(out))); self.end_headers(); self.wfile.write(out)
+http.server.ThreadingHTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()
+""",
     "listen.py": "import socket,sys,time\ns=socket.socket(); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)\n",
 }
 
@@ -153,6 +168,47 @@ def get(url):
     return urllib.request.urlopen(url, timeout=5).read().decode()
 
 
+def app_url(w, name):
+    return next(a["url"] for a in w["apps"] if a["name"] == name)
+
+
+# Two projects for the links: the web page of `front` calls whatever API_URL names, its own app `own`
+# unless it is linked to the `api` of `back`.
+FRONT = f"""version: 1
+name: demo
+services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+env:
+  DB: http://${{services.db.address}}
+  API: own
+apps:
+  own:
+    run: exec /usr/bin/python3 {TOOLS}/web.py
+    health: /health
+  web:
+    run: exec /usr/bin/python3 {TOOLS}/front.py
+    health: /health
+    env:
+      API_URL: ${{apps.own.url}}
+"""
+BACK_APP = f"""
+    run: exec /usr/bin/python3 {TOOLS}/web.py
+    health: /health
+"""
+BACK = f"""version: 1
+name: back
+services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+env:
+  API: back
+apps:
+  api:{BACK_APP}  extra:{BACK_APP}"""
+
+
 class Pulo:
     def __init__(self, name, first, manifest=MANIFEST, commit=True, grace=600_000, health=60_000, lib=None):
         self.base = f"{W}/{name}"
@@ -216,6 +272,37 @@ class Pulo:
         if trust:
             self.ok("POST", f"{self.p}/trust", {"commands": p["commands"]})
         return p
+
+    def another(self, name, manifest):
+        """A second project of the same daemon. Returns where its workspaces are, and its folder."""
+        repo = f"{self.base}/{name}"
+        os.makedirs(repo)
+        sh("git", "init", "-q", "-b", "main", cwd=repo)
+        write(f"{repo}/pulo.yaml", manifest)
+        sh("git", "add", ".", cwd=repo)
+        sh("git", "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "first", cwd=repo)
+        project = self.ok("POST", "/v1/projects/open", {"dir": repo})["project"]
+        self.ok("POST", f"/v1/projects/{project['id']}/trust", {"commands": project["commands"]})
+        return f"/v1/projects/{project['id']}", repo
+
+    def make(self, project, name):
+        op = self.ok("POST", f"{project}/workspaces", {"name": name})
+        self.done(op)
+        return self.show(op["workspace"])
+
+    def connect(self, ws, to, **more):
+        return self.done(self.ok("POST", f"/v1/workspaces/{ws}/links", dict(to=to, **more)))
+
+    def quiet(self, ws):
+        """The workspace once nothing runs there, a link's own restart included."""
+        def idle():
+            w = self.show(ws)
+            return w if w["status"] == "ready" else None
+        time.sleep(0.5)
+        return until(f"{ws} is ready", idle)
+
+    def app_pids(self, ws):
+        return self.sql(f"SELECT app, pid FROM programs WHERE workspace = {ws} AND status = 'running' ORDER BY app")
 
     def finished(self, op, seconds=15):
         return until(f"operation {op['id']} finishes", lambda: (lambda o: o if o["status"] != "running" else None)(self.ok("GET", f"/v1/operations/{op['id']}")), seconds)
@@ -630,7 +717,9 @@ def case_work_is_safe():
     write(f"{p.repo}/.env.local", "KEY=root changed later\n")
     assert p.ok("GET", f"{base}/changes")["changes"] == [], "a change in the main checkout isn't the workspace's"
     write(f"{path}/.env.local", "KEY=mine\n")
-    assert p.ok("GET", f"{base}/changes")["changes"] == [".env.local"] and p.show(w["id"])["changes"] == 1
+    assert p.ok("GET", f"{base}/changes")["changes"] == [".env.local"]
+    # Git has 60 ms to answer in; on a busy Mac the count comes a look later.
+    until("the edit is counted", lambda: p.show(w["id"])["changes"] == 1)
     refused_rm(p, w, ".env.local")
 
     # Everything a reset with --code deletes or overwrites is saved, however the branch ignores it.
@@ -1134,6 +1223,221 @@ def case_logs():
     assert len(p.ok("GET", f"{base}/{one}?lines=2")["lines"]) == 2, "the old call stays"
 
 
+def case_links():
+    p, back_project, _, a, b, env, restarting = linked("links", 48500)
+    A, B = a["id"], b["id"]
+    api, web, own = app_url(b, "api"), app_url(a, "web"), app_url(a, "own")
+    page = lambda: get(web)
+    uses = lambda ws: sorted(f"{u['from']}>{u['to']}" for u in p.show(ws)["uses"])
+    assert page() == f"{own} own a", page()
+    assert a["links"] == [] and uses(A) == ["own>db", "web>db", "web>own"], a["uses"]
+
+    links = f"/v1/workspaces/{A}/links"
+    p.refused("invalid_request", "POST", links, {"to": A, "app": "own"})
+    p.refused("not_found", "POST", links, {"to": 99})
+    p.refused("not_found", "POST", links, {"to": B, "app": "db"})
+    p.refused("not_found", "POST", links, {"to": B, "app": "../x\u001b[2J"})
+    p.refused("invalid_request", "POST", links, {"to": B})  # two apps
+    for name in ("PATH", "PORT", "api_url", "A=B", "PULO_HOME", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "NODE_OPTIONS", "X\nPATH", "A" * 65):
+        p.refused("invalid_name", "POST", links, {"to": B, "app": "api", "name": name})
+    p.refused("invalid_request", "POST", links, {"to": B, "nme": "X"})
+    p.refused("not_found", "DELETE", f"{links}/API_URL")
+    assert p.app_pids(A) and p.show(A)["links"] == []
+
+    # The name pulo.yaml sets for the web page now leads to the other project's API.
+    pids = p.app_pids(B)
+    op = p.connect(A, B, app="api")
+    assert op["kind"] == "restart" and op["notes"] == [] and page() == f"{api} back b", (op, page())
+    assert p.app_pids(B) == pids, "the other island isn't touched"
+    w = p.show(A)
+    assert w["links"] == [{"name": "API_URL", "to": B, "island": "b", "app": "api", "url": api, "status": "ready", "replaces": True}], w["links"]
+    assert env(A)["API_URL"] == api and uses(A) == ["own>db", "web>db"], (env(A), uses(A))
+    run = p.ok("POST", f"/v1/workspaces/{A}/run", {"command": "echo $API_URL"})
+    until("a program gets it", lambda: p.ok("GET", f"/v1/workspaces/{A}/logs/run-{run['id']}")["lines"] == [api])
+    # The same name again replaces the first.
+    p.connect(A, B, app="extra", name="API_URL")
+    assert page().startswith(app_url(b, "extra")) and len(p.show(A)["links"]) == 1
+    p.connect(A, B, app="api")
+
+    # Stopped, started, reset: the link waits, and A is left alone, since B keeps its ports.
+    pids = p.app_pids(A)
+    p.act(B, "stop")
+    w = p.show(A)
+    assert w["status"] == "ready" and w["links"][0]["status"] == "waiting" and w["links"][0]["url"] == api, w
+    assert page() == f"{api} unreachable"
+    p.act(B, "start")
+    assert p.show(A)["links"][0]["status"] == "ready" and page() == f"{api} back b"
+    p.act(B, "reset", {"code": True})
+    time.sleep(0.5)
+    assert p.app_pids(A) == pids and page() == f"{api} back b"
+    p.act(A, "reset", {"code": True})
+    assert page() == f"{api} back b" and p.show(A)["links"][0]["status"] == "ready"
+
+    # Both ways, at once.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda x: p.connect(x[0], x[1], app=x[2], name=x[3]), [(A, B, "api", "API_URL"), (B, A, "web", "FRONT_URL")]))
+    assert env(B)["FRONT_URL"] == web and env(A)["API_URL"] == api
+    assert p.show(A)["status"] == p.show(B)["status"] == "ready"
+    p.done(p.ok("DELETE", f"/v1/workspaces/{B}/links/FRONT_URL"))
+    assert "FRONT_URL" not in env(B) and p.show(B)["links"] == []
+
+    # Disconnected, the web page calls its own app again.
+    p.done(p.ok("DELETE", f"{links}/API_URL"))
+    assert page().startswith(f"{own} ") and env(A).get("API_URL") is None and p.show(A)["links"] == []
+
+    # Linked while stopped: nothing to restart, and it takes effect with the start.
+    p.act(A, "stop")
+    op = p.ok("POST", links, {"to": B, "app": "api"})
+    assert op["status"] == "done" and "starts" in op["notes"][0], op
+    w = p.show(A)
+    assert w["status"] == "stopped" and w["operation"]["kind"] == "stop" and w["links"][0]["url"] == api, w
+    op = p.ok("POST", f"/v1/workspaces/{A}/start")
+    p.refused("workspace_busy", "POST", links, {"to": B, "app": "extra", "name": "OTHER_URL"})
+    p.done(op)
+    assert page() == f"{api} back b" and len(p.show(A)["links"]) == 1
+
+
+def linked(name, first):
+    """`a` of the project `front` and `b` of `back`, and what a test of their link asks."""
+    p = Pulo(name, first, manifest=FRONT)
+    p.open()
+    back_project, back_repo = p.another("back", BACK)
+    a, b = p.new("a"), p.make(back_project, "b")
+
+    def restarting():
+        """The page of `a`, or "" while its app is being started again."""
+        try:
+            return get(app_url(a, "web"))
+        except OSError:
+            return ""
+
+    env = lambda ws: dict(e.split("=", 1) for e in p.ok("GET", f"/v1/workspaces/{ws}/env")["env"])
+    return p, back_project, back_repo, a, b, env, restarting
+
+
+def case_links_changed():
+    """What changes under a link: B's ports, a killed daemon, and removing either island."""
+    p, back_project, back_repo, a, b, env, restarting = linked("changed", 48600)
+    A, B = a["id"], b["id"]
+    api, web, own = app_url(b, "api"), app_url(a, "web"), app_url(a, "own")
+    page = lambda: get(web)
+    links = f"/v1/workspaces/{A}/links"
+    p.connect(A, B, app="api")
+    assert page() == f"{api} back b", page()
+
+    # B's ports change when its pulo.yaml lists the apps the other way round: A follows by itself.
+    write(f"{back_repo}/pulo.yaml", BACK.replace(f"  api:{BACK_APP}  extra:{BACK_APP}", f"  extra:{BACK_APP}  api:{BACK_APP}"))
+    swapped = p.ok("POST", "/v1/projects/open", {"dir": back_repo})["project"]
+    p.ok("POST", f"{back_project.removesuffix('/workspaces')}/trust", {"commands": swapped["commands"]})
+    p.act(B, "stop")
+    p.act(B, "start")
+    api = app_url(p.show(B), "api")
+    until("A follows", lambda: env(A).get("API_URL") == api and p.show(A)["operation"]["status"] == "done" and p.show(A)["status"] == "ready")
+    assert p.show(A)["operation"]["notes"] == ["API_URL now leads to b."], p.show(A)["operation"]
+    assert page() == f"{api} back b", page()
+
+    # Linked before B has any address, as while it is being made.
+    p.done(p.ok("DELETE", f"{links}/API_URL"))
+    p.act(B, "stop")
+    p.sql(f"DELETE FROM apps WHERE workspace = {B}")
+    p.connect(A, B, app="api")
+    w = p.show(A)
+    assert w["status"] == "ready" and w["links"][0]["url"] == "" and w["links"][0]["status"] == "waiting" and page().startswith(f"{own} "), w
+    p.act(B, "start")
+    until("A gets it", lambda: restarting() == f"{api} back b")
+
+    # The daemon and the worker die between storing the link and restarting.
+    p.done(p.ok("DELETE", f"{links}/API_URL"))
+    op = p.ok("POST", links, {"to": B, "app": "api"})
+    p.kill_daemon()
+    pid = int(p.sql(f"SELECT pid FROM operations WHERE id = {op['id']}"))
+    subprocess.run(["/bin/kill", "-9", "--", f"-{pid}"], capture_output=True)
+    p.start()
+    p.done(op)
+    assert p.quiet(A)["links"][0]["status"] == "ready" and page() == f"{api} back b"
+
+    # Removed while linked: the link goes, A's apps restart without it, and both say so.
+    op = p.act(B, "destroy", {"force": True})
+    assert op["notes"] == ["a no longer has API_URL, which led here."], op
+    until("A is back on its own", lambda: p.show(A)["links"] == [] and env(A).get("API_URL") is None and p.quiet(A) and restarting().startswith(f"{own} "))
+    assert p.show(A)["operation"]["notes"] == ["a no longer has API_URL: b was removed."], p.show(A)["operation"]
+    assert p.sql("SELECT count(*) FROM links; SELECT count(*) FROM linked; SELECT count(*) FROM unlinked") == "0\n0\n0"
+
+    # Removed while A is busy: A hears of it once it is done.
+    b = p.make(back_project, "c")
+    p.connect(A, b["id"], app="api")
+    write(f"{p.repo}/pulo.yaml", FRONT.replace("run: exec /usr/bin/python3 " + TOOLS + "/front.py", "run: DELAY=1 exec /usr/bin/python3 " + TOOLS + "/front.py"))
+    p.open()
+    op = p.ok("POST", f"/v1/workspaces/{A}/reset", {"code": False})
+    p.act(b["id"], "destroy", {"force": True})
+    p.done(op)
+    until("A is rid of it", lambda: p.quiet(A) and env(A).get("API_URL") is None and restarting().startswith(f"{own} "))
+    write(f"{p.repo}/pulo.yaml", FRONT)
+    p.open()
+
+    # Removed, then A right after, while the restart the removal asked for is under way.
+    c = p.make(back_project, "d")
+    p.connect(A, c["id"], app="api")
+    p.act(c["id"], "destroy", {"force": True})
+    until("A restarts", lambda: p.show(A)["status"] == "restarting")
+    p.act(A, "destroy", {"force": True})
+
+    # Both removed at once.
+    a, b = p.new("e"), p.make(back_project, "f")
+    p.connect(a["id"], b["id"], app="api")
+    p.connect(b["id"], a["id"], app="web")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda w: p.act(w["id"], "destroy", {"force": True}), [a, b]))
+    assert p.sql("SELECT count(*) FROM links; SELECT count(*) FROM linked; SELECT count(*) FROM unlinked; SELECT count(*) FROM workspaces") == "0\n0\n0\n0"
+    until("all programs are gone", lambda: not p.programs(), 5)
+
+
+def case_vm_links():
+    """Two projects in real VMs: a page of one calls the other's API, which is stopped, started and removed."""
+    lib = f"{ROOT}/dist/lib"
+    assert os.path.exists(f"{lib}/init.cpio"), "run tools/build.sh first"
+    service = """services:
+  db:
+    image: postgres:18-alpine
+    port: 5432
+    data: /var/lib/postgresql
+    env:
+      POSTGRES_PASSWORD: ${secret.db}
+    ready: pg_isready -U postgres
+"""
+    front = FRONT.split("services:")[0] + service + "env:" + FRONT.split("env:", 1)[1]
+    p = Pulo("vmlinks", 48700, lib=lib, manifest=front)
+    p.open()
+    back_project, _ = p.another("back", BACK.split("services:")[0] + service + "env:" + BACK.split("env:", 1)[1])
+    a, b = p.new("a"), p.make(back_project, "b")
+    api, web, own = app_url(b, "api"), app_url(a, "web"), app_url(a, "own")
+    assert get(web).startswith(f"{own} "), get(web)
+    begin = time.time()
+    op = p.ok("POST", f"/v1/workspaces/{a['id']}/links", {"to": b["id"], "app": "api"})
+
+    def serves(want):
+        try:
+            return get(web) == want
+        except OSError:
+            return False
+
+    until("A serves B's answer", lambda: serves(f"{api} back b"))
+    print(f"        connecting, until A served with the new variable: {time.time() - begin:.2f} s", flush=True)
+    p.done(op)
+    p.act(b["id"], "stop")
+    w = p.show(a["id"])
+    assert w["status"] == "ready" and w["links"][0]["status"] == "waiting" and get(web) == f"{api} unreachable", w
+    p.act(b["id"], "start")
+    assert p.show(a["id"])["links"][0]["status"] == "ready" and get(web) == f"{api} back b"
+    begin = time.time()
+    p.act(b["id"], "destroy", {"force": True})
+    until("A is back on its own API", lambda: p.show(a["id"])["status"] == "ready" and serves(f"{own} own a"))
+    print(f"        removing B, until A served without it: {time.time() - begin:.2f} s", flush=True)
+    assert p.show(a["id"])["links"] == [] and p.show(a["id"])["operation"]["notes"] == ["a no longer has API_URL: b was removed."]
+    p.act(a["id"], "destroy", {"force": True})
+    until("all programs are gone", lambda: not p.programs(), 5)
+
+
 def psql(w, statement):
     url = dict(e.split("=", 1) for e in w["env"])["DATABASE_URL"]
     return sh("psql", url, "-qAtX", "-v", "ON_ERROR_STOP=1", "-c", statement)
@@ -1247,12 +1551,12 @@ try:
         subprocess.run(["blood", "build", "daemon_tool.main", "--release", "-o", built], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=200)
     DAEMON = built
     assert os.path.isdir(CACHE), f"{CACHE} is missing; tests/pulo.py fills it"
-    if sys.argv[1:] == ["vm"]:  # macOS only lets a signed program start a VM
+    if sys.argv[1:] in (["vm"], ["vm_links"]):  # macOS only lets a signed program start a VM
         subprocess.run(["codesign", "--sign", "-", "--force", "--entitlements", f"{ROOT}/apps/cli/entitlements.plist", built], check=True, capture_output=True, timeout=30)
-    watchdog = threading.Timer(50, give_up)
+    watchdog = threading.Timer(90, give_up)
     watchdog.daemon = True
     watchdog.start()
-    cases = [v for k, v in list(globals().items()) if k.startswith("case_") and (k[5:] in sys.argv[1:] or len(sys.argv) == 1 and k != "case_vm")]
+    cases = [v for k, v in list(globals().items()) if k.startswith("case_") and (k[5:] in sys.argv[1:] or len(sys.argv) == 1 and not k.startswith("case_vm"))]
     with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
         ok = all(list(pool.map(attempt, cases)))
 finally:

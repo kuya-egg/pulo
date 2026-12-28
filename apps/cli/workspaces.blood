@@ -52,6 +52,9 @@ enum Action {
     Run { name: str, command: str }
     Stop { name: str }
     Start { name: str }
+    /// Island `name` uses app `app` of island `to`. `app` and `var` are "" for the usual.
+    Connect { name: str, to: str, app: str, var: str }
+    Disconnect { name: str, var: str }
     Reset { name: str, code: bool, yes: bool }
     Rm { name: str, force: bool, yes: bool }
     Ports
@@ -73,12 +76,13 @@ fn wrong(why: str) -> Action { .Wrong { why: why.clone() } }
 fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
     if a.is_empty() { return .None }
     let verb = a[0].clone()
-    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
+    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
     let flags: Vec<str> = []
     let command: Vec<str> = []
     let from = ""
+    let var = ""
     let dashes = false
     let i: u64 = 1
     while i < a.len() {
@@ -89,16 +93,20 @@ fn parse_workspace(a: [str]) -> Option<WorkspaceCommand> {
             i += 1
             if i == a.len() { return .Some(WorkspaceCommand { action: wrong("--from needs a branch or commit"), json: false }) }
             from = a[i].clone()
+        } else if w == "--as" && verb == "connect" {
+            i += 1
+            if i == a.len() || a[i] == "" { return .Some(WorkspaceCommand { action: wrong("--as needs a variable name"), json: false }) }
+            var = a[i].clone()
         } else if w.starts_with("-") { flags.push(move w) }
         else { words.push(move w) }
         i += 1
     }
     let json = flags.contains("--json")
     flags.retain { f => f != "--json" }
-    .Some(WorkspaceCommand { action: action_for(verb, words, flags, command, from), json: json })
+    .Some(WorkspaceCommand { action: action_for(verb, words, flags, command, from, var), json: json })
 }
 
-fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, from: str) -> Action {
+fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, from: str, var: str) -> Action {
     let allowed: Vec<str> = match verb {
         "init" => ["--yes"]
         "trust" => ["--yes"]
@@ -130,6 +138,17 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
         "env" => if words.len() <= 1 { .Env { name: move first } } else { wrong("pulo env [NAME]") }
         "path" => if one { .Path { name: move first } } else { wrong("pulo path NAME") }
         "stop" => if one { .Stop { name: move first } } else { wrong("pulo stop NAME") }
+        "connect" => {
+            let wanted = "pulo connect NAME ISLAND[.APP] [--as VAR]"
+            if words.len() != 2 { return wrong(wanted) }
+            let target = words[1].split(".")
+            if target.len() > 2 || (target.any { part => part.is_empty() }) { return wrong(wanted) }
+            .Connect { name: move first, to: target[0].clone(), app: if target.len() == 2 { target[1].clone() } else { "" }, var: var.clone() }
+        }
+        "disconnect" => {
+            if words.len() != 2 || !plain_variable(words[1]) { return wrong("pulo disconnect NAME VAR, such as API_URL") }
+            .Disconnect { name: move first, var: words[1].clone() }
+        }
         "start" => if one { .Start { name: move first } } else { wrong("pulo start NAME") }
         "reset" => if one { .Reset { name: move first, code: flags.contains("--code"), yes: flags.contains("--yes") } } else { wrong("pulo reset NAME [--code]") }
         "rm" => if one { .Rm { name: move first, force: flags.contains("--force"), yes: flags.contains("--yes") } } else { wrong("pulo rm NAME [--force] [--yes]") }
@@ -242,6 +261,7 @@ fn details(w: client.Workspace, env: Vec<str>) -> str {
     for s in w.services { rows.push(["  ${s.name}", "${s.address}  ${s.status}"]) }
     for p in w.programs { rows.push(["  run-${p.id}", "${p.command}  port ${p.port}, ${p.status}"]) }
     // The settings that point at a service are its connection strings.
+    for l in w.links { rows.push(["  ${l.name}", link_text(l)]) }
     for line in env {
         if (w.services.any { s => s.address != "" && line.contains(s.address) }) {
             match try line.find("=") {
@@ -375,6 +395,12 @@ fn follow(socket: str, first: str, name: str, quiet: bool) -> (client.Operation,
 fn operate(s: Session, target: str, order: str, name: str, doing: str, json: bool) -> (client.Operation, str)
     needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     let first = client.call(s.socket, "POST", target, order)?
+    ran(s, first, name, doing, json)?
+}
+
+/// Follows the operation a request answered with, as `operate` does.
+fn ran(s: Session, first: str, name: str, doing: str, json: bool) -> (client.Operation, str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     if !json { tell("$doing $name\n")? }
     let (op, body) = follow(s.socket, first, name, json)?
     if op.status == "done" { return (op.clone(), body.clone()) }
@@ -396,7 +422,7 @@ fn finish(s: Session, name: str, op_body: str, op: client.Operation, done: str, 
     let w = client.decode<client.Workspace>(body)?
     tell("$name $done in ${seconds(((std.perf.now_ns() - began) / 1_000_000).to_i64())}\n")?
     for note in op.notes { tell("note: ${client.clean(note, false)}\n")? }
-    if op.kind != "stop" && !w.apps.is_empty() { tell("  ${front_url(w)}\n")? }
+    if op.kind != "stop" && op.kind != "restart" && !w.apps.is_empty() { tell("  ${front_url(w)}\n")? }
 }
 
 /// The offset of the last `want` lines of the first `len` bytes of a log.
@@ -743,6 +769,26 @@ fn perform(action: Action, json: bool) -> u8
             finish(s, name, body, op, "is ready", began, json)?
             if !json { tell("\ncd \"$$(pulo path $name)\"\n")? }
         }
+        .Connect { name, to, app, var } => {
+            let s = open_project(client.pulo_home()?)?
+            let w = find_workspace(s, name, "connect")?
+            let all = client.decode<client.Overview>(client.call(s.socket, "GET", "/v1/overview", "")?)?
+            let other = find_island(all, s.opened.project.id, to)?
+            let order = std.json.encode(client.LinkOrder { to: other.id, app: app.clone(), name: var.clone() })
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/links", order, name, "Connecting", json)?
+            finish(s, name, body, op, "is connected", began, json)?
+            if !json {
+                let after = find_workspace(s, name, "connect")?
+                for l in after.links { if l.to == other.id && (app == "" || l.app == app) && (var == "" || l.name == var) { tell("  ${l.name}  ${link_text(l)}\n")? } }
+            }
+        }
+        .Disconnect { name, var } => {
+            let s = open_project(client.pulo_home()?)?
+            let w = find_workspace(s, name, "disconnect")?
+            let first = client.call(s.socket, "DELETE", "/v1/workspaces/${w.id}/links/$var", "")?
+            let (op, body) = ran(s, first, name, "Disconnecting", json)?
+            finish(s, name, body, op, "no longer has $var", began, json)?
+        }
         .Start { name } => {
             let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "start")?
@@ -767,9 +813,12 @@ fn perform(action: Action, json: bool) -> u8
             let w = find_workspace(s, name, "rm")?
             // Whether work may be thrown away is the daemon's to decide; this only says what would be.
             if !yes { confirm("Remove $name? Its data and folder are deleted; the branch ${w.branch} is kept.${at_risk(s, w.id)}")? }
-            let (_, body) = operate(s, "/v1/workspaces/${w.id}/destroy", std.json.encode(client.DestroyOrder { force: force }), name, "Removing", json)?
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/destroy", std.json.encode(client.DestroyOrder { force: force }), name, "Removing", json)?
             if json { tell_json("{\"operation\":$body,\"workspace\":null}")? }
-            else { tell("$name is removed. The branch ${w.branch} is kept.\n")? }
+            else {
+                tell("$name is removed. The branch ${w.branch} is kept.\n")?
+                for note in op.notes { tell("note: ${client.clean(note, false)}\n")? }
+            }
         }
     }
     0
@@ -816,6 +865,8 @@ test "the workspace commands" {
     assert parsed("rm a --force --yes") is .Rm { force: true, yes: true, .. }
     assert parsed("logs a web -f") is .Logs { follow: true, .. }
     assert parsed("daemon work 7") is .Work { op: 7 }
+    assert parsed("connect a b") is .Connect { .. } && parsed("connect a shop/b.api --as BACK_URL") is .Connect { .. }
+    assert parsed("disconnect a API_URL") is .Disconnect { .. }
     assert parsed("settings") is .Settings { value: 0, .. }
     assert parsed("settings set memory 12g") is .Settings { value: 12288, .. } && parsed("settings set keep-free 512m") is .Settings { value: 512, .. }
     assert parsed("settings set cpus 4") is .Settings { value: 4, .. } && parsed("settings set idle never") is .Settings { value: 0, .. }
@@ -830,7 +881,7 @@ test "the workspace commands" {
 }
 
 test "bad usage is told apart" {
-    for line in ["new", "new a b", "rm", "run a", "run -- x", "run a postgres:18", "ls -x", "logs a ../x", "daemon", "daemon work x", "new a --from"] {
+    for line in ["new", "new a b", "rm", "run a", "run -- x", "run a postgres:18", "ls -x", "connect a", "connect a b c", "connect a b.", "connect a b.x.y", "connect a b --as", "disconnect a", "disconnect a ../x", "logs a ../x", "daemon", "daemon work x", "new a --from"] {
         assert parsed(line) is .Wrong { .. }
     }
 }

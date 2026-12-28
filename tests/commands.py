@@ -486,6 +486,47 @@ def run():
             assert "pulo box run" in c.run(*args, code=2).stderr
 
 
+def islands():
+    c = Case()
+    with c.fake() as fake:
+        fake.projects = {2: "shop"}
+        front = fake.add("front")
+        api = fake.add("prices", project=2, apps=[{"name": "api", "status": "ready", "url": "http://localhost:41005", "port": 41005}])
+        out = c.run("connect", "front", "shop/prices").stdout
+        assert "front is connected in" in out and "API_URL  http://localhost:41005  app api of island prices, ready (in place of the API_URL in pulo.yaml)" in out, out
+        assert posted(fake, "/links") == [{"to": api["id"], "app": "", "name": ""}]
+        show = c.run("show", "front").stdout
+        assert "API_URL" in show and "app api of island prices" in show, show
+        shown = json.loads(c.run("connect", "front", "prices.api", "--as", "BACK_URL", "--json").stdout)
+        assert shown["operation"]["kind"] == "restart" and [x["name"] for x in shown["workspace"]["links"]] == ["API_URL", "BACK_URL"], shown
+        assert posted(fake, "/links")[1] == {"to": api["id"], "app": "api", "name": "BACK_URL"}
+        out = c.run("disconnect", "front", "BACK_URL").stdout
+        assert "front no longer has BACK_URL" in out and [x["name"] for x in front["links"]] == ["API_URL"], out
+        assert "has no link called NOPE" in c.run("disconnect", "front", "NOPE", code=1).stderr
+        # A name is looked for in the project first, and must be one island.
+        said = c.run("connect", "front", "nope", code=1).stderr
+        assert "no island called nope" in said and "shop/prices (api)" in said and "notes/front (web)" in said, said
+        fake.projects[3] = "blog"
+        fake.add("prices", project=3)
+        said = c.run("connect", "front", "prices", code=1).stderr
+        assert "say shop/prices or blog/prices" in said, said
+        near = fake.add("prices")
+        c.run("connect", "front", "prices", "--json")
+        assert posted(fake, "/links")[-1]["to"] == near["id"]
+        assert "pulo disconnect NAME VAR" in c.run("disconnect", "front", "../x", code=2).stderr
+        # Names in answers can hold anything.
+        api.update(name="prices", links=[])
+        front["links"] = [{"name": HOSTILE, "to": 2, "island": HOSTILE, "app": HOSTILE, "url": HOSTILE, "status": HOSTILE}]
+        fake.notes = [HOSTILE]
+        for args in (("show", "front"), ("connect", "front", "shop/prices"), ("rm", "prices", "--yes")):
+            done = c.run(*args)
+            no_controls(done.stdout + done.stderr)
+            assert "owned" not in done.stdout, repr(done.stdout)
+        fake.projects[2] = HOSTILE
+        done = c.run("connect", "front", "nope", code=1)
+        no_controls(done.stderr)
+
+
 def busy():
     """agent-1 keeps two cores going, one in its VM and one in its app; agent-2 is stopped."""
     ms = int(time.monotonic() * 1000)
@@ -629,7 +670,7 @@ def init_meanwhile():
 
 
 CASES = [init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
-         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage]
+         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands]
 
 
 def cleanup():

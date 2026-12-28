@@ -13,6 +13,10 @@ In your project:
   pulo env [NAME]
   pulo logs NAME [WHAT] [-f] every log as one, or WHAT: an app, a service, setup, seed or run-N
   pulo run NAME -- COMMAND...
+  pulo connect NAME ISLAND[.APP] [--as VAR]
+                             give NAME's apps the address of an app of another island, such as API_URL;
+                             ISLAND may be PROJECT/ISLAND
+  pulo disconnect NAME VAR
   pulo stop|start NAME
   pulo reset NAME [--code]   fresh data; --code also resets the code
   pulo rm NAME [--force] [--yes]

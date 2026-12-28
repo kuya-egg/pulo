@@ -9,11 +9,16 @@ const RESTART_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"str
 const RUN_INPUT: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"Shell command to run in the workspace folder, for example `npm run dev`. No trailing `&`, no nohup."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["command"],"additionalProperties":false}"#
 const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"The program's number, from run or workspace_info."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["id"],"additionalProperties":false}"#
 
+const CONNECT_INPUT: str = r#"{"type":"object","properties":{"to":{"type":"string","minLength":1,"description":"The island whose app yours should use: `island`, or `project/island`. It may be any island on this Mac."},"app":{"type":"string","description":"Which of its apps. Leave out when it has one."},"name":{"type":"string","description":"The variable that gets the address, in capitals. Leave out for <APP>_URL, such as API_URL."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["to"],"additionalProperties":false}"#
+const DISCONNECT_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The link's variable, as listed by workspace_info."},"workspace":{"type":"string","description":"Which of your workspaces. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
+
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct NoArgs {}
 @derive(std.Json) @std.Json(deny_unknown_fields) struct WorkspaceArgs { workspace: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CreateArgs { name: str, from: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct LogsArgs { name: str, lines: u64 = 100, workspace: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct RestartArgs { name: str, workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct ConnectArgs { to: str, app: str = "", name: str = "", workspace: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct DisconnectArgs { name: str, workspace: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct RunArgs { command: str, workspace: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct StopArgs { id: u64, workspace: str = "" }
 
@@ -76,6 +81,14 @@ fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp_tool(Offer {
             name: "stop", title: "Stop a program", input: STOP_INPUT, effect: .Destroys
             description: "Stop a program started with run, by its number. Use it when you are done with it or before starting it again, so its port is freed."
+        })?,
+        mcp_tool(Offer {
+            name: "connect", title: "Use another island's app", input: CONNECT_INPUT
+            description: "Link your island (your workspace) to an app of another island, often of another project: your apps, setup and programs get its address in a variable, and your apps are restarted. Use it when your front end should talk to another island's API. The other island isn't touched, and its databases are never shared."
+        })?,
+        mcp_tool(Offer {
+            name: "disconnect", title: "Remove a link", input: DISCONNECT_INPUT
+            description: "Remove a link of your island by its variable name, and restart your apps without it."
         })?,
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?

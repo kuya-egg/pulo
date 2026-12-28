@@ -241,6 +241,11 @@ def demo():
     assert os.path.exists(os.path.join(path, "new-file.txt")) and get(ports["agent-1"])[0] == 200
     say("rm refused to throw away uncommitted changes")
 
+    linked = timed("link agent-3 to the app of agent-2", lambda: pulo("connect", "agent-3", "agent-2"))
+    url = "http://localhost:%d" % ports["agent-2"]
+    assert "WEB_URL  %s  app web of island agent-2, ready" % url in linked, linked
+    assert "WEB_URL=%s\n" % url in pulo("env", "agent-3") and get(ports["agent-3"])[0] == 200
+
     used = [int(s["address"].rsplit(":", 1)[1]) for w in spaces.values() for s in w["services"]] + list(ports.values())
     daemon = json.loads(pulo("daemon", "status", "--json"))["pid"]
     workers = ours() - {daemon}
@@ -248,7 +253,8 @@ def demo():
 
     def remove():
         pulo("rm", "agent-1", "--force", "--yes")
-        pulo("rm", "agent-2", "--yes")
+        assert "agent-3 no longer has WEB_URL" in pulo("rm", "agent-2", "--yes")
+        # At once, while agent-3 may be restarting without the link.
         pulo("rm", "agent-3", "--yes")
 
     timed("rm, all three", remove)

@@ -2,7 +2,7 @@
 /// memory, so the daemon or a worker can be killed at any moment.
 namespace daemon
 
-const SCHEMA: [str; 10] = [
+const SCHEMA: [str; 13] = [
     "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, root TEXT NOT NULL UNIQUE, approved TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id), name TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', error TEXT NOT NULL DEFAULT '', kept INTEGER NOT NULL DEFAULT 1, agents INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, seed_key TEXT NOT NULL DEFAULT '', inputs TEXT NOT NULL DEFAULT '', box_key TEXT NOT NULL DEFAULT '', changes INTEGER NOT NULL DEFAULT 0, copies TEXT NOT NULL DEFAULT '', UNIQUE (project, name))",
     "CREATE TABLE IF NOT EXISTS apps (workspace INTEGER NOT NULL REFERENCES workspaces(id), ord INTEGER NOT NULL, name TEXT NOT NULL, port INTEGER NOT NULL, health TEXT NOT NULL)",
@@ -18,6 +18,11 @@ const SCHEMA: [str; 10] = [
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
     // The memory an operation that starts a VM will take. It counts only while the operation runs.
     "CREATE TABLE IF NOT EXISTS holds (op INTEGER PRIMARY KEY, mb INTEGER NOT NULL)",
+    // Which app of another island each variable leads to. `target` is left unchecked: see links.blood.
+    "CREATE TABLE IF NOT EXISTS links (workspace INTEGER NOT NULL REFERENCES workspaces(id), name TEXT NOT NULL, target INTEGER NOT NULL, app TEXT NOT NULL, PRIMARY KEY (workspace, name))",
+    "CREATE TABLE IF NOT EXISTS linked (workspace INTEGER NOT NULL REFERENCES workspaces(id), name TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (workspace, name))",
+    // Links that went because their island was removed, until it has been said.
+    "CREATE TABLE IF NOT EXISTS unlinked (workspace INTEGER NOT NULL REFERENCES workspaces(id), name TEXT NOT NULL, island TEXT NOT NULL, PRIMARY KEY (workspace, name))",
 ]
 
 fn num(n: i64) -> bsqlite.OwnedVal { .Int(n) }
@@ -148,7 +153,8 @@ struct Op {
     id: i64
     workspace: i64
     kind: str
-    /// `--code` for reset, `force` for destroy, "its agents left" for stop. What a restart is for is its first step.
+    /// `--code` for reset, `force` for destroy, "its agents left" for stop, "a link asked" for restart.
+    /// What a restart is for is its first step.
     arg: bool
     status: str
     steps: Vec<Step>
@@ -183,9 +189,9 @@ fn find_op(home: str, id: i64) -> Option<Op> needs { std.sys.Clock, std.sys.Fs }
 
 fn running_ops(home: str) -> Vec<Op> needs { std.sys.Clock, std.sys.Fs } fails { Oops } { read_ops(query(home, "$OP WHERE status = 'running' ORDER BY id", [])?) }
 
-/// The workspace's latest operation.
+/// The workspace's latest operation. One below 0 `tries` had nothing to do, so it isn't counted.
 fn latest_op(home: str, ws: i64) -> Option<Op> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
-    for o in move read_ops(query(home, "$OP WHERE workspace = ? ORDER BY id DESC LIMIT 1", [num(ws)])?) { return .Some(move o) }
+    for o in move read_ops(query(home, "$OP WHERE workspace = ? AND tries >= 0 ORDER BY id DESC LIMIT 1", [num(ws)])?) { return .Some(move o) }
     .None
 }
 

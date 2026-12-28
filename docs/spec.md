@@ -204,6 +204,8 @@ Every command accepts `--json`.
 | `pulo stop <name>` and `pulo start <name>` | Stops or starts everything; keeps data |
 | `pulo reset <name> [--code]` | Restores data; `--code` also restores files |
 | `pulo rm <name> [--force]` | Removes everything except the Git branch |
+| `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links a workspace to an app of another; see [Links](#links) |
+| `pulo disconnect <name> <VAR>` | Removes a link |
 | `pulo ports` | Shows every listening port on the Mac and who owns it |
 | `pulo seed` | Rebuilds the seed disk |
 | `pulo export compose` | Writes a Compose file for deployment, with a test |
@@ -215,6 +217,23 @@ Every command accepts `--json`.
 Exit codes: `0` success, `1` failed, `2` bad usage, `3` missing dependency, `4` refused because work would be lost.
 
 If the branch `pulo/<name>` already exists, `pulo new` refuses and suggests another name or `--reuse-branch`. Old work never comes back unnoticed.
+
+## Links
+
+An island is a workspace as people and agents see it: an agent's copy of a project with its code, apps, databases and ports. A link lets one island use an app of another, typically a front end's island using an API's island of another project.
+
+```bash
+pulo connect web-fix shop-api/new-prices.api   # web-fix now has API_URL
+pulo disconnect web-fix API_URL
+```
+
+- One way: island A uses app X of island B. A's apps, setup and `run` programs get its address in a variable. Seeds don't, because they are shared.
+- Apps only. Databases of another island are not shared.
+- `ISLAND` is `island` or `project/island`; a plain name means this project's first. The app may be left out when B has one, and the variable is `<APP>_URL` unless `--as` says otherwise. It can't be `PATH`, `HOME`, `PORT`, `NODE_OPTIONS`, `DYLD_*`, `LD_*` or `PULO_*`.
+- A variable that `pulo.yaml` already sets is replaced on that island: that is the point. `pulo show` says so.
+- It takes effect at once by restarting A's apps. B isn't touched.
+- While B is stopped, failed or being made, A keeps running and the link shows `waiting`. When B is removed the link goes, A's apps restart without it, and a note says so.
+- Both ways and in circles is fine. An island can't link to itself.
 
 ## pulo.yaml
 
@@ -321,6 +340,7 @@ Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` 
 | `logs` | Returns up to 500 recent lines from an app or service |
 | `restart` | Restarts an app, or the services together, and returns their health |
 | `run` and `stop` | Start and stop a long-running command that Pulo tracks |
+| `connect` and `disconnect` | Link the session's own island to an app of any island on the Mac, or remove the link |
 
 No tool destroys a workspace. That stays with you.
 

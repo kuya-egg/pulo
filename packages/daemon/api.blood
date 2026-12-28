@@ -9,6 +9,7 @@ namespace daemon
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct ResetBody { code: bool = false }
 @derive(Copy, std.Json) @std.Json(deny_unknown_fields) struct DestroyBody { force: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct RunBody { command: str }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct LinkBody { to: i64, app: str = "", name: str = "" }
 
 /// Ports `run` commands pick from, the same range as boxes use.
 const PORTS: i64 = 1000
@@ -52,6 +53,8 @@ layer Api: http.App needs { Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std
         b.add(.Get, "/v1/settings", 22)?
         b.add(.Put, "/v1/settings", 23)?
         b.add(.Get, "/v1/workspaces/{id}/logs", 24)?
+        b.add(.Post, "/v1/workspaces/{id}/links", 25)?
+        b.add(.Delete, "/v1/workspaces/{id}/links/{name}", 26)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -145,8 +148,11 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         // Looked at now, however long git takes: for the question before removing.
         16 => { return http.Response.json(200, Changes { changes: at_risk(home, project(home, w.project)?, w)? }) }
         8 => { return start_workspace(home, lib, w, body<StartBody>(req, "{\"by_agent\": false}")?.by_agent)? }
+        25 => { return connect_link(home, lib, w, body<LinkBody>(req, "{\"to\": 2, \"app\": \"api\", \"name\": \"API_URL\"}")?)? }
+        26 => { return apply_link(home, lib, w, .Remove { name: (req.param(1) ?? "").clone() })? }
         9 => {
-            require_idle(home, w)?
+            require_free(home, w)?
+            give_way(home, w)?
             // Stopping takes back an earlier "keep it running".
             let _ = change(home, "UPDATE workspaces SET kept = 0 WHERE id = ?", [num(w.id)])?
             return operation(home, lib, w, "stop", false)?
@@ -156,7 +162,7 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         10 => {
             let b = body<ResetBody>(req, "{\"code\": false}")?
             let p = project(home, w.project)?
-            require_idle(home, w)?
+            require_free(home, w)?
             if !w.created { fail oops(409, "step_failed", "${w.name} was never fully created, so there is nothing to reset to.", "Run 'pulo start ${w.name}' to finish creating it.") }
             let m = load_manifest(p.root)?
             require_trust(p, m)?
@@ -166,8 +172,9 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         }
         11 => {
             let b = body<DestroyBody>(req, "{\"force\": false}")?
-            require_idle(home, w)?
+            require_free(home, w)?
             if !b.force { require_clean(home, project(home, w.project)?, w)? }
+            give_way(home, w)?
             return operation(home, lib, w, "destroy", b.force)?
         }
         12 => { return run_program(home, w, body<RunBody>(req, "{\"command\": \"npm run dev\"}")?)? }
@@ -218,6 +225,11 @@ fn require_idle(home: str, w: Ws) needs { std.sys.Clock, std.sys.Fs } fails { Oo
     if latest_op(home, w.id)? is .Some(o) && o.status == "running" { fail busy_with(home, w.id)? }
 }
 
+/// As `require_idle`, but a link's own restart gives way (`give_way`) once nothing else refuses.
+fn require_free(home: str, w: Ws) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if latest_op(home, w.id)? is .Some(o) && o.status == "running" && !is_relink(o) { fail busy_with(home, w.id)? }
+}
+
 fn accepted(home: str, op: i64) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
     let .Some(o) = find_op(home, op)? else { fail internal("The operation was lost.") }
     http.Response.json(202, operation_shown(o))
@@ -230,13 +242,15 @@ fn operation(home: str, lib: str, w: Ws, kind: str, arg: bool) -> http.Response
     accepted(home, id)?
 }
 
-/// Starts an operation that runs the workspace's VM, if there is room for it.
+/// Starts an operation that runs the workspace's VM, if there is room for it. Only then does a link's
+/// own restart give way: a refusal must not leave the apps half stopped.
 fn take_room(home: str, w: Ws, m: manifest.Manifest, kind: str, arg: bool, steps: Vec<Step>) -> i64
-    needs { Sys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let lock = lock_room(home)?
     defer lock.release()
     let mb = workspace_mb(home, w, m)
     require_room(home, w.id, w.project, w.name, mb)?
+    give_way(home, w)?
     add_op(home, w.id, kind, arg, steps, mb)?
 }
 

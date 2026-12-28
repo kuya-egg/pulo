@@ -9,6 +9,10 @@ namespace client
 @derive(std.Json) pub struct ServiceInfo { pub name: str, pub status: str, pub address: str }
 @derive(std.Json) pub struct AppInfo { pub name: str, pub status: str, pub url: str, pub port: i64 }
 @derive(std.Json) pub struct Program { pub id: i64, pub command: str, pub pid: i64, pub port: i64, pub status: str }
+/// A variable of an island that leads to an app of another. `status` is `ready` or `waiting`.
+@derive(std.Json) pub struct Link { pub name: str, pub to: i64, pub island: str, pub app: str, pub url: str = "", pub status: str, pub replaces: bool = false }
+/// Which app of an island uses which of its apps or services.
+@derive(std.Json) pub struct Use { pub from: str, pub to: str }
 @derive(std.Json) pub struct Step { pub name: str, pub status: str, pub detail: str = "", pub ms: i64 = 0 }
 @derive(std.Json) pub struct Operation { pub id: i64, pub workspace: i64 = 0, pub kind: str, pub status: str, pub steps: Vec<Step>, pub error: Option<Problem>, pub notes: Vec<str> }
 @derive(std.Json) pub struct Workspace {
@@ -25,6 +29,8 @@ namespace client
     pub services: Vec<ServiceInfo>
     pub apps: Vec<AppInfo>
     pub programs: Vec<Program>
+    pub links: Vec<Link> = []
+    pub uses: Vec<Use> = []
     pub operation: Option<Operation> = .None
     pub error: str
 }
@@ -70,3 +76,4 @@ namespace client
 @derive(std.Json) pub struct ResetOrder { pub code: bool }
 @derive(std.Json) pub struct DestroyOrder { pub force: bool }
 @derive(std.Json) pub struct RestartOrder { pub name: str }
+@derive(std.Json) pub struct LinkOrder { pub to: i64, pub app: str, pub name: str }

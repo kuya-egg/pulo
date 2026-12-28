@@ -202,6 +202,7 @@ fn run(home: str, lib: str, grace: Option<i64>)
     std.sys.Stdio.eprintln("ready")
     let agents: Vec<Agent> = []
     let idle_looked: u64 = 0
+    let links_looked: u64 = 0
     let door = presence.borrow().raw_fd()
     let kept_at = at.clone()
     provide { DirsAt(kept_at, lib.clone()) } {
@@ -212,6 +213,10 @@ fn run(home: str, lib: str, grace: Option<i64>)
                     let programs = check_programs(at)?
                     let operations = check_operations(at, lib)?
                     note_log_times(at, programs, operations, mut watched, false)
+                    if std.perf.now_ns() - links_looked >= 200_000_000 {
+                        links_looked = std.perf.now_ns()
+                        check_links(at, lib)?
+                    }
                     // Minutes pass before anything is idle enough, so once a second will do; a test's
                     // few milliseconds are looked at every time.
                     if grace is .Some(_) || std.perf.now_ns() - idle_looked >= 1_000_000_000 {

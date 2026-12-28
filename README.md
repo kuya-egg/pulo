@@ -38,6 +38,17 @@ agent-1 is ready in 1.9 s
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
 
+## Link islands
+
+A front end that needs an API from another copy, often of another project, can be linked to it:
+
+```sh
+pulo connect web-fix shop-api/new-prices   # web-fix's apps now get API_URL
+pulo disconnect web-fix API_URL
+```
+
+The variable replaces whatever `pulo.yaml` set under that name, and Pulo restarts `web-fix`'s apps. The other island isn't touched, and its databases stay its own.
+
 ## The app
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
@@ -70,6 +81,7 @@ Then ask for something like *"make a workspace called fix-login and fix the logi
 - make its own workspace, start it, and reset its data
 - see every port on your Mac and who uses it, and reserve a free one
 - start and stop programs, restart apps and databases, and read their logs
+- link its island to another island's app, and remove the link
 
 It can't remove a workspace, reset code, approve commands, or touch another agent's workspace or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 

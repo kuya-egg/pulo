@@ -1,0 +1,226 @@
+/// Links: island A uses an app of island B through a variable. What is wanted is in `links`, and
+/// `linked` is what A's apps were last started with, or are being started with. Where the two differ,
+/// the daemon restarts A's apps: after B got its ports, and after B was removed.
+namespace daemon
+
+struct Link { name: str, target: i64, app: str }
+
+enum Change {
+    Add { name: str, target: i64, app: str }
+    Remove { name: str }
+    /// Nothing: only look whether A's apps need starting again.
+    Look
+}
+
+const LINKS_OF: str = "SELECT name, target, app FROM links WHERE workspace = ? ORDER BY name"
+/// The links whose address is known: B's app has a port, and keeps it while B is stopped.
+const GIVEN: str = "SELECT l.name, a.port, w.name FROM links l JOIN apps a ON a.workspace = l.target AND a.name = l.app JOIN workspaces w ON w.id = l.target WHERE l.workspace = ? ORDER BY l.name"
+
+fn links_of(home: str, ws: i64) -> Vec<Link> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, LINKS_OF, [num(ws)])?
+    let out: Vec<Link> = []
+    for i in 0..rows.len() { out.push(Link { name: text_at(rows, i, 0), target: int_at(rows, i, 1), app: text_at(rows, i, 2) }) }
+    out
+}
+
+/// The variables the links give, as `NAME=url`.
+fn link_vars(home: str, ws: i64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, GIVEN, [num(ws)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push("${text_at(rows, i, 0)}=http://localhost:${int_at(rows, i, 1)}") }
+    out
+}
+
+fn gone_note(island: str, name: str, was: str) -> str { "$island no longer has $name: $was was removed." }
+
+/// For starting all of A's apps: the variables to give them, noted as given, and what to say about
+/// links that have gone since.
+fn take_links(home: str, w: Ws) -> (Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let vars: Vec<str> = []
+    let notes: Vec<str> = []
+    db.transaction_immediate { tx =>
+        let rows = tx.query_params(GIVEN, [num(w.id)])?
+        let _ = tx.exec_params("DELETE FROM linked WHERE workspace = ?", [num(w.id)])?
+        for i in 0..rows.len() {
+            let url = "http://localhost:${int_at(rows, i, 1)}"
+            vars.push("${text_at(rows, i, 0)}=$url")
+            let _ = tx.exec_params("INSERT INTO linked (workspace, name, url) VALUES (?, ?, ?)", [num(w.id), txt(text_at(rows, i, 0)), txt(url)])?
+        }
+        let gone = tx.query_params("SELECT name, island FROM unlinked WHERE workspace = ?", [num(w.id)])?
+        for i in 0..gone.len() { notes.push(gone_note(w.name, text_at(gone, i, 0), text_at(gone, i, 1))) }
+        let _ = tx.exec_params("DELETE FROM unlinked WHERE workspace = ?", [num(w.id)])?
+    } catch { e => { fail records(e) } }
+    (move vars, move notes)
+}
+
+/// Stores a change to A's links together with the operation that applies it, so a daemon killed in
+/// between has lost neither. Returns the operation, or 0 when looking found nothing to do.
+fn link_op(home: str, w: Ws, change: Change) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let id = db.transaction_immediate { tx =>
+        let busy = tx.query_params("SELECT id FROM operations WHERE workspace = ? AND status = 'running'", [num(w.id)])?
+        // -1: A is busy. -2: B is gone. -3: there is no such link.
+        let refused: i64 = 0
+        if busy.len() > 0 { refused = 0 - 1 }
+        else {
+            match change.clone() {
+                .Add { name, target, app } => {
+                    if tx.query_params("SELECT id FROM workspaces WHERE id = ?", [num(target)])?.len() == 0 { refused = 0 - 2 }
+                    else {
+                        let _ = tx.exec_params("INSERT OR REPLACE INTO links (workspace, name, target, app) VALUES (?, ?, ?, ?)", [num(w.id), txt(name), num(target), txt(app)])?
+                        let _ = tx.exec_params("DELETE FROM unlinked WHERE workspace = ? AND name = ?", [num(w.id), txt(name)])?
+                    }
+                }
+                .Remove { name } => {
+                    if tx.exec_params("DELETE FROM links WHERE workspace = ? AND name = ?", [num(w.id), txt(name)])? == 0 { refused = 0 - 3 }
+                    else { let _ = tx.exec_params("DELETE FROM linked WHERE workspace = ? AND name = ?", [num(w.id), txt(name)])? }
+                }
+                .Look => {}
+            }
+        }
+        if refused != 0 { refused }
+        else {
+            let looking = change is .Look
+            let running = tx.query_params("SELECT id FROM workspaces WHERE id = ? AND state = 'ready'", [num(w.id)])?.len() > 0
+            let notes: Vec<str> = []
+            // What differs from what the apps have.
+            let news: i64 = 0
+            if running {
+                let rows = tx.query_params(GIVEN, [num(w.id)])?
+                let had = tx.query_params("SELECT name, url FROM linked WHERE workspace = ?", [num(w.id)])?
+                for i in 0..rows.len() {
+                    let name = text_at(rows, i, 0)
+                    let url = "http://localhost:${int_at(rows, i, 1)}"
+                    let same = false
+                    for j in 0..had.len() { if text_at(had, j, 0) == name && text_at(had, j, 1) == url { same = true } }
+                    if same { continue }
+                    news += 1
+                    if looking { notes.push("$name now leads to ${text_at(rows, i, 2)}.") }
+                }
+                let gone = tx.query_params("SELECT name, island FROM unlinked WHERE workspace = ?", [num(w.id)])?
+                for i in 0..gone.len() { notes.push(gone_note(w.name, text_at(gone, i, 0), text_at(gone, i, 1))) }
+                news += gone.len().to_i64()
+            }
+            if looking && news == 0 { 0 }
+            else {
+                if running {
+                    let rows = tx.query_params(GIVEN, [num(w.id)])?
+                    let _ = tx.exec_params("DELETE FROM linked WHERE workspace = ?", [num(w.id)])?
+                    for i in 0..rows.len() {
+                        let _ = tx.exec_params("INSERT INTO linked (workspace, name, url) VALUES (?, ?, ?)", [num(w.id), txt(text_at(rows, i, 0)), txt("http://localhost:${int_at(rows, i, 1)}")])?
+                    }
+                    let _ = tx.exec_params("DELETE FROM unlinked WHERE workspace = ?", [num(w.id)])?
+                } else {
+                    notes.push("It takes effect when ${w.name} starts.")
+                }
+                let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM operations")?
+                let op = int_at(next, 0, 0)
+                // With nothing running there is nothing to restart: the operation is over at once, and
+                // `tries` below 0 keeps it from hiding the island's last real one.
+                let steps: Vec<Step> = [Step { name: "apps", status: if running { "waiting" } else { "done" }, detail: "", ms: 0 }]
+                let _ = tx.exec_params("INSERT INTO operations (id, workspace, kind, arg, status, steps, notes, tries) VALUES (?, ?, 'restart', 1, ?, ?, ?, ?)",
+                    [num(op), num(w.id), txt(if running { "running" } else { "done" }), txt(std.json.encode(steps)), txt(std.json.encode(notes)), num(if running { 0 } else { 0 - 1 })])?
+                op
+            }
+        }
+    } catch { e => { fail records(e) } }
+    if id == 0 - 1 { fail busy_with(home, w.id)? }
+    if id == 0 - 2 { fail oops(404, "not_found", "That island has just been removed.", "Pick another one.") }
+    if id == 0 - 3 {
+        let name = if change is .Remove { name } { name.clone() } else { "" }
+        fail oops(404, "not_found", "${w.name} has no link called $name.", "Its links are listed with the island.")
+    }
+    id
+}
+
+/// Restarts the apps of running islands whose links no longer match what the apps were given.
+fn check_links(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let rows = query(home, "SELECT workspace FROM links UNION SELECT workspace FROM unlinked", [])?
+    for i in 0..rows.len() {
+        let .Some(w) = find_workspace(home, int_at(rows, i, 0))? else { continue }
+        if w.state != "ready" { continue }
+        // Looked at before the transaction, so that a busy island isn't written to many times a second.
+        if latest_op(home, w.id)? is .Some(o) && o.status == "running" { continue }
+        let op = link_op(home, w, .Look)?
+        if op != 0 { spawn_worker(home, lib, op)? }
+    }
+}
+
+/// A restart of the apps that a link asked for, not the person.
+fn is_relink(o: Op) -> bool { o.status == "running" && o.kind == "restart" && o.arg }
+
+/// Ends a link's restart that is under way, for something that stops or starts the apps anyway. What
+/// it was to give them is forgotten, so it is made up if nothing else happens after all.
+fn give_way(home: str, w: Ws) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some(o) = latest_op(home, w.id)? else { return }
+    if !is_relink(o) { return }
+    if look(o.pid) is .Some(s) && s.started == o.started {
+        let _ = Sys.kill((0 - o.pid).to_i32(), SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    }
+    let _ = change(home, "UPDATE operations SET status = 'done' WHERE id = ? AND status = 'running'", [num(o.id)])?
+    let _ = change(home, "DELETE FROM linked WHERE workspace = ?", [num(w.id)])?
+}
+
+/// The variable of a link: a shell name in capitals that can't change what a program runs, or what
+/// Pulo itself sets.
+fn is_link_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.byte(0) < 65 || s.byte(0) > 90 { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95) { return false }
+    }
+    s != "PATH" && s != "HOME" && s != "PORT" && s != "NODE_OPTIONS" && !s.starts_with("DYLD_") && !s.starts_with("LD_") && !s.starts_with("PULO_")
+}
+
+/// The names of B's apps: those it was given ports for, or before that those of its pulo.yaml.
+fn app_names(home: str, other: Ws) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let out: Vec<str> = []
+    for a in apps(home, other.id)? { out.push(a.name.clone()) }
+    if out.is_empty() { for a in load_manifest(project(home, other.project)?.root)?.apps { out.push(a.name.clone()) } }
+    out
+}
+
+fn connect_link(home: str, lib: str, w: Ws, b: LinkBody) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    if b.to == w.id { fail oops(422, "invalid_request", "An island can't link to itself.", "Apps of one island find each other through pulo.yaml, as $${apps.api.url}.") }
+    let .Some(other) = find_workspace(home, b.to)? else { fail oops(404, "not_found", "There is no island number ${b.to}.", "It may have been removed.") }
+    if latest_op(home, other.id)? is .Some(o) && o.status == "running" && o.kind == "destroy" { fail busy_with(home, other.id)? }
+    let names = app_names(home, other)?
+    let app = b.app.clone()
+    if app.is_empty() {
+        if names.is_empty() { fail oops(404, "not_found", "${other.name} has no apps to link to.", "Only apps can be linked, not databases.") }
+        if names.len() > 1 { fail oops(422, "invalid_request", "${other.name} has several apps: ${std.text.join(names, ", ")}.", "Say which one.") }
+        app = names[0].clone()
+    } else if !names.contains(app) {
+        fail oops(404, "not_found", "${other.name} has no app called \"$app\".", "Only apps can be linked, not databases.")
+    }
+    let name = if b.name.is_empty() { "${std.text.ascii_upper_str(app).replace("-", "_")}_URL" } else { b.name.clone() }
+    if !is_link_name(name) {
+        fail oops(422, "invalid_name", "\"$name\" can't be the variable of a link.", "Use capitals, digits and `_`, starting with a letter; not PATH, HOME, PORT, NODE_OPTIONS or a name starting with DYLD_, LD_ or PULO_.")
+    }
+    apply_link(home, lib, w, .Add { name: name, target: other.id, app: app })?
+}
+
+/// Makes a change the person or an agent asked for, and answers with its operation.
+fn apply_link(home: str, lib: str, w: Ws, change: Change) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    // Restarting a running island's apps runs its commands.
+    if w.state == "ready" {
+        let p = project(home, w.project)?
+        require_trust(p, load_manifest(p.root)?)?
+    }
+    give_way(home, w)?
+    let op = link_op(home, w, change)?
+    if find_op(home, op)? is .Some(o) && o.status == "running" { spawn_worker(home, lib, op)? }
+    accepted(home, op)?
+}
+
+test "what a link's variable may be called" {
+    for good in ["API_URL", "A", "X9_", "PATHS", "MY_LD_URL"] { assert is_link_name(good) }
+    for bad in ["", "api_url", "9A", "_A", "A-B", "A=B", "A B", "É", "PATH", "HOME", "PORT", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "PULO_HOME", "PULO_X", "A\nB"] {
+        assert !is_link_name(bad)
+    }
+}

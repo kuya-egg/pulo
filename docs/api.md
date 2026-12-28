@@ -39,6 +39,8 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `POST /v1/workspaces/{id}/programs/{n}/stop` | | Program |
 | `GET /v1/workspaces/{id}/logs/{name}?lines=100` | | `{"lines", "path"}`; `name` is `setup`, `seed`, an app, a service or `run-N`; `lines` from 1 to 500 |
 | `GET /v1/workspaces/{id}/logs?lines=100&after=CURSOR` | | All logs as one; see [Logs](#logs) |
+| `POST /v1/workspaces/{id}/links` | `{"to": 2, "app": "api", "name": "API_URL"}` | 202 Operation; see [Links](#links) |
+| `DELETE /v1/workspaces/{id}/links/{name}` | | 202 Operation |
 | `GET /v1/operations/{id}` | | Operation |
 | `GET /v1/ports` | | `{"ports": [Port]}`: every listening port on the Mac |
 
@@ -49,6 +51,17 @@ Opening a folder registers its project; a new project needs a readable `pulo.yam
 `restart` restarts one app by itself. Services share a VM, so restarting one restarts them all, and then the apps. When a restart fails, the rest of the workspace keeps running.
 
 Slow work answers at once with an operation. Ask for it again until its `status` isn't `running`. A workspace runs one operation at a time.
+
+## Links
+
+An island is a workspace as a person or agent sees it: a copy of a project with its code, apps, databases and ports. A link lets island A (`{id}`) use an app of island B (`to`): A's apps, setup and `run` programs get its address, such as `http://localhost:41005`, in the variable `name`. It goes one way, apps only, and B isn't touched. Both ways and in circles is fine; a link to itself isn't.
+
+- `app` may be left out when B has one app, and `name` for `<APP>_URL` in capitals, with `-` as `_`. A name fits `[A-Z][A-Z0-9_]*`, is at most 64 long, and isn't `PATH`, `HOME`, `PORT`, `NODE_OPTIONS`, `DYLD_*`, `LD_*` or `PULO_*`; otherwise `invalid_name`.
+- The same `name` again replaces the link. A name that `pulo.yaml` sets is replaced on that island.
+- The operation has the kind `restart`: a running A has its apps restarted. When A isn't running the operation is already `done`, with a note that the link takes effect at the next start, and it doesn't become the workspace's `operation`.
+- While A runs another operation, the answer is `workspace_busy`. Stopping, resetting or removing A doesn't wait for a restart a link asked for.
+- A link is `ready` while B's app answers, and otherwise `waiting`; A keeps running. B keeps its ports across stop, start and reset. Its `url` is `""` while B has no port yet, as early in being made, and then A keeps what `pulo.yaml` says. When B gets its port, or a different one, the daemon restarts A's apps.
+- When B is removed, its links go. The daemon restarts A's apps without them, or does so once A is free, with a note; a stopped A has the note at its next start.
 
 ## Logs
 
@@ -121,8 +134,13 @@ A workspace's VM holds its databases and services, and has limits. Its apps and 
  "kept": false, "by_agent": false, "agents": 0, "changes": 3,
  "services": [{"name": "db", "status": "ready", "address": "127.0.0.1:41000"}],
  "apps": [{"name": "web", "status": "ready", "url": "http://localhost:41001", "port": 41001}],
- "programs": [Program], "operation": Operation, "error": ""}
+ "programs": [Program], "operation": Operation, "error": "",
+ "links": [{"name": "API_URL", "to": 2, "island": "new-prices", "app": "api",
+            "url": "http://localhost:41005", "status": "ready", "replaces": true}],
+ "uses": [{"from": "web", "to": "db"}]}
 ```
+
+`links` are the island's [links](#links); `replaces` says that `pulo.yaml` sets that variable too. `uses` says which app uses which app or service of its own workspace, from `needs` and from `${services.X…}` and `${apps.X…}` in the variables it is given; a variable a link replaces doesn't count.
 
 `status` is `creating`, `starting`, `stopping`, `resetting`, `restarting` or `destroying` while an operation runs, and otherwise `ready`, `degraded` (an app or service isn't up, or an app's health path answers with an error; that app is `unhealthy`), `stopped` or `failed`. `operation` is the latest one, or `null`. `kept` means a person ran `pulo start`, so it isn't stopped when agents leave; `stop` clears it. `by_agent` means an agent made it and no person has started it since. `changes` counts changed, untracked and edited copied files; in a big repository it can be a moment old.
 
