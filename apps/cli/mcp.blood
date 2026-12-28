@@ -60,15 +60,15 @@ fn look_around(mut s: Server) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } 
     if s.asked || s.place is .Some(_) || now < s.ask_ns { return }
     s.ask_ns = now + RETRY_NS
     try {
-        let socket = socket_path(pulo_home()?)?
-        if daemon_status(socket) is .Some(_) {
+        let socket = client.socket_path(client.pulo_home()?)?
+        if client.daemon_status(socket) is .Some(_) {
             let _ = find_place(mut s, socket)?
             s.asked = true
         }
     } catch {
         // Most likely not a project. A tool call will say what is wrong; asking again unprompted
         // won't help.
-        Trouble { .. } => { s.asked = true }
+        client.Trouble { .. } => { s.asked = true }
         std.sys.IoError { .. } => { s.asked = true }
     }
 }
@@ -128,8 +128,8 @@ fn serve_mcp() -> u8
         mcp_loop(mut server)?
         0
     } catch {
-        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${clean(message, false)}"); 1 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${clean(message, false)}"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${client.clean(message, false)}"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("pulo mcp: ${client.clean(message, false)}"); 1 }
         _ => ?
     }
 }

@@ -1,0 +1,98 @@
+/// One request that never blocks, so a window can have several on the way and stay responsive.
+namespace client
+
+const REPLY_MAX: u64 = 4_194_304
+const REPLY_NS: u64 = 30_000_000_000
+
+/// How a request ended.
+pub enum Outcome {
+    Answered { status: u64, body: str }
+    /// Nothing is listening, or it stopped before it had answered.
+    Unreachable { why: str }
+    /// No answer in 30 seconds.
+    TimedOut
+    /// More than we are willing to hold.
+    TooLarge
+}
+
+/// Linear, so that the compiler refuses a path that forgets one and with it its connection:
+/// `cancel` each one, finished or not.
+pub linear struct Request {
+    /// `.None` once it has ended. std makes it close-on-exec, and a closed peer can't raise SIGPIPE.
+    priv fd: Option<std.os.Fd>
+    priv out: str
+    priv sent: u64 = 0
+    priv raw: std.bytes.Bytes
+    priv deadline_ns: u64
+    /// Why it could not be started, until `advance` has said so.
+    priv failed: Option<str> = .None
+}
+
+/// Connects; `advance` does the rest.
+pub fn Request.begin(socket: str, method: str, target: str, body: str) -> Request needs { std.os.Libc } {
+    let out = "$method $target HTTP/1.1\r\nHost: pulo\r\nConnection: close\r\n"
+    if method == "POST" { out.push("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n") }
+    out.push("\r\n")
+    out.push(body)
+    let deadline_ns = std.perf.now_ns() + REPLY_NS
+    match try std.os.unix_connect_nonblocking(socket) {
+        .Ok(fd) => Request { fd: .Some(move fd), out: move out, raw: std.bytes.Bytes.new(), deadline_ns: deadline_ns }
+        .Err(e) => Request { fd: .None, out: move out, raw: std.bytes.Bytes.new(), deadline_ns: deadline_ns, failed: .Some(e.message()) }
+    }
+}
+
+/// Sends and reads what can be without waiting. Call it often: it returns the outcome once, and
+/// nothing before and after.
+pub fn Request.advance(mut r: Request) -> Option<Outcome> needs { std.os.Libc } {
+    if r.failed is .Some(why) {
+        let said = why.clone()
+        r.failed = .None
+        return .Some(.Unreachable { why: move said })
+    }
+    if r.fd is .None { return .None }
+    let ended = step(mut r)
+    // After reading, so that an answer that is already here counts however late we look.
+    if ended is .None && std.perf.now_ns() >= r.deadline_ns { ended = .Some(.TimedOut) }
+    if ended is .Some(_) { close(mut r) }
+    ended
+}
+
+/// Gives up on the request, if it is still on the way, and frees it.
+pub fn Request.cancel(move r: Request) needs { std.os.Libc } {
+    close(mut r)
+    let Request { fd, .. } = move r
+    if move fd is .Some(open) { std.os.close_quiet(move open) }
+}
+
+fn close(mut r: Request) needs { std.os.Libc } {
+    if std.mem.replace(mut r.fd, .None) is .Some(open) { std.os.close_quiet(move open) }
+}
+
+fn lost(code: i32) -> Option<Outcome> {
+    if code == std.os.EAGAIN { return .None }
+    .Some(.Unreachable { why: std.os.Errno { code: code }.message() })
+}
+
+fn step(mut r: Request) -> Option<Outcome> needs { std.os.Libc } {
+    let .Some(fd) = r.fd else { return .None }
+    while r.sent < r.out.len() {
+        let n = std.os.send(fd, std.bytes.of_str(r.out)[r.sent..r.out.len()]) catch { std.os.Errno { code } => { return lost(code) } }
+        r.sent += n
+    }
+    while true {
+        let n = r.raw.read_from_fd(fd, 65536) catch { std.os.Errno { code } => { return lost(code) } }
+        if r.raw.len() > REPLY_MAX { return .Some(.TooLarge) }
+        if parse_reply(r.raw.view_of(), n == 0) is .Some(reply) { return .Some(.Answered { status: reply.status, body: reply.body.clone() }) }
+        if n == 0 { break }
+    }
+    .Some(.Unreachable { why: "it closed the connection before answering" })
+}
+
+/// Sleeps until `advance` has something to do.
+fn Request.wait(r: Request) needs { std.os.Libc } {
+    let .Some(fd) = r.fd else { return }
+    let now = std.perf.now_ns()
+    if now >= r.deadline_ns { return }
+    let events = if r.sent < r.out.len() { std.os.POLLOUT } else { std.os.POLLIN }
+    let _ = std.os.term_poll(fd.borrow().raw_fd(), events, ((r.deadline_ns - now) / 1_000_000 + 1).to_i32())
+}

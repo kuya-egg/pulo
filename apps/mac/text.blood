@@ -1,0 +1,89 @@
+/// `Pulo --text [ROW] [--logs]`: the screen as text, without a window. For tests.
+namespace pulo_mac
+
+const GIVE_UP_NS: u64 = 3_000_000_000
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+/// Does what the model asks. Requests are waited for, and nothing is opened or started.
+fn carry_out(mut m: Model, socket: str, move todo: Vec<Do>) needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let queue = todo
+    while !queue.is_empty() {
+        let next = std.Vec.remove(mut queue, 0) catch { std.NotFound { .. } => { break } }
+        match move next {
+            .Send { id, method, target, body } => {
+                let status: u64 = 0
+                let said = ""
+                try {
+                    let reply = client.exchange(socket, method, target, body)?
+                    status = reply.status
+                    said = reply.body.clone()
+                } catch {
+                    client.Unreachable { why } => { said = why.clone() }
+                    client.Trouble { why, .. } => { said = why.clone() }
+                }
+                for more in move answered(mut m, id, status, said, std.perf.now_ns()) { queue.push(more) }
+            }
+            .StartDaemon => say("(the app would start the daemon here)\n")?
+            .Alert { title, text } => say("ALERT: $title\n$text\n")?
+            _ => {}
+        }
+    }
+}
+
+fn items(title: str, list: Vec<Item>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if list.is_empty() { return }
+    say("$title\n")?
+    for x in list { say("  ${x.name}  ${x.value}  ${x.status}  ${x.note}\n")? }
+}
+
+fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..s.rows.len() {
+        let r = s.rows[i].title.clone()
+        let mark = if i.to_i64() == s.selected { ">" } else { " " }
+        let indent = if s.rows[i].header { "" } else { "  " }
+        say("$mark$i $indent$r  ${s.rows[i].detail}  [${s.rows[i].symbol}]\n")?
+    }
+    say("\n${s.title}  ${s.subtitle}\n")?
+    if s.message != "" { say("${s.message}\n${s.message_hint}\n")? }
+    for (k, v) in s.facts { say("${k}: $v\n")? }
+    items("Apps", s.apps)?
+    items("Services", s.services)?
+    items("Programs", s.programs)?
+    if s.steps_title != "" { say("${s.steps_title}\n")? }
+    for x in s.steps { say("  [${x.symbol}] ${x.name}  ${x.took}  ${x.detail}\n")? }
+    for r in s.ports {
+        for cell in r { say("$cell  ")? }
+        say("\n")?
+    }
+    if s.logs_shown { say("Log ${s.log_name}:\n${s.log_text}\n")? }
+    let c = s.can
+    let names = ["create", "open", "copy_path", "copy_url", "start", "stop", "restart", "reset", "reset_code", "remove", "trust", "logs", "stop_program"]
+    let flags = [c.create, c.open, c.copy_path, c.copy_url, c.start, c.stop, c.restart, c.reset, c.reset_code, c.remove, c.trust, c.logs, c.stop_program]
+    say("Can:")?
+    for i in 0..13 { if flags[i] { say(" ${names[i]}")? } }
+    say("\n")?
+}
+
+fn run_text(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError, client.Trouble } {
+    let socket = client.socket_path(client.pulo_home()?)?
+    let m = new()
+    let pick: i64 = -1
+    let logs = false
+    for a in args {
+        if a == "--logs" { logs = true }
+        else if a != "--text" { pick = std.num.parse_i64(a) catch { std.Malformed { .. } | std.Overflow { .. } => -1 } }
+    }
+    carry_out(mut m, socket, tick(mut m, std.perf.now_ns()))?
+    if logs { carry_out(mut m, socket, asked(mut m, .ShowLogs { shown: true }, std.perf.now_ns()))? }
+    if pick >= 0 { carry_out(mut m, socket, asked(mut m, .Pick { row: pick }, std.perf.now_ns()))? }
+    let until = std.perf.now_ns() + GIVE_UP_NS
+    // Until a round asks for nothing new: everything the page needs has been answered.
+    while std.perf.now_ns() < until {
+        let todo = tick(mut m, std.perf.now_ns())
+        if todo.is_empty() { break }
+        carry_out(mut m, socket, move todo)?
+    }
+    print(screen(m, std.perf.now_ns()))?
+    0
+}

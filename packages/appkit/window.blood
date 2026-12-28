@@ -1,0 +1,265 @@
+/// The window: title, toolbar, and a split into sidebar, content and a bottom part that can hide.
+namespace appkit
+
+/// Something that can be put in a window. `fill` says whether it wants all the room there is.
+@derive(Copy)
+pub struct View {
+    priv o: Obj,
+    priv fill: bool,
+}
+
+/// Stacks views top to bottom: controls such as pop-ups keep their height, the rest share what is left
+/// (give one). Make each column once.
+pub fn App.column(_a: App, views: [View]) -> View needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let above = Cocoa.top(box)
+        let gap = 0.0
+        for v in views {
+            manual(v.o)
+            Cocoa.add_subview(box, v.o)
+            pin(Cocoa.top(v.o), above, gap)
+            if v.fill {
+                pin(Cocoa.leading(v.o), Cocoa.leading(box), 0.0)
+                pin(Cocoa.trailing(v.o), Cocoa.trailing(box), 0.0)
+                gap = 0.0
+            } else {
+                pin(Cocoa.leading(v.o), Cocoa.leading(box), 12.0)
+                Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(v.o), Cocoa.trailing(box), -12.0), true)
+                gap = 8.0
+            }
+            above = Cocoa.bottom(v.o)
+        }
+        pin(above, Cocoa.bottom(box), 0.0)
+        View { o: box, fill: true }
+    }
+}
+
+pub struct WindowSpec {
+    title: str = "",
+    subtitle: str = "",
+    width: f64 = 960.0,
+    height: f64 = 640.0,
+    min_width: f64 = 680.0,
+    min_height: f64 = 420.0,
+    /// Where the Mac remembers the window's place under; "" to remember nothing.
+    autosave: str = "",
+}
+
+@derive(Copy)
+pub struct Window {
+    priv me: Obj,
+    priv win: Obj,
+    priv side_item: Obj,
+    priv bottom_item: Obj,
+    priv side: Obj,
+    priv content: Obj,
+    priv lower: Obj,
+}
+
+/// A part of a split: its view controller and the plain view that `set_*` fills.
+fn part() -> (Obj, Obj) needs { Raw } {
+    let box = keep(plain_view())
+    let vc = make(Cocoa.controller_class())
+    Cocoa.set_view(vc, box)
+    (vc, box)
+}
+
+pub fn App.window(a: App, spec: WindowSpec) -> Window needs { Ui } {
+    objc.with_autorelease_pool() {
+        let side = part()
+        let content = part()
+        let lower = part()
+
+        // The content column: main part over the bottom part.
+        let column = make(Cocoa.split_class())
+        Cocoa.set_vertical(Cocoa.split_view(column), false)
+        let top_item = Cocoa.split_item(Cocoa.split_item_class(), content.0)
+        Cocoa.set_min_thickness(top_item, 260.0)
+        Cocoa.add_split_item(column, top_item)
+        let bottom_item = keep(Cocoa.split_item(Cocoa.split_item_class(), lower.0))
+        Cocoa.set_min_thickness(bottom_item, 100.0)
+        Cocoa.set_can_collapse(bottom_item, true)
+        Cocoa.set_holding(bottom_item, 260.0)
+        let preferred = Cocoa.fixed(Cocoa.height(lower.1), 200.0)
+        // Above the holding priority, so it starts this tall; far below dragging, which wins.
+        Cocoa.set_priority(preferred, 300.0)
+        Cocoa.set_active(preferred, true)
+        Cocoa.add_split_item(column, bottom_item)
+        Cocoa.set_collapsed(bottom_item, true)
+
+        let split = make(Cocoa.split_class())
+        let side_item = keep(Cocoa.sidebar_item(Cocoa.split_item_class(), side.0))
+        Cocoa.set_min_thickness(side_item, 220.0)
+        Cocoa.set_max_thickness(side_item, 340.0)
+        Cocoa.add_split_item(split, side_item)
+        let main_item = Cocoa.split_item(Cocoa.split_item_class(), column)
+        Cocoa.set_min_thickness(main_item, 420.0)
+        Cocoa.add_split_item(split, main_item)
+
+        // Titled, closable, miniaturizable, resizable, content under the toolbar.
+        let frame = objc.CgRect.new(0.0, 0.0, spec.width, spec.height)
+        let win = keep(Cocoa.init_window(Cocoa.alloc(Cocoa.window_class()), frame, 32783, 2, false))
+        Cocoa.set_released_when_closed(win, false)
+        Cocoa.set_content_controller(win, split)
+        Cocoa.set_content_size(win, objc.CgSize.new(spec.width, spec.height))
+        Cocoa.set_content_min(win, objc.CgSize.new(spec.min_width, spec.min_height))
+        Cocoa.set_title(win, ns(spec.title))
+        Cocoa.set_subtitle(win, ns(spec.subtitle))
+        Cocoa.set_toolbar_style(win, 3)
+        Cocoa.set_delegate(win, a.me)
+        Cocoa.center(win)
+        if !spec.autosave.is_empty() { let _ = Cocoa.set_autosave(win, ns(spec.autosave)) }
+        Window { me: a.me, win, side_item, bottom_item, side: side.1, content: content.1, lower: lower.1 }
+    }
+}
+
+/// Replaces what `box` shows.
+fn fill(box: Obj, v: View) needs { Raw } {
+    empty(box)
+    manual(v.o)
+    Cocoa.add_subview(box, v.o)
+    // Below the toolbar, which the window's content runs under.
+    pin(Cocoa.top(v.o), Cocoa.top(Cocoa.safe_area(box)), 0.0)
+    pin(Cocoa.leading(v.o), Cocoa.leading(box), 0.0)
+    pin(Cocoa.trailing(v.o), Cocoa.trailing(box), 0.0)
+    if v.fill {
+        pin(Cocoa.bottom(v.o), Cocoa.bottom(box), 0.0)
+    }
+}
+
+pub fn Window.set_sidebar(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.side, v) } }
+pub fn Window.set_content(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.content, v) } }
+pub fn Window.set_bottom(w: Window, v: View) needs { Ui } { objc.with_autorelease_pool() { fill(w.lower, v) } }
+
+pub fn Window.set_sidebar_visible(w: Window, visible: bool) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_collapsed(w.side_item, !visible) }
+}
+
+pub fn Window.sidebar_visible(w: Window) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { !Cocoa.is_collapsed(w.side_item) }
+}
+
+/// The bottom part starts hidden.
+pub fn Window.set_bottom_visible(w: Window, visible: bool) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_collapsed(w.bottom_item, !visible) }
+}
+
+pub fn Window.bottom_visible(w: Window) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { !Cocoa.is_collapsed(w.bottom_item) }
+}
+
+pub fn Window.set_title(w: Window, title: str, subtitle: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_title(w.win, ns(title))
+        Cocoa.set_subtitle(w.win, ns(subtitle))
+    }
+}
+
+/// Sets the size of what is inside the frame, as dragging the corner would.
+pub fn Window.set_size(w: Window, width: f64, height: f64) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.set_content_size(w.win, objc.CgSize.new(width, height)) }
+}
+
+/// Shows the window, also after it was closed.
+pub fn Window.show(w: Window) needs { Ui } { objc.with_autorelease_pool() { Cocoa.show(w.win, .None) } }
+
+/// The same as the person pressing the close button: a `Closed` event follows.
+pub fn Window.close(w: Window) needs { Ui } { objc.with_autorelease_pool() { Cocoa.perform_close(w.win, .None) } }
+
+pub fn Window.visible(w: Window) -> bool needs { Ui } { objc.with_autorelease_pool() { Cocoa.is_visible(w.win) } }
+
+/// The number `screencapture -l` takes. Below 1 until the window was first shown.
+pub fn Window.number(w: Window) -> i64 needs { Ui } { objc.with_autorelease_pool() { Cocoa.window_number(w.win) } }
+
+/// Draws the whole window, frame and all, into a PNG file. Materials behind it are not drawn.
+pub fn Window.snapshot(w: Window, path: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let frame = Cocoa.superview(Cocoa.content_view(w.win))
+        Cocoa.layout_now(frame)
+        let picture = Cocoa.bitmap(frame, Cocoa.bounds(frame))
+        Cocoa.cache_display(frame, Cocoa.bounds(frame), picture)
+        if Cocoa.image_data(picture, 4, new_dict()) is .Some(data) { Cocoa.write_file(data, ns(path), true) } else { false }
+    }
+}
+
+/// One thing in the toolbar. Buttons send `Command { id }`; ids are above 0.
+pub enum ToolbarItem {
+    Button { id: i64, symbol: str, label: str, tooltip: str },
+    /// The standard button that shows and hides the sidebar.
+    Sidebar,
+    /// The line between the sidebar's part of the toolbar and the content's.
+    Divider,
+    Space,
+}
+
+pub fn Window.set_toolbar(w: Window, items: [ToolbarItem]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let order = new_list()
+        let made = new_dict()
+        for item in items {
+            match item {
+                .Button { id, symbol, label, tooltip } => {
+                    let name = ns("c$id")
+                    let button = auto(Cocoa.init_toolbar_item(Cocoa.alloc(Cocoa.toolbar_item_class()), name))
+                    Cocoa.set_tag(button, id)
+                    Cocoa.set_target(button, .Some(w.me))
+                    Cocoa.set_action(button, sel(c"act:"))
+                    Cocoa.set_bordered(button, true)
+                    // Otherwise AppKit enables it again by itself.
+                    Cocoa.set_autovalidates(button, false)
+                    dress(button, symbol, label, tooltip)
+                    Cocoa.put(made, button, name)
+                    Cocoa.push(order, name)
+                }
+                .Sidebar => Cocoa.push(order, ns("NSToolbarToggleSidebarItem")),
+                .Divider => Cocoa.push(order, ns("NSToolbarSidebarTrackingSeparatorItemIdentifier")),
+                .Space => Cocoa.push(order, ns("NSToolbarFlexibleSpaceItem")),
+            }
+        }
+        let bar = auto(Cocoa.init_identifier(Cocoa.alloc(Cocoa.toolbar_class()), ns("main")))
+        hang(bar, c"items", made)
+        hang(bar, c"order", order)
+        Cocoa.set_display_mode(bar, 2)
+        Cocoa.set_delegate(bar, w.me)
+        Cocoa.set_toolbar(w.win, bar)
+        hang(w.win, c"items", made)
+    }
+}
+
+fn dress(button: Obj, name: str, label: str, tooltip: str) needs { Raw } {
+    Cocoa.set_label(button, ns(label))
+    Cocoa.set_palette_label(button, ns(label))
+    Cocoa.set_tooltip(button, ns(tooltip))
+    // The label is what a screen reader says for the symbol.
+    if symbol(name, label) is .Some(image) { Cocoa.set_image(button, .Some(image)) }
+}
+
+fn toolbar_item(w: Window, id: i64) -> Option<Obj> needs { Raw } {
+    let .Some(items) = hung(w.win, c"items") else { return .None }
+    Cocoa.lookup(items, ns("c$id"))
+}
+
+/// Changes a toolbar button that `set_toolbar` made.
+pub fn Window.set_toolbar_item(w: Window, id: i64, symbol: str, label: str, tooltip: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if toolbar_item(w, id) is .Some(button) { dress(button, symbol, label, tooltip) }
+    }
+}
+
+pub fn Window.set_toolbar_enabled(w: Window, id: i64, enabled: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if toolbar_item(w, id) is .Some(button) { Cocoa.set_enabled(button, enabled) }
+    }
+}
+
+/// The same as clicking the toolbar button; false when it is missing or disabled. For tests.
+pub fn Window.press_toolbar(w: Window, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if toolbar_item(w, id) is .Some(button) && Cocoa.is_enabled(button) {
+            Cocoa.send_action(Cocoa.shared_app(Cocoa.app_class()), sel(c"act:"), .Some(w.me), .Some(button))
+        } else {
+            false
+        }
+    }
+}

@@ -1,0 +1,11 @@
+/// Shows every piece of `appkit`, and with `--test` presses them and checks what comes back.
+Package {
+    name: "appkit_demo"
+    entry: "appkit_demo.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "appkit", allow_ffi: true, caps: [] }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["getpid", "proc_pid_rusage"] }
+}

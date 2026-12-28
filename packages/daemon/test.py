@@ -149,7 +149,7 @@ class Pulo:
         self.repo = f"{self.base}/my repo"  # a space, as people have them
         os.makedirs(self.repo)
         os.mkdir(f"{self.base}/lib")
-        open(f"{self.base}/lib/empty.ext4", "w").close()  # the stand-in engine's disk starts empty
+        write(f"{self.base}/lib/empty.disk", "\0" * 8)  # the stand-in engine's disk starts empty
         os.mkdir(self.home, 0o700)
         os.symlink(CACHE, f"{self.home}/images")
         sh("git", "init", "-q", "-b", "main", cwd=self.repo)
@@ -273,6 +273,10 @@ def case_lifecycle():
     assert w["changes"] == 0 and w["services"][0]["status"] == "ready" and w["apps"][0]["status"] == "ready", w
     assert [s["status"] for s in w["operation"]["steps"]] == ["done"] * 8, w["operation"]
     assert p.db(w) == ["one"], "seeded"
+    all_of_it = p.ok("GET", "/v1/overview")
+    assert [x["name"] for x in all_of_it["projects"]] == ["demo"] and [x["name"] for x in all_of_it["workspaces"]] == ["a"], all_of_it
+    disk = p.ok("GET", "/v1/disk")
+    assert disk["bytes"] > 0 and disk["free"] > 1e9, disk
     assert get(w["apps"][0]["url"]) == f"{w['apps'][0]['url']} a"
     assert open(f"{w['path']}/.env.local").read() == "KEY=1\n" and open(f"{w['path']}/setup.out").read() == "set\n"
     env = dict(e.split("=", 1) for e in p.ok("GET", f"/v1/workspaces/{w['id']}/env")["env"])

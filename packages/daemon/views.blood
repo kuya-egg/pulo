@@ -28,6 +28,8 @@ namespace daemon
     error: str
 }
 @derive(std.Json) struct WorkspaceList { workspaces: Vec<WorkspaceShown> }
+@derive(std.Json) struct Overview { projects: Vec<ProjectShown>, workspaces: Vec<WorkspaceShown> }
+@derive(Copy, std.Json) struct Disk { bytes: i64, free: i64 }
 @derive(std.Json) struct Changes { changes: Vec<str> }
 @derive(std.Json) struct EnvShown { env: Vec<str> }
 @derive(std.Json) struct PortList { ports: Vec<Port> }
@@ -53,7 +55,23 @@ fn operation_shown(o: Op) -> OperationShown {
     OperationShown { id: o.id, workspace: o.workspace, kind: o.kind.clone(), status: o.status.clone(), steps: move steps, error: move problem, notes: o.notes.clone() }
 }
 
-fn view(home: str, w: Ws, deadline_ms: i64) -> WorkspaceShown
+/// How long an app's word about itself is good for in the overview, which the window asks for every
+/// second. An app that is slow to answer would otherwise hold up everyone else's requests.
+const HEALTH_MS: i64 = 3000
+
+fn unwell_lately(home: str, p: Proc, a: App) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    if a.health.is_empty() { return false }
+    let now = now_ms()
+    let known = query(home, "SELECT unwell, at FROM health WHERE program = ?", [num(p.id)])?
+    if known.len() > 0 && now >= int_at(known, 0, 1) && now - int_at(known, 0, 1) < HEALTH_MS { return int_at(known, 0, 0) != 0 }
+    let bad = unwell(a.port, a.health)
+    // From when it answered: a slow one is asked no more often than the others.
+    let _ = change(home, "INSERT OR REPLACE INTO health (program, unwell, at) VALUES (?, ?, ?)", [num(p.id), num(if bad { 1 } else { 0 }), num(now_ms())])?
+    bad
+}
+
+/// `lately`: what an app said a moment ago will do.
+fn view(home: str, w: Ws, deadline_ms: i64, lately: bool) -> WorkspaceShown
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     let op = latest_op(home, w.id)?
     let running = if op is .Some(o) && o.status == "running" { o.kind.clone() } else { "" }
@@ -78,7 +96,7 @@ fn view(home: str, w: Ws, deadline_ms: i64) -> WorkspaceShown
         for p in programs {
             if p.app != a.name { continue }
             state = if p.status == "exited" || !alive(p) { if w.state == "stopped" { "stopped" } else { "exited" } }
-                else if !listening(a.port) { "starting" } else if unwell(a.port, a.health) { "unhealthy" } else { "ready" }
+                else if !listening(a.port) { "starting" } else if if lately { unwell_lately(home, p, a)? } else { unwell(a.port, a.health) } { "unhealthy" } else { "ready" }
         }
         if state != "ready" { well = false }
         shown_apps.push(AppShown { name: a.name.clone(), status: move state, url: "http://localhost:${a.port}", port: a.port })

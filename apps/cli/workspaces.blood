@@ -161,70 +161,6 @@ fn plain_name(s: str) -> bool {
 // Text from programs can hold anything, so nothing reaches the terminal as it arrived. `path` and
 // `env` are the exception: scripts need their exact bytes.
 
-/// Without terminal escapes and control characters. `lines`: keep line breaks and tabs.
-fn clean(s: str, lines: bool) -> str {
-    let b = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
-        let third: u8 = if i + 2 < b.len() { b[i + 2] } else { 0 }
-        if c == 27 {
-            i = after_escape(b.view_of(), i)
-        } else if c == 10 || c == 9 {
-            out.push_byte(if lines { c } else { 32 })
-            i += 1
-        } else if c < 32 || c == 127 {
-            i += 1
-        } else if c == 194 && next >= 128 && next <= 159 {
-            i += 2
-        } else if c == 226 && reorders(next, third) {
-            i += 3
-        } else {
-            out.push_byte(c)
-            i += 1
-        }
-    }
-    out.into_str_lossy()
-}
-
-/// Whether `E2 a b` is a mark that reorders text, which can make one command look like another.
-fn reorders(a: u8, b: u8) -> bool { (a == 128 && b >= 170 && b <= 174) || (a == 129 && b >= 166 && b <= 169) }
-
-/// Where the escape sequence starting at `at` ends.
-fn after_escape(b: [u8], at: u64) -> u64 {
-    let i = at + 1
-    if i >= b.len() { return i }
-    if b[i] == 91 {
-        i += 1
-        while i < b.len() && b[i] >= 32 && b[i] < 64 { i += 1 }
-        return if i < b.len() && b[i] < 127 && b[i] >= 64 { i + 1 } else { i }
-    }
-    if b[i] == 93 {
-        while i < b.len() && b[i] != 7 && b[i] != 10 {
-            if b[i] == 27 && i + 1 < b.len() && b[i + 1] == 92 { return i + 2 }
-            i += 1
-        }
-        return if i < b.len() && b[i] == 7 { i + 1 } else { i }
-    }
-    if b[i] >= 32 && b[i] < 127 { i + 1 } else { i }
-}
-
-/// For approval: a command must be seen as it is, so what `clean` would hide is spelled out.
-fn visible(s: str) -> str {
-    if clean(s, false) == s { return s.clone() }
-    let out = std.bytes.Bytes.new()
-    for c in std.bytes.of_str(s) {
-        if c >= 32 && c < 127 { out.push_byte(c) } else {
-            out.push_str("\\x")
-            out.push_byte(std.bytes.of_str("0123456789abcdef")[(c / 16).to_u64()])
-            out.push_byte(std.bytes.of_str("0123456789abcdef")[(c % 16).to_u64()])
-        }
-    }
-    out.into_str_lossy()
-}
-
 /// JSON as the daemon sent it, with the control characters JSON lets through written as escapes.
 fn safe_json(s: str) -> str {
     let b = std.bytes.of_str(s)
@@ -237,7 +173,7 @@ fn safe_json(s: str) -> str {
             i += 1
             out.push_str(if b[i] < 144 { "\\u008" } else { "\\u009" })
             out.push_byte(std.bytes.of_str("0123456789abcdef")[(b[i] % 16).to_u64()])
-        } else if c == 226 && i + 2 < b.len() && reorders(b[i + 1], b[i + 2]) {
+        } else if c == 226 && i + 2 < b.len() && client.reorders(b[i + 1], b[i + 2]) {
             out.push_str(if b[i + 1] == 128 { "\\u202" } else { "\\u206" })
             // U+202A..U+202E and U+2066..U+2069.
             out.push_byte(std.bytes.of_str("0123456789abcdef")[(b[i + 2] % 16).to_u64()])
@@ -250,7 +186,7 @@ fn safe_json(s: str) -> str {
 
 fn exact(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
 
-fn tell(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { exact(clean(text, true))? }
+fn tell(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { exact(client.clean(text, true))? }
 
 fn tell_json(body: str) needs { std.sys.Stdio } fails { std.sys.IoError } { exact("${safe_json(body)}\n")? }
 
@@ -260,13 +196,13 @@ fn columns(rows: Vec<Vec<str>>) -> str {
     for row in rows {
         for i in 0..row.len() {
             if i == widths.len() { widths.push(0) }
-            widths[i] = std.num.max(widths[i], clean(row[i], false).len())
+            widths[i] = std.num.max(widths[i], client.clean(row[i], false).len())
         }
     }
     let out = std.bytes.Bytes.new()
     for row in rows {
         for i in 0..row.len() {
-            let cell = clean(row[i], false)
+            let cell = client.clean(row[i], false)
             out.push_str(cell)
             if i + 1 < row.len() { for _ in cell.len()..widths[i] + 2 { out.push_byte(32) } }
         }
@@ -281,7 +217,7 @@ fn seconds(ms: i64) -> str {
 }
 
 /// The app to show first: the one called web, or the one started last.
-fn front_url(w: Workspace) -> str {
+fn front_url(w: client.Workspace) -> str {
     for a in w.apps { if a.name == "web" { return a.url.clone() } }
     if w.apps.is_empty() { "-" } else { w.apps[w.apps.len() - 1].url.clone() }
 }
@@ -289,7 +225,7 @@ fn front_url(w: Workspace) -> str {
 fn changes_text(n: i64) -> str { "$n uncommitted ${if n == 1 { "change" } else { "changes" }}" }
 
 /// Everything `show` prints: where the code is, what runs, and how to reach it.
-fn details(w: Workspace, env: Vec<str>) -> str {
+fn details(w: client.Workspace, env: Vec<str>) -> str {
     let rows: Vec<Vec<str>> = [["  path", w.path.clone()], ["  branch", if w.changes > 0 { "${w.branch} (${changes_text(w.changes)})" } else { w.branch.clone() }]]
     for a in w.apps { rows.push(["  ${a.name}", "${a.url}  ${a.status}"]) }
     for s in w.services { rows.push(["  ${s.name}", "${s.address}  ${s.status}"]) }
@@ -303,44 +239,39 @@ fn details(w: Workspace, env: Vec<str>) -> str {
             }
         }
     }
-    let out = "${clean(w.name, false)}  ${clean(w.status, false)}\n"
-    if w.error != "" { out.push("  ${clean(w.error, false)}\n") }
+    let out = "${client.clean(w.name, false)}  ${client.clean(w.status, false)}\n"
+    if w.error != "" { out.push("  ${client.clean(w.error, false)}\n") }
     out.push(columns(rows))
     out
 }
 
 /// What a command needs once it has found its project.
-struct Session { socket: str, opened: Opened }
+struct Session { socket: str, opened: client.Opened }
 
 fn open_project(home: str) -> Session
-    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
     let socket = reach_daemon(home)?
-    let body = call(socket, "POST", "/v1/projects/open", std.json.encode(OpenOrder { dir: std.sys.cwd()? }))?
-    let opened = decode<Opened>(body)?
+    let body = client.call(socket, "POST", "/v1/projects/open", std.json.encode(client.OpenOrder { dir: std.sys.cwd()? }))?
+    let opened = client.decode<client.Opened>(body)?
     Session { socket: move socket, opened: move opened }
 }
 
-@derive(std.Json) struct OpenOrder { dir: str }
-@derive(std.Json) struct TrustOrder { commands: Vec<str> }
-@derive(std.Json) struct NewOrder { name: str, from: str, reuse_branch: bool }
-@derive(std.Json) struct ResetOrder { code: bool }
-@derive(std.Json) struct DestroyOrder { force: bool }
 @derive(std.Json) struct RunOrder { command: str }
 @derive(std.Json) struct PathShown { path: str }
 @derive(std.Json) struct ChangeList { changes: Vec<str> }
 @derive(std.Json) struct DaemonShown { running: bool, version: str, pid: i64 }
 
-fn workspaces_of(s: Session) -> str needs { std.os.Libc } fails { Trouble } {
-    call(s.socket, "GET", "/v1/projects/${s.opened.project.id}/workspaces", "")?
+fn workspaces_of(s: Session) -> str needs { std.os.Libc } fails { client.Trouble } {
+    client.call(s.socket, "GET", "/v1/projects/${s.opened.project.id}/workspaces", "")?
 }
 
 /// The workspace called `name`, or the one we are inside when `name` is empty.
-fn find_workspace(s: Session, name: str, verb: str) -> Workspace needs { std.os.Libc } fails { Trouble } {
+fn find_workspace(s: Session, name: str, verb: str) -> client.Workspace needs { std.os.Libc } fails { client.Trouble } {
     let wanted = if name == "" { s.opened.workspace.clone() } else { name.clone() }
-    if wanted == "" { fail Trouble { code: 2, why: "Say which workspace: pulo $verb NAME. Or run it inside the workspace's folder." } }
-    let list = decode<WorkspaceList>(workspaces_of(s)?)?
+    if wanted == "" { fail client.Trouble { code: 2, why: "Say which workspace: pulo $verb NAME. Or run it inside the workspace's folder." } }
+    let list = client.decode<client.WorkspaceList>(workspaces_of(s)?)?
     for w in list.workspaces { if w.name == wanted { return w.clone() } }
-    fail trouble("There is no workspace called $wanted. 'pulo ls' lists them.")
+    fail client.trouble("There is no workspace called $wanted. 'pulo ls' lists them.")
 }
 
 /// Asks a yes-or-no question and says whether the answer is yes.
@@ -358,24 +289,24 @@ fn answer_yes(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoE
 }
 
 /// Asks a yes-or-no question. Without a terminal there is no one to answer, so we refuse.
-fn confirm(question: str) needs { std.sys.Stdio } fails { Trouble, std.sys.IoError } {
-    if !std.sys.Stdio.is_tty(0) { fail Trouble { code: 4, why: "This needs a yes, and there is no terminal to ask on. Add --yes to go ahead." } }
-    if !answer_yes(question)? { fail Trouble { code: 4, why: "Nothing was changed." } }
+fn confirm(question: str) needs { std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { fail client.Trouble { code: 4, why: "This needs a yes, and there is no terminal to ask on. Add --yes to go ahead." } }
+    if !answer_yes(question)? { fail client.Trouble { code: 4, why: "Nothing was changed." } }
 }
 
 /// How far the steps of an operation have been shown.
 struct Progress { live: bool, shown: u64 = 0, busy: bool = false }
 
-fn step_line(step: Step) -> str {
-    let name = clean(step.name, false)
+fn step_line(step: client.Step) -> str {
+    let name = client.clean(step.name, false)
     for _ in name.len()..24 { name.push(" ") }
     let took = if step.status == "failed" { "failed after ${seconds(step.ms)}" } else { seconds(step.ms) }
-    let detail = clean(step.detail, false)
+    let detail = client.clean(step.detail, false)
     if detail == "" { "  $name  $took" } else { "  $name  $took  $detail" }
 }
 
 /// Prints the steps that have ended since the last look, and on a terminal the one running now.
-fn progress(mut p: Progress, op: Operation, since_ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn progress(mut p: Progress, op: client.Operation, since_ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let clear = "\r\x1b[K"
     while p.shown < op.steps.len() {
         let step = op.steps[p.shown].clone()
@@ -388,17 +319,17 @@ fn progress(mut p: Progress, op: Operation, since_ns: u64) needs { std.sys.Stdio
     let step = op.steps[p.shown].clone()
     if step.status != "running" { return }
     let text = "  ${step.name}  ${(std.perf.now_ns() - since_ns) / 1_000_000_000} s  ${step.detail}"
-    let short = clean(text, false)
+    let short = client.clean(text, false)
     if short.len() > 78 { short = short[0..short.floor_char_boundary(78)].clone() }
     exact("$clear$short")?
     p.busy = true
 }
 
 /// Watches an operation to its end and returns it as the daemon last sent it.
-fn follow(socket: str, first: str, name: str, quiet: bool) -> (Operation, str)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+fn follow(socket: str, first: str, name: str, quiet: bool) -> (client.Operation, str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     let body = first.clone()
-    let op = decode<Operation>(body)?
+    let op = client.decode<client.Operation>(body)?
     let p = Progress { live: std.sys.Stdio.is_tty(1) }
     let step_at: u64 = 0
     let step_since = std.perf.now_ns()
@@ -410,50 +341,50 @@ fn follow(socket: str, first: str, name: str, quiet: bool) -> (Operation, str)
         }
         if op.status != "running" { break }
         std.time.sleep(std.time.millis(POLL_MS.to_i64()))
-        let answer = exchange(socket, "GET", "/v1/operations/${op.id}", "") catch {
-            Unreachable { why } => {
+        let answer = client.exchange(socket, "GET", "/v1/operations/${op.id}", "") catch {
+            client.Unreachable { why } => {
                 if lost_since == 0 { lost_since = std.perf.now_ns() }
                 if std.perf.now_ns() - lost_since > LOST_NS {
                     if p.busy { exact("\n")? }
-                    fail trouble("Lost the daemon while working on $name: $why.\nThe work may still be going on. Check with 'pulo show $name'.")
+                    fail client.trouble("Lost the daemon while working on $name: $why.\nThe work may still be going on. Check with 'pulo show $name'.")
                 }
                 continue
             }
             _ => ?
         }
         lost_since = 0
-        body = accept(move answer)?
-        op = decode<Operation>(body)?
+        body = client.accept(move answer)?
+        op = client.decode<client.Operation>(body)?
     }
     (move op, move body)
 }
 
 /// Sends a request that starts an operation, follows it, and reports a failure. Returns the
 /// operation and its JSON when it worked.
-fn operate(s: Session, target: str, order: str, name: str, doing: str, json: bool) -> (Operation, str)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
-    let first = call(s.socket, "POST", target, order)?
+fn operate(s: Session, target: str, order: str, name: str, doing: str, json: bool) -> (client.Operation, str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let first = client.call(s.socket, "POST", target, order)?
     if !json { tell("$doing $name\n")? }
     let (op, body) = follow(s.socket, first, name, json)?
     if op.status == "done" { return (op.clone(), body.clone()) }
     let problem = match op.error {
         .Some(e) => e.clone()
-        .None => Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
+        .None => client.Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
     }
-    let why = explain(problem)
+    let why = client.explain(problem)
     if op.kind == "create" { why.push("\n$name is kept. Try again with 'pulo start $name', or remove it with 'pulo rm $name'.") }
-    fail Trouble { code: exit_code(problem.code), why: move why, body: "{\"operation\":$body}" }
+    fail client.Trouble { code: client.exit_code(problem.code), why: move why, body: "{\"operation\":$body}" }
 }
 
 /// The end of `new`, `start`, `stop` and `reset`.
-fn finish(s: Session, name: str, op_body: str, op: Operation, done: str, began: u64, json: bool)
-    needs { std.os.Libc, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+fn finish(s: Session, name: str, op_body: str, op: client.Operation, done: str, began: u64, json: bool)
+    needs { std.os.Libc, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     let w = find_workspace(s, name, "show")?
-    let body = call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
+    let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
     if json { tell_json("{\"operation\":$op_body,\"workspace\":$body}")?; return }
-    let w = decode<Workspace>(body)?
+    let w = client.decode<client.Workspace>(body)?
     tell("$name $done in ${seconds(((std.perf.now_ns() - began) / 1_000_000).to_i64())}\n")?
-    for note in op.notes { tell("note: ${clean(note, false)}\n")? }
+    for note in op.notes { tell("note: ${client.clean(note, false)}\n")? }
     if op.kind != "stop" && !w.apps.is_empty() { tell("  ${front_url(w)}\n")? }
 }
 
@@ -525,33 +456,33 @@ fn follow_logs(mut tails: Vec<Tail>) needs { std.os.Libc, std.sys.Clock, std.sys
 }
 
 fn logs(s: Session, name: str, what: str, follow: bool, json: bool)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
     let w = find_workspace(s, name, "logs")?
     let names: Vec<str> = []
     if what != "" { names.push(what.clone()) }
     else if !w.apps.is_empty() { for a in w.apps { names.push(a.name.clone()) } }
     else { for service in w.services { names.push(service.name.clone()) } }
-    if names.is_empty() { fail trouble("$name has no apps or services. Name a log: pulo logs $name setup") }
+    if names.is_empty() { fail client.trouble("$name has no apps or services. Name a log: pulo logs $name setup") }
     let tails: Vec<Tail> = []
     let bodies: Vec<str> = []
     for n in names {
-        let body = call(s.socket, "GET", "/v1/workspaces/${w.id}/logs/$n?lines=$LOG_LINES", "")?
-        let got = decode<LogLines>(body)?
+        let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}/logs/$n?lines=$LOG_LINES", "")?
+        let got = client.decode<client.LogLines>(body)?
         let prefix = if names.len() > 1 { "$n | " } else { "" }
         if json { bodies.push(move body) }
-        else if !follow { for line in got.lines { tell("$prefix${clean(line, false)}\n")? } }
+        else if !follow { for line in got.lines { tell("$prefix${client.clean(line, false)}\n")? } }
         tails.push(Tail { path: got.path.clone(), prefix: move prefix })
     }
     if json { tell_json(if bodies.len() == 1 { bodies[0].clone() } else { "{\"logs\":[${std.text.join(bodies, ",")}]}" })? }
     else if follow { follow_logs(mut tails)? }
 }
 
-fn repo_root() -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+fn repo_root() -> str needs { std.sys.Process } fails { client.Trouble, std.sys.IoError } {
     let cmd = std.sys.command("git")
     for a in ["rev-parse", "--path-format=absolute", "--git-common-dir"] { cmd.args.push(a.clone()) }
     let out = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { .. } => { fail trouble("This folder isn't in a Git repository. Run 'git init' first, or go to your project.") }
-        std.sys.IoError { .. } => { fail Trouble { code: 3, why: "Git isn't installed. Install it with 'xcode-select --install'." } }
+        std.sys.Nonzero { .. } => { fail client.trouble("This folder isn't in a Git repository. Run 'git init' first, or go to your project.") }
+        std.sys.IoError { .. } => { fail client.Trouble { code: 3, why: "Git isn't installed. Install it with 'xcode-select --install'." } }
     }
     let text = out.stdout.clone()
     let dir = text[0..if text.ends_with("\n") { text.len() - 1 } else { text.len() }].clone()
@@ -571,7 +502,7 @@ fn project_name(folder: str) -> str {
 }
 
 /// `pulo init`: writes pulo.yaml, then connects agents once the person has seen what would change.
-fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, boxes.Sys } fails { Trouble, std.sys.IoError } {
+fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, boxes.Sys } fails { client.Trouble, std.sys.IoError } {
     let root = repo_root()?
     let path = "$root/pulo.yaml"
     let changed: Vec<str> = []
@@ -653,9 +584,9 @@ fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
 }
 
 fn daemon_command(home: str, what: str, json: bool)
-    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
-    let socket = socket_path(home)?
-    let running = daemon_status(socket)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let socket = client.socket_path(home)?
+    let running = client.daemon_status(socket)
     if what == "status" {
         if running is .Some(d) {
             if json { tell_json(std.json.encode(DaemonShown { running: true, version: d.version.clone(), pid: d.pid }))? }
@@ -664,7 +595,7 @@ fn daemon_command(home: str, what: str, json: bool)
         }
         if json { tell_json(std.json.encode(DaemonShown { running: false, version: "", pid: 0 }))? }
         else { tell("The daemon isn't running.\n")? }
-        fail Trouble { code: 1, why: "" }
+        fail client.Trouble { code: 1, why: "" }
     }
     if what == "start" {
         let d = match running { .Some(d) => d.clone(), .None => start_daemon(home, socket)? }
@@ -675,10 +606,10 @@ fn daemon_command(home: str, what: str, json: bool)
     if running is .Some(d) {
         let cmd = std.sys.command("/bin/kill")
         cmd.args.push("${d.pid}")
-        let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => { fail trouble("Could not stop the daemon (pid ${d.pid}).") } }
+        let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => { fail client.trouble("Could not stop the daemon (pid ${d.pid}).") } }
         let until = std.perf.now_ns() + DAEMON_START_NS
-        while daemon_status(socket) is .Some(_) {
-            if std.perf.now_ns() > until { fail trouble("The daemon (pid ${d.pid}) didn't stop. See $home/daemon.log.") }
+        while client.daemon_status(socket) is .Some(_) {
+            if std.perf.now_ns() > until { fail client.trouble("The daemon (pid ${d.pid}) didn't stop. See $home/daemon.log.") }
             std.time.sleep(std.time.millis(50))
         }
     }
@@ -687,26 +618,26 @@ fn daemon_command(home: str, what: str, json: bool)
     else { tell("The daemon isn't running.\n")? }
 }
 
-fn lib_folder() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { Trouble } {
-    lib_dir() catch { boxes.Failed { code, why } => { fail Trouble { code: code, why: why.clone() } } }
+fn lib_folder() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { client.Trouble } {
+    lib_dir() catch { boxes.Failed { code, why } => { fail client.Trouble { code: code, why: why.clone() } } }
 }
 
 fn perform(action: Action, json: bool) -> u8
     needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
-    fails { Trouble, std.sys.IoError } {
+    fails { client.Trouble, std.sys.IoError } {
     let began = std.perf.now_ns()
     match action {
-        .Wrong { why } => { fail Trouble { code: 2, why: "$why. Run 'pulo' for help." } }
+        .Wrong { why } => { fail client.Trouble { code: 2, why: "$why. Run 'pulo' for help." } }
         .Init { yes } => init(yes, json)?
         .Mcp => { return serve_mcp()? }
-        .Serve => { return daemon.serve(pulo_home()?, lib_folder()?) }
-        .Work { op } => { return daemon.work(pulo_home()?, lib_folder()?, op) }
-        .Daemon { what } => daemon_command(pulo_home()?, what, json)?
+        .Serve => { return daemon.serve(client.pulo_home()?, lib_folder()?) }
+        .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
+        .Daemon { what } => daemon_command(client.pulo_home()?, what, json)?
         .Ports => {
-            let socket = reach_daemon(pulo_home()?)?
-            let body = call(socket, "GET", "/v1/ports", "")?
+            let socket = reach_daemon(client.pulo_home()?)?
+            let body = client.call(socket, "GET", "/v1/ports", "")?
             if json { tell_json(body)?; return 0 }
-            let list = decode<PortList>(body)?
+            let list = client.decode<client.PortList>(body)?
             if list.ports.is_empty() { tell("Nothing is listening.\n")?; return 0 }
             let rows: Vec<Vec<str>> = [["PORT", "PID", "PROGRAM", "PROJECT", "WORKSPACE"]]
             for p in list.ports {
@@ -715,7 +646,7 @@ fn perform(action: Action, json: bool) -> u8
             tell(columns(rows))?
         }
         .Trust { yes } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let project = s.opened.project.clone()
             if project.trusted {
                 if json { tell_json(std.json.encode(project))? } else { tell("${project.name} is already approved.\n")? }
@@ -723,11 +654,11 @@ fn perform(action: Action, json: bool) -> u8
             }
             if !json || !yes {
                 tell("These commands and settings from pulo.yaml will be used on your Mac, as you:\n\n")?
-                for line in project.commands { tell("  ${visible(line)}\n")? }
+                for line in project.commands { tell("  ${client.visible(line)}\n")? }
                 tell("\n")?
             }
             if !yes { confirm("Approve them?")? }
-            let body = call(s.socket, "POST", "/v1/projects/${project.id}/trust", std.json.encode(TrustOrder { commands: project.commands.clone() }))?
+            let body = client.call(s.socket, "POST", "/v1/projects/${project.id}/trust", std.json.encode(client.TrustOrder { commands: project.commands.clone() }))?
             if json {
                 let after = project.clone()
                 after.trusted = true
@@ -735,81 +666,81 @@ fn perform(action: Action, json: bool) -> u8
             } else { tell("Approved. Pulo asks again if these commands change.\n")? }
         }
         .Ls => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let body = workspaces_of(s)?
             if json { tell_json(body)?; return 0 }
-            let list = decode<WorkspaceList>(body)?
+            let list = client.decode<client.WorkspaceList>(body)?
             if list.workspaces.is_empty() { tell("No workspaces. Make one with 'pulo new NAME'.\n")?; return 0 }
             let rows: Vec<Vec<str>> = [["NAME", "STATUS", "BRANCH", "URL"]]
             for w in list.workspaces { rows.push([w.name.clone(), w.status.clone(), w.branch.clone(), front_url(w)]) }
             tell(columns(rows))?
         }
         .Show { name } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "show")?
-            let body = call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
+            let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}", "")?
             if json { tell_json(body)?; return 0 }
-            let w = decode<Workspace>(body)?
-            let env = decode<EnvList>(call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?)?
+            let w = client.decode<client.Workspace>(body)?
+            let env = client.decode<client.EnvList>(client.call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?)?
             tell(details(w, env.env))?
         }
         .Path { name } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "path")?
             if json { tell_json(std.json.encode(PathShown { path: w.path.clone() }))? } else { exact("${w.path}\n")? }
         }
         .Env { name } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "env")?
-            let body = call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?
+            let body = client.call(s.socket, "GET", "/v1/workspaces/${w.id}/env", "")?
             if json { tell_json(body)?; return 0 }
-            for line in decode<EnvList>(body)?.env { exact("$line\n")? }
+            for line in client.decode<client.EnvList>(body)?.env { exact("$line\n")? }
         }
         .Logs { name, what, follow } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             logs(s, name, what, follow, json)?
         }
         .Run { name, command } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "run")?
-            let body = call(s.socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: command.clone() }))?
+            let body = client.call(s.socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: command.clone() }))?
             if json { tell_json(body)?; return 0 }
-            let p = decode<Program>(body)?
-            tell("Started run-${p.id} in $name (pid ${p.pid}, port ${p.port}): ${clean(p.command, false)}\nSee its output: pulo logs $name run-${p.id} -f\n")?
+            let p = client.decode<client.Program>(body)?
+            tell("Started run-${p.id} in $name (pid ${p.pid}, port ${p.port}): ${client.clean(p.command, false)}\nSee its output: pulo logs $name run-${p.id} -f\n")?
         }
         .New { name, from, reuse } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let target = "/v1/projects/${s.opened.project.id}/workspaces"
-            let order = std.json.encode(NewOrder { name: name.clone(), from: from.clone(), reuse_branch: reuse })
+            let order = std.json.encode(client.NewOrder { name: name.clone(), from: from.clone(), reuse_branch: reuse })
             let (op, body) = operate(s, target, order, name, "Creating", json)?
             finish(s, name, body, op, "is ready", began, json)?
             if !json { tell("\ncd \"$$(pulo path $name)\"\n")? }
         }
         .Start { name } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "start")?
             let (op, body) = operate(s, "/v1/workspaces/${w.id}/start", "{}", name, "Starting", json)?
             finish(s, name, body, op, "is ready", began, json)?
         }
         .Stop { name } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "stop")?
             let (op, body) = operate(s, "/v1/workspaces/${w.id}/stop", "{}", name, "Stopping", json)?
             finish(s, name, body, op, "is stopped", began, json)?
         }
         .Reset { name, code, yes } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "reset")?
             if code && !yes { confirm("Put the code in $name back to how it started? Changes are first saved under refs/pulo/backup/$name/.")? }
-            let (op, body) = operate(s, "/v1/workspaces/${w.id}/reset", std.json.encode(ResetOrder { code: code }), name, "Resetting", json)?
+            let (op, body) = operate(s, "/v1/workspaces/${w.id}/reset", std.json.encode(client.ResetOrder { code: code }), name, "Resetting", json)?
             finish(s, name, body, op, "is reset", began, json)?
         }
         .Rm { name, force, yes } => {
-            let s = open_project(pulo_home()?)?
+            let s = open_project(client.pulo_home()?)?
             let w = find_workspace(s, name, "rm")?
             // Whether work may be thrown away is the daemon's to decide; this only says what would be.
             if !yes { confirm("Remove $name? Its data and folder are deleted; the branch ${w.branch} is kept.${at_risk(s, w.id)}")? }
-            let (_, body) = operate(s, "/v1/workspaces/${w.id}/destroy", std.json.encode(DestroyOrder { force: force }), name, "Removing", json)?
+            let (_, body) = operate(s, "/v1/workspaces/${w.id}/destroy", std.json.encode(client.DestroyOrder { force: force }), name, "Removing", json)?
             if json { tell_json("{\"operation\":$body,\"workspace\":null}")? }
             else { tell("$name is removed. The branch ${w.branch} is kept.\n")? }
         }
@@ -820,11 +751,11 @@ fn perform(action: Action, json: bool) -> u8
 /// What removing would lose, looked at now: the list in `show` can be a moment old.
 fn at_risk(s: Session, id: i64) -> str needs { std.os.Libc } {
     let unsure = " Pulo couldn't check it for work that would be lost."
-    let body = call(s.socket, "GET", "/v1/workspaces/$id/changes", "") catch { Trouble { .. } => { return unsure.clone() } }
-    let found = decode<ChangeList>(body) catch { Trouble { .. } => { return unsure.clone() } }
+    let body = client.call(s.socket, "GET", "/v1/workspaces/$id/changes", "") catch { client.Trouble { .. } => { return unsure.clone() } }
+    let found = client.decode<ChangeList>(body) catch { client.Trouble { .. } => { return unsure.clone() } }
     if found.changes.is_empty() { return "" }
     let shown: Vec<str> = []
-    for x in found.changes { if shown.len() < 5 { shown.push(visible(x)) } }
+    for x in found.changes { if shown.len() < 5 { shown.push(client.visible(x)) } }
     let more = if found.changes.len() > 5 { " and ${found.changes.len() - 5} more" } else { "" }
     " Work that will be lost: ${std.text.join(shown, ", ")}$more."
 }
@@ -834,15 +765,15 @@ fn run_workspace(command: WorkspaceCommand) -> u8
     needs { daemon.Sys, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
     let json = command.json
     perform(command.action, json) catch {
-        Trouble { code, why, body } => {
+        client.Trouble { code, why, body } => {
             if json && body != "" { let _ = try tell_json(body) }
-            if why != "" { std.sys.Stdio.eprintln("error: ${clean(why, true)}") }
+            if why != "" { std.sys.Stdio.eprintln("error: ${client.clean(why, true)}") }
             code
         }
         std.sys.IoError { path, kind } => {
             // Whoever we were writing to has stopped listening.
             if kind is .BrokenPipe { return 0 }
-            std.sys.Stdio.eprintln("error: could not use ${clean(path, false)}: ${kind.message()}")
+            std.sys.Stdio.eprintln("error: could not use ${client.clean(path, false)}: ${kind.message()}")
             1
         }
     }
@@ -872,12 +803,6 @@ test "bad usage is told apart" {
 test "a command for run keeps its words" {
     assert shell_line(["npm test && echo ok"]) == "npm test && echo ok"
     assert shell_line(["node", "-e", "a b"]) == "node -e 'a b'"
-}
-
-test "terminal codes are taken out" {
-    assert clean("\x1b[1;32mok\x1b[0m\r\n\x1b]0;title\x07done\x07", true) == "ok\ndone"
-    assert clean("a\nb\tc\u{9b}31m\u{202e}d", false) == "a b c31md"
-    assert visible("rm x\u{202e}") == "rm x\\xe2\\x80\\xae" && visible("é ok") == "é ok"
 }
 
 test "json keeps its values and loses raw controls" {

@@ -1,0 +1,64 @@
+/// Works the window the way a person would, from commands on stdin. For tests: every command goes
+/// through the control itself, and the answer to each ends with a line holding a dot.
+namespace pulo_mac
+
+struct Driver { on: bool, heard: str }
+
+fn number(s: str) -> i64 { std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => -1 } }
+
+/// Carries out the lines that have come in. False at `quit` or when stdin ends.
+fn drive(mut d: Driver, ui: Ui) -> bool needs { appkit.Ui, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.os.term_poll(0, std.os.POLLIN, 0) > 0 {
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut chunk, 4096)? == 0 { return false }
+        d.heard.push(chunk.into_str_lossy())
+    }
+    while true {
+        let at = d.heard.find("\n") catch { std.NotFound { .. } => { return true } }
+        let line = d.heard[0..at].clone()
+        d.heard = d.heard[at + 1..d.heard.len()].clone()
+        if line == "quit" { return false }
+        obey(ui, line)?
+        say(".\n")?
+        // One at a time, so that what it caused is on the window before the next.
+        return true
+    }
+    true
+}
+
+fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.IoError } {
+    let cut = line.find(" ") catch { std.NotFound { .. } => line.len() }
+    let rest = if cut < line.len() { line[cut + 1..line.len()].clone() } else { "" }
+    let ok = match line[0..cut] {
+        "screen" => { print(ui.shown)?; say("Sheet: ${ui.sheet_title}\n")?; true }
+        "toolbar" => ui.window.press_toolbar(number(rest))
+        "menu" => ui.app.choose_menu(number(rest))
+        "press" => ui.form.press(number(rest))
+        "row" => {
+            let found = ui.shown.rows.find_index { r => r.title == rest }
+            if found is .Some(i) { ui.side.choose(i) }
+            found is .Some(_)
+        }
+        "log" => { ui.pick.choose(number(rest).to_u64()); true }
+        "answer" => ui.window.answer(number(rest).to_u64())
+        "folder" => ui.window.pick_folder(rest)
+        "type" => {
+            let (field, text) = (rest[0..1].clone(), if rest.len() > 2 { rest[2..rest.len()].clone() } else { "" })
+            ui.window.type_in(number(field).to_u64(), text)
+            true
+        }
+        "clipboard" => { say("${ui.app.clipboard()}\n")?; true }
+        "logtext" => { say("${ui.log.text()}\n")?; true }
+        "table" => { say("${ui.table.row_count()} rows\n")?; true }
+        "window" => { say("${ui.window.number()}\n")?; true }
+        "visible" => { say("${ui.window.visible()}\n")?; true }
+        "light" => { ui.app.set_appearance(.Light); true }
+        "dark" => { ui.app.set_appearance(.Dark); true }
+        "size" => { let words = rest.split(" "); ui.window.set_size(number(words[0]).to_f64(), number(words[1]).to_f64()); true }
+        "terminate" => { ui.app.request_quit(); true }
+        "close" => { ui.window.close(); true }
+        "reopen" => { ui.app.request_reopen(); true }
+        _ => false
+    }
+    if !ok { say("no: $line\n")? }
+}

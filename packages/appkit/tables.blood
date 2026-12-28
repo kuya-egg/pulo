@@ -1,0 +1,523 @@
+/// The sidebar list and the table with columns. Both keep their rows on the table itself.
+namespace appkit
+
+/// One line of the sidebar. A header is a title that cannot be selected.
+pub struct SideRow {
+    symbol: str = "",
+    title: str = "",
+    detail: str = "",
+    header: bool = false,
+    /// 1 indents the row under the level-0 row above it.
+    level: u64 = 0,
+    /// The row's context menu, none when empty. Right-click selects the row first (with a
+    /// `Selected` event), then a choice sends `Command { id }`.
+    menu: Vec<MenuItem> = [],
+    /// What stays the same while the row's texts change, so the selection stays on it.
+    /// The title when empty.
+    key: str = "",
+}
+
+@derive(Copy)
+pub struct Sidebar {
+    priv table: Obj,
+    priv scroll: Obj,
+}
+
+@derive(Copy)
+pub struct Table {
+    priv table: Obj,
+    priv scroll: Obj,
+}
+
+pub struct Column {
+    title: str,
+    width: f64 = 140.0,
+    min_width: f64 = 60.0,
+}
+
+fn scroll_around(table: Obj) -> Obj needs { Raw } {
+    let scroll = keep(make(Cocoa.scroll_class()))
+    Cocoa.set_document(scroll, table)
+    Cocoa.set_vertical_scroller(scroll, true)
+    Cocoa.set_autohides(scroll, true)
+    scroll
+}
+
+fn new_table(a: App, id: i64) -> Obj needs { Raw } {
+    let table = keep(make(table_class_of_ours()))
+    Cocoa.set_tag(table, id)
+    Cocoa.set_target(table, .Some(a.me))
+    Cocoa.set_double_action(table, sel(c"doubled:"))
+    hang(table, c"me", a.me)
+    table
+}
+
+/// A source list. `id` is what its events carry.
+pub fn App.sidebar(a: App, id: i64) -> Sidebar needs { Ui } {
+    objc.with_autorelease_pool() {
+        let table = new_table(a, id)
+        Cocoa.set_style(table, 3)
+        Cocoa.set_header(table, .None)
+        // A header that stays at the top draws a line under itself, which a source list does not.
+        Cocoa.set_floats_groups(table, false)
+        let column = auto(Cocoa.init_identifier(Cocoa.alloc(Cocoa.column_class()), ns("side")))
+        Cocoa.add_column(table, column)
+        Cocoa.set_column_resizing(table, 1)
+        hang(table, c"rows", new_list())
+        Cocoa.set_data_source(table, a.me)
+        Cocoa.set_delegate(table, a.me)
+        let scroll = scroll_around(table)
+        Cocoa.set_draws_background(scroll, false)
+        Sidebar { table, scroll }
+    }
+}
+
+pub fn Sidebar.view(s: Sidebar) -> View { View { o: s.scroll, fill: true } }
+
+/// A table with headers. Click a header to sort, drag its edge to resize, ⌘C copies the
+/// selected rows. `id` is what its events carry.
+pub fn App.table(a: App, id: i64, columns: [Column]) -> Table needs { Ui } {
+    objc.with_autorelease_pool() {
+        let table = new_table(a, id)
+        for i in 0..columns.len() {
+            let key = "c$i"
+            let column = auto(Cocoa.init_identifier(Cocoa.alloc(Cocoa.column_class()), ns(key)))
+            Cocoa.set_title(column, ns(columns[i].title))
+            Cocoa.set_width(column, columns[i].width)
+            Cocoa.set_min_width(column, columns[i].min_width)
+            Cocoa.set_sort_prototype(column, Cocoa.sort_descriptor(Cocoa.sort_class(), ns(key), true, sel(c"localizedStandardCompare:")))
+            Cocoa.add_column(table, column)
+        }
+        hang(table, c"columns", text_list([]))
+        hang(table, c"all", new_list())
+        hang(table, c"rows", new_list())
+        Cocoa.set_multiple(table, true)
+        Cocoa.set_striped(table, true)
+        Cocoa.set_column_resizing(table, 4)
+        Cocoa.set_data_source(table, a.me)
+        Cocoa.set_delegate(table, a.me)
+        let scroll = scroll_around(table)
+        Cocoa.set_horizontal_scroller(scroll, true)
+        Table { table, scroll }
+    }
+}
+
+pub fn Table.view(t: Table) -> View { View { o: t.scroll, fill: true } }
+
+/// Where the row at `row` came from in what the caller gave.
+fn origin(table: Obj, row: i64) -> i64 needs { Raw } {
+    if hung(table, c"columns") is .None { return row }
+    if hung(table, c"rows") is .Some(rows) && row.to_u64() < Cocoa.count(rows) {
+        number(entry(Cocoa.at(rows, row.to_u64()), "i"))
+    } else {
+        row
+    }
+}
+
+fn is_header(table: Obj, row: i64) -> bool needs { Raw } {
+    if hung(table, c"columns") is .Some(_) { return false }
+    let .Some(rows) = hung(table, c"rows") else { return false }
+    row >= 0 && row.to_u64() < Cocoa.count(rows) && text_at(Cocoa.at(rows, row.to_u64()), 3) == "h"
+}
+
+/// Puts `indexes` in the selection without it counting as the person's doing.
+fn reselect(table: Obj, indexes: [u64]) needs { Raw } {
+    // Selecting again what is selected would make AppKit redo the row's views.
+    let same = Cocoa.selected_count(table) == indexes.len()
+    for i in indexes { if !Cocoa.row_selected(table, i.to_i64()) { same = false } }
+    if same { return }
+    Cocoa.deselect_all(table, .None)
+    for i in indexes {
+        Cocoa.select_rows(table, Cocoa.index_set(Cocoa.index_set_class(), i), true)
+    }
+}
+
+fn scroll_origin(scroll: Obj) -> objc.CgPoint needs { Raw } { Cocoa.visible_rect(scroll).origin }
+
+fn scroll_back(scroll: Obj, move to: objc.CgPoint) needs { Raw } {
+    let clip = Cocoa.content_view(scroll)
+    let visible = Cocoa.visible_rect(scroll).size.height
+    let tall = Cocoa.bounds(Cocoa.document(scroll)).size.height
+    // Shorter content must not stay scrolled past its end. A negative top is the room under the toolbar.
+    let y = if to.y > 0.0 && to.y > tall - visible { if tall > visible { tall - visible } else { 0.0 } } else { to.y }
+    Cocoa.scroll_clip(clip, objc.CgPoint.new(to.x, y))
+    Cocoa.reflect_scroll(scroll, clip)
+}
+
+/// Shows `rows`, keeping the selection and the scroll position. Cheap when nothing changed.
+///
+/// Views are changed in place where they can be, also when rows come and go: AppKit (macOS 26
+/// and 27) keeps a little memory for every view ever put in a window.
+pub fn Sidebar.set_rows(s: Sidebar, rows: [SideRow]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let signature = std.bytes.Bytes.new()
+        for r in rows {
+            add(mut signature, r.symbol)
+            add(mut signature, r.title)
+            add(mut signature, r.detail)
+            add(mut signature, r.key)
+            add(mut signature, "${r.header} ${r.level}")
+            menu_signature(mut signature, r.menu.view_of())
+        }
+        let whole = signature.to_str() ?? ""
+        if hung(s.table, c"signature") is .Some(_) && hung_str(s.table, c"signature") == whole { return }
+
+        let old = hung(s.table, c"rows") ?? new_list()
+        let selected = Cocoa.selected_row(s.table)
+        let chosen = if selected >= 0 && selected.to_u64() < Cocoa.count(old) { text_at(Cocoa.at(old, selected.to_u64()), 4) } else { "" }
+        let at = scroll_origin(s.scroll)
+
+        let list = new_list()
+        let found: Vec<u64> = []
+        // A row turning into a header, or back, needs the table to start over.
+        let restart = false
+        for i in 0..rows.len() {
+            let key = if rows[i].key.is_empty() { rows[i].title.clone() } else { rows[i].key.clone() }
+            if !rows[i].header && key == chosen && found.is_empty() { found.push(i) }
+            let values = text_list([rows[i].symbol.clone(), rows[i].title.clone(), rows[i].detail.clone(), if rows[i].header { "h" } else { "" }, key, "${std.num.min(rows[i].level, 1)}"])
+            Cocoa.push(list, values)
+            if i < Cocoa.count(old) && text_at(Cocoa.at(old, i), 3) != text_at(values, 3) { restart = true }
+        }
+        hang_str(s.table, c"quiet", "1")
+        hang(s.table, c"rows", list)
+        hang(s.table, c"menus", row_menus(s.table, rows))
+        hang_str(s.table, c"signature", whole)
+        if restart {
+            Cocoa.reload(s.table)
+        } else {
+            Cocoa.rows_changed(s.table)
+            for i in 0..rows.len() {
+                if Cocoa.cell_at(s.table, 0, i.to_i64(), false) is .Some(cell) {
+                    let values = Cocoa.at(list, i)
+                    if read(Cocoa.identifier(cell)) == side_kind(values) {
+                        fill_side(cell, values)
+                    } else {
+                        Cocoa.reload_row(s.table, Cocoa.index_set(Cocoa.index_set_class(), i), Cocoa.index_set(Cocoa.index_set_class(), 0))
+                    }
+                }
+            }
+        }
+        reselect(s.table, found.view_of())
+        unhang(s.table, c"quiet")
+        scroll_back(s.scroll, at)
+    }
+}
+
+/// The context menus by row, keeping those that are as they were.
+fn row_menus(table: Obj, rows: [SideRow]) -> Obj needs { Raw } {
+    let menus = new_dict()
+    let .Some(me) = hung(table, c"me") else { return menus }
+    let old = hung(table, c"menus") ?? new_dict()
+    for i in 0..rows.len() {
+        if rows[i].header || rows[i].menu.is_empty() { continue }
+        let signature = std.bytes.Bytes.new()
+        menu_signature(mut signature, rows[i].menu.view_of())
+        let whole = signature.to_str() ?? ""
+        let key = ns("$i")
+        if Cocoa.lookup(old, key) is .Some(menu) && hung_str(menu, c"signature") == whole {
+            Cocoa.put(menus, menu, key)
+            continue
+        }
+        let menu = submenu_holder("")
+        Cocoa.set_autoenables(menu, false)
+        fill_menu(me, menu, rows[i].menu.view_of(), .None)
+        hang_str(menu, c"signature", whole)
+        Cocoa.put(menus, menu, key)
+    }
+    menus
+}
+
+/// Selects a row, or nothing, without a `Selected` event. Headers stay unselected.
+pub fn Sidebar.select(s: Sidebar, row: Option<u64>) needs { Ui } {
+    objc.with_autorelease_pool() {
+        hang_str(s.table, c"quiet", "1")
+        if row is .Some(i) && i.to_i64() < Cocoa.row_total(s.table) && !is_header(s.table, i.to_i64()) {
+            reselect(s.table, [i])
+        } else {
+            Cocoa.deselect_all(s.table, .None)
+        }
+        unhang(s.table, c"quiet")
+    }
+}
+
+/// The same as clicking the row: a `Selected` event follows unless it is a header. For tests.
+pub fn Sidebar.choose(s: Sidebar, row: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if row.to_i64() < Cocoa.row_total(s.table) && !is_header(s.table, row.to_i64()) {
+            Cocoa.select_rows(s.table, Cocoa.index_set(Cocoa.index_set_class(), row), false)
+        }
+    }
+}
+
+/// The menu of a row, after selecting it as a click would.
+fn row_menu(table: Obj, row: i64) -> Option<Obj> needs { Raw } {
+    if row < 0 || row >= Cocoa.row_total(table) || is_header(table, row) { return .None }
+    Cocoa.select_rows(table, Cocoa.index_set(Cocoa.index_set_class(), row.to_u64()), false)
+    let .Some(menus) = hung(table, c"menus") else { return .None }
+    Cocoa.lookup(menus, ns("$row"))
+}
+
+/// The same as right-clicking the row and choosing `id`; false when it is not there or disabled.
+/// For tests.
+pub fn Sidebar.choose_in_menu(s: Sidebar, row: u64, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if row_menu(s.table, row.to_i64()) is .Some(menu) && Cocoa.item_with_tag(menu, id) is .Some(item) && Cocoa.is_enabled(item) {
+            Cocoa.perform_item(menu, Cocoa.index_of_item(menu, item))
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// How far down the list is scrolled. For tests.
+pub fn Sidebar.scrolled(s: Sidebar) -> f64 needs { Ui } {
+    objc.with_autorelease_pool() { scroll_origin(s.scroll).y }
+}
+
+/// The same as scrolling to `y`. For tests.
+pub fn Sidebar.scroll_to(s: Sidebar, y: f64) needs { Ui } {
+    objc.with_autorelease_pool() { scroll_back(s.scroll, objc.CgPoint.new(0.0, y)) }
+}
+
+pub fn Sidebar.selected(s: Sidebar) -> Option<u64> needs { Ui } {
+    objc.with_autorelease_pool() {
+        let row = Cocoa.selected_row(s.table)
+        if row >= 0 { .Some(row.to_u64()) } else { .None }
+    }
+}
+
+/// Shows `rows`, one text per column, in the order the headers ask for.
+pub fn Table.set_rows(t: Table, rows: [Vec<str>]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let columns = Cocoa.count(Cocoa.columns(t.table))
+        let signature = std.bytes.Bytes.new()
+        for r in rows {
+            for cell in r {
+                signature.push_str(cell)
+                signature.push_byte(31)
+            }
+            signature.push_byte(30)
+        }
+        let whole = signature.to_str() ?? ""
+        if hung(t.table, c"signature") is .Some(_) && hung_str(t.table, c"signature") == whole { return }
+
+        let list = new_list()
+        for i in 0..rows.len() {
+            let row = new_dict()
+            let key = std.bytes.Bytes.new()
+            for c in 0..columns {
+                let cell = if c < rows[i].len() { rows[i][c].clone() } else { "" }
+                key.push_str(cell)
+                key.push_byte(31)
+                Cocoa.put(row, ns(cell), ns("c$c"))
+            }
+            Cocoa.put(row, ns("$i"), ns("i"))
+            Cocoa.put(row, ns(key.to_str() ?? ""), ns("k"))
+            Cocoa.push(list, row)
+        }
+        hang(t.table, c"all", list)
+        hang_str(t.table, c"signature", whole)
+        arrange(t.table)
+    }
+}
+
+/// Puts the rows in the order the headers ask for and keeps the same rows selected.
+fn arrange(table: Obj) needs { Raw } {
+    let .Some(all) = hung(table, c"all") else { return }
+    let old = hung(table, c"rows") ?? new_list()
+    let chosen: Vec<str> = []
+    for i in 0..Cocoa.count(old) {
+        if Cocoa.row_selected(table, i.to_i64()) { chosen.push(entry(Cocoa.at(old, i), "k")) }
+    }
+    let rows = Cocoa.sorted(all, Cocoa.sort_descriptors(table))
+    let found: Vec<u64> = []
+    if !chosen.is_empty() {
+        for i in 0..Cocoa.count(rows) {
+            if chosen.contains(entry(Cocoa.at(rows, i), "k")) { found.push(i) }
+        }
+    }
+    hang_str(table, c"quiet", "1")
+    hang(table, c"rows", rows)
+    // Not `reloadData`, which would make the cells anew: change the ones there are.
+    Cocoa.rows_changed(table)
+    let shown = Cocoa.columns(table)
+    for c in 0..Cocoa.count(shown) {
+        let key = read(Cocoa.identifier(Cocoa.at(shown, c)))
+        for i in 0..Cocoa.count(rows) {
+            if Cocoa.cell_at(table, c.to_i64(), i.to_i64(), false) is .Some(cell) { fill_cell(cell, entry(Cocoa.at(rows, i), key)) }
+        }
+    }
+    reselect(table, found.view_of())
+    unhang(table, c"quiet")
+}
+
+pub fn Table.row_count(t: Table) -> u64 needs { Ui } {
+    objc.with_autorelease_pool() { std.num.max(Cocoa.row_total(t.table), 0).to_u64() }
+}
+
+/// How far down the table is scrolled. For tests.
+pub fn Table.scrolled(t: Table) -> f64 needs { Ui } {
+    objc.with_autorelease_pool() { scroll_origin(t.scroll).y }
+}
+
+/// The same as scrolling to `y`. For tests.
+pub fn Table.scroll_to(t: Table, y: f64) needs { Ui } {
+    objc.with_autorelease_pool() { scroll_back(t.scroll, objc.CgPoint.new(0.0, y)) }
+}
+
+/// The shown rows that are selected. For tests.
+pub fn Table.selected(t: Table) -> Vec<u64> needs { Ui } {
+    objc.with_autorelease_pool() {
+        let found: Vec<u64> = []
+        for i in 0..std.num.max(Cocoa.row_total(t.table), 0).to_u64() {
+            if Cocoa.row_selected(t.table, i.to_i64()) { found.push(i) }
+        }
+        found
+    }
+}
+
+/// What the table shows at this place, after sorting. For tests.
+pub fn Table.cell(t: Table, row: u64, column: u64) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(t.table, c"rows") is .Some(rows) && row < Cocoa.count(rows) { entry(Cocoa.at(rows, row), "c$column") } else { "" }
+    }
+}
+
+/// The same as clicking a header until it reads that way. For tests.
+pub fn Table.sort(t: Table, column: u64, ascending: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let list = new_list()
+        Cocoa.push(list, Cocoa.sort_descriptor(Cocoa.sort_class(), ns("c$column"), ascending, sel(c"localizedStandardCompare:")))
+        Cocoa.set_sort_descriptors(t.table, list)
+    }
+}
+
+/// The same as clicking the shown row. For tests.
+pub fn Table.choose(t: Table, row: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if row.to_i64() < Cocoa.row_total(t.table) {
+            Cocoa.select_rows(t.table, Cocoa.index_set(Cocoa.index_set_class(), row), false)
+        }
+    }
+}
+
+/// The same as ⌘C with the table focused. For tests.
+pub fn Table.copy_selection(t: Table) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let _ = Cocoa.send_action(Cocoa.shared_app(Cocoa.app_class()), sel(c"copy:"), .Some(t.table), .None)
+    }
+}
+
+/// Selected rows as tab-separated lines on the clipboard.
+fn copy_rows(table: Obj) needs { Raw } {
+    let .Some(me) = hung(table, c"me") else { return }
+    let .Some(rows) = hung(table, c"rows") else { return }
+    let columns = Cocoa.count(Cocoa.columns(table))
+    let text = std.bytes.Bytes.new()
+    for i in 0..Cocoa.count(rows) {
+        if !Cocoa.row_selected(table, i.to_i64()) { continue }
+        if !text.is_empty() { text.push_byte(10) }
+        // In the order the columns are on screen.
+        let shown = Cocoa.columns(table)
+        for c in 0..columns {
+            if c > 0 { text.push_byte(9) }
+            text.push_str(entry(Cocoa.at(rows, i), read(Cocoa.identifier(Cocoa.at(shown, c)))))
+        }
+    }
+    if !text.is_empty() { put_clipboard(me, text.to_str() ?? "") }
+}
+
+fn notification_object(note: Obj) -> Obj needs { Raw } { Cocoa.object_of(note) }
+
+fn data_cell(table: Obj, column: Obj, row: i64) -> Obj needs { Raw } {
+    let key = Cocoa.identifier(column)
+    let field = if Cocoa.reuse_view(table, key, .None) is .Some(v) { v } else {
+        let v = Cocoa.label(Cocoa.field_class(), ns(""))
+        Cocoa.set_identifier(v, key)
+        Cocoa.set_line_break(v, 4)
+        v
+    }
+    let text = if hung(table, c"rows") is .Some(rows) && row.to_u64() < Cocoa.count(rows) {
+        entry(Cocoa.at(rows, row.to_u64()), read(key))
+    } else {
+        ""
+    }
+    fill_cell(field, text)
+    field
+}
+
+fn fill_cell(field: Obj, text: str) needs { Raw } {
+    put_text(field, text)
+    // A narrow column shortens the text; the whole of it is in the tooltip.
+    Cocoa.set_tooltip(field, ns(text))
+}
+
+const DETAIL_TAG: i64 = 7
+
+/// Cells of one kind can show each other's rows.
+fn side_kind(values: Obj) -> str needs { Raw } {
+    if text_at(values, 3) == "h" { "header" } else if text_at(values, 5) == "1" { "child" } else { "row" }
+}
+
+/// A header row, or symbol, title and secondary text on one line.
+fn side_cell(table: Obj, row: i64) -> Obj needs { Raw } {
+    let .Some(rows) = hung(table, c"rows") else { return plain_view() }
+    let values = Cocoa.at(rows, row.to_u64())
+    let header = text_at(values, 3) == "h"
+    let level = if text_at(values, 5) == "1" { 1.0 } else { 0.0 }
+    let kind = ns(side_kind(values))
+    let cell = if Cocoa.reuse_view(table, kind, .None) is .Some(v) { v } else { new_side_cell(kind, header, level) }
+    fill_side(cell, values)
+    cell
+}
+
+/// Puts a row's symbol and texts in a cell made for its kind.
+fn fill_side(cell: Obj, values: Obj) needs { Raw } {
+    let title = text_at(values, 1)
+    put_text(Cocoa.cell_text(cell), title)
+    if text_at(values, 3) != "h" {
+        Cocoa.set_image(Cocoa.cell_image(cell), symbol(text_at(values, 0), ""))
+        let detail = text_at(values, 2)
+        if Cocoa.view_with_tag(cell, DETAIL_TAG) is .Some(d) { put_text(d, detail) }
+        Cocoa.set_tooltip(cell, ns(if detail.is_empty() { title } else { "$title, $detail" }))
+    }
+}
+
+fn new_side_cell(kind: Obj, header: bool, level: f64) -> Obj needs { Raw } {
+    let cell = make(Cocoa.cell_class())
+    Cocoa.set_identifier(cell, kind)
+    let title = Cocoa.label(Cocoa.field_class(), ns(""))
+    Cocoa.set_line_break(title, 4)
+    manual(title)
+    Cocoa.add_subview(cell, title)
+    Cocoa.set_cell_text(cell, title)
+    Cocoa.set_resistance(title, 250.0, 0)
+    pin(Cocoa.center_y(title), Cocoa.center_y(cell), 0.0)
+    if header {
+        pin(Cocoa.leading(title), Cocoa.leading(cell), 2.0)
+        Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(title), Cocoa.trailing(cell), -2.0), true)
+        return cell
+    }
+    let image = make(Cocoa.image_view_class())
+    manual(image)
+    Cocoa.add_subview(cell, image)
+    Cocoa.set_cell_image(cell, image)
+    pin(Cocoa.leading(image), Cocoa.leading(cell), 2.0 + 18.0 * level)
+    pin(Cocoa.center_y(image), Cocoa.center_y(cell), 0.0)
+    pin_size(Cocoa.width(image), 20.0)
+    pin(Cocoa.leading(title), Cocoa.trailing(image), 6.0)
+
+    let detail = Cocoa.label(Cocoa.field_class(), ns(""))
+    Cocoa.set_tag(detail, DETAIL_TAG)
+    Cocoa.set_line_break(detail, 4)
+    Cocoa.set_text_color(detail, Cocoa.secondary_color(Cocoa.color_class()))
+    manual(detail)
+    Cocoa.add_subview(cell, detail)
+    // The title gives way last.
+    Cocoa.set_resistance(detail, 240.0, 0)
+    pin(Cocoa.center_y(detail), Cocoa.center_y(cell), 0.0)
+    pin(Cocoa.trailing(detail), Cocoa.trailing(cell), -2.0)
+    Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(title), Cocoa.leading(detail), -6.0), true)
+    cell
+}

@@ -1,0 +1,163 @@
+/// The application: its event loop, and what the person did, as values.
+namespace appkit
+
+/// Something that happened. Ids are the ones the caller chose.
+pub enum Event {
+    /// A menu item, toolbar button or form button.
+    Command { id: i64 },
+    /// `row` is the index in the rows given to the table, whatever order it shows them in.
+    Selected { table: i64, row: u64 },
+    DoubleClicked { table: i64, row: u64 },
+    /// A pop-up button's name was picked.
+    Chosen { popup: i64, index: u64 },
+    /// A sheet ended. `button` counts the choices given; `texts` are the fields in order.
+    /// A folder panel answers 0 with the folder, or 1 when cancelled.
+    Answered { sheet: i64, button: u64, texts: Vec<str> },
+    /// The window was closed. The program goes on until the caller ends it.
+    Closed,
+    /// The dock icon was clicked.
+    Reopen,
+    /// The person asked to quit. The program goes on until the caller ends it.
+    Quit,
+}
+
+pub struct AppOptions {
+    /// Shows a dock icon and menu bar. Off for tests, which then don't take the focus.
+    dock: bool = true,
+    /// A private clipboard of this name instead of the Mac's, for tests.
+    pasteboard: str = "",
+    /// Quitting ends the program at once, for one with nothing to save. Otherwise a `Quit` event
+    /// follows and the caller ends it, but then a logout or shutdown of the Mac is called off.
+    quits: bool = false,
+}
+
+/// The running application. One per process.
+@derive(Copy)
+pub struct App {
+    priv me: Obj,
+    priv ns: Obj,
+}
+
+pub fn App.new(name: str, options: AppOptions) -> App needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_process_name(Cocoa.process_info(Cocoa.process_class()), ns(name))
+        let app = Cocoa.shared_app(Cocoa.app_class())
+        // Accessory, not prohibited: from an app bundle, macOS hides the windows of a prohibited app.
+        let _ = Cocoa.set_policy(app, if options.dock { 0 } else { 1 })
+        register()
+        let me = keep(make(controller_class()))
+        hang(me, c"queue", new_list())
+        hang_str(me, c"name", name)
+        hang_str(me, c"board", options.pasteboard)
+        hang_str(me, c"quits", if options.quits { "yes" } else { "" })
+        Cocoa.set_delegate(app, me)
+        let it = App { me, ns: app }
+        build_menu(it, [])
+        Cocoa.finish_launching(app)
+        it
+    }
+}
+
+/// Brings the application to the front.
+pub fn App.activate(a: App) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.activate(a.ns, true) }
+}
+
+/// Lets AppKit work for up to `wait_ms` and returns the next thing that happened, if anything did.
+pub fn App.next_event(a: App, wait_ms: u64) -> Option<Event> needs { Ui } {
+    let deadline = std.perf.now_ns() + std.num.min(wait_ms, 3_600_000) * 1_000_000
+    let late = 0u64
+    while late <= 64 {
+        // One pool per turn: what AppKit autoreleases while handling an event goes at once.
+        let next = objc.with_autorelease_pool() { turn(a, deadline) }
+        match move next {
+            .Got(e) => { return .Some(e) }
+            .Busy => {}
+            .Late => late += 1,
+            .Idle => break,
+        }
+    }
+    objc.with_autorelease_pool() { take(a) }
+}
+
+enum Turn { Got(Event), Busy, Late, Idle }
+
+/// Hands over a queued event, or lets AppKit handle one of its own.
+fn turn(a: App, deadline: u64) -> Turn needs { Raw } {
+    if take(a) is .Some(e) { return .Got(e) }
+    let now = std.perf.now_ns()
+    let left = if now < deadline { deadline - now } else { 0 }
+    let until = Cocoa.date_in(Cocoa.date_class(), left.to_f64() / 1_000_000_000.0)
+    if Cocoa.next_event(a.ns, 0xffffffffffffffff, until, ns("kCFRunLoopDefaultMode"), true) is .Some(e) {
+        Cocoa.send_event(a.ns, e)
+        // A steady stream of events must not hold the caller past its deadline for good.
+        if left > 0 { .Busy } else { .Late }
+    } else {
+        if left > 0 { .Busy } else { .Idle }
+    }
+}
+
+fn take(a: App) -> Option<Event> needs { Raw } {
+    let .Some(queue) = hung(a.me, c"queue") else { return .None }
+    if Cocoa.count(queue) == 0 { return .None }
+    let record = Cocoa.at(queue, 0)
+    let kind = text_at(record, 0)
+    let first = number(text_at(record, 1))
+    let second = number(text_at(record, 2)).to_u64()
+    let texts: Vec<str> = []
+    for i in 3..Cocoa.count(record) { texts.push(text_at(record, i)) }
+    // Last: the record is gone once removed.
+    Cocoa.remove_at(queue, 0)
+    match kind {
+        "command" => .Some(.Command { id: first }),
+        "selected" => .Some(.Selected { table: first, row: second }),
+        "double" => .Some(.DoubleClicked { table: first, row: second }),
+        "chosen" => .Some(.Chosen { popup: first, index: second }),
+        "answered" => .Some(.Answered { sheet: first, button: second, texts }),
+        "closed" => .Some(.Closed),
+        "reopen" => .Some(.Reopen),
+        "quit" => .Some(.Quit),
+        _ => .None,
+    }
+}
+
+fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+/// Queues an event from a callback and wakes `next_event`.
+fn emit(me: Obj, kind: str, first: i64, second: i64, texts: [str]) needs { Raw } {
+    let .Some(queue) = hung(me, c"queue") else { return }
+    let record = text_list([kind.clone(), "$first", "$second"])
+    for t in texts { Cocoa.push(record, ns(t)) }
+    Cocoa.push(queue, record)
+    let app = Cocoa.shared_app(Cocoa.app_class())
+    Cocoa.post_event(app, Cocoa.make_event(Cocoa.event_class(), 15, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0, 0, 0), false)
+}
+
+/// The same as the person choosing Quit. For tests.
+pub fn App.request_quit(a: App) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.terminate(a.ns, .None) }
+}
+
+/// The same as clicking the dock icon: a `Reopen` event follows. For tests.
+pub fn App.request_reopen(a: App) needs { Ui } {
+    objc.with_autorelease_pool() { let _ = Cocoa.ask_reopen(a.me, a.ns, false) }
+}
+
+/// Whether this is the application in front.
+pub fn App.is_active(a: App) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.is_active(a.ns) }
+}
+
+pub enum Appearance { System, Light, Dark }
+
+/// Draws the whole application light or dark; `System` follows the Mac again.
+pub fn App.set_appearance(a: App, appearance: Appearance) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let chosen: Option<Obj> = match appearance {
+            .System => .None,
+            .Light => .Some(Cocoa.appearance(Cocoa.appearance_class(), ns("NSAppearanceNameAqua"))),
+            .Dark => .Some(Cocoa.appearance(Cocoa.appearance_class(), ns("NSAppearanceNameDarkAqua"))),
+        }
+        Cocoa.set_appearance(a.ns, chosen)
+    }
+}

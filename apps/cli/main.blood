@@ -23,9 +23,9 @@ fn lib_dir() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { boxes.F
             "${path[0..path.len() - parts[parts.len() - 1].len()]}lib"
         }
     }
-    for file in ["Image", "init.cpio", "empty.ext4"] {
+    for file in ["Image", "init.cpio", "empty.disk"] {
         if !(std.sys.Fs.exists("$lib/$file") ?? false) {
-            fail missing("$lib/$file is missing. Put Image, init.cpio and empty.ext4 in $lib, or set PULO_LIB to the folder that has them.")
+            fail missing("$lib/$file is missing. Put Image, init.cpio and empty.disk in $lib, or set PULO_LIB to the folder that has them.")
         }
     }
     lib

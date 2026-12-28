@@ -76,7 +76,7 @@ fn hear(mut p: Presence) needs { std.os.Libc, std.sys.Stdio } {
         return
     }
     if !p.complained {
-        std.sys.Stdio.eprintln("pulo mcp: the daemon refused the agent in ${clean(p.name, false)}: ${clean(line, false)}")
+        std.sys.Stdio.eprintln("pulo mcp: the daemon refused the agent in ${client.clean(p.name, false)}: ${client.clean(line, false)}")
         p.complained = true
     }
     drop_presence(mut p)

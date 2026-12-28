@@ -561,6 +561,7 @@ fn destroy(home: str, mut op: Op, p: Project, w: Ws)
     let steps = std.json.encode(op.steps)
     db.transaction_immediate { tx =>
         for table in ["apps", "made_by_agents", "ports", "programs"] { let _ = tx.exec_params("DELETE FROM $table WHERE workspace = ?", [num(w.id)])? }
+        let _ = tx.exec("DELETE FROM health WHERE program NOT IN (SELECT id FROM programs)")?
         let _ = tx.exec_params("DELETE FROM workspaces WHERE id = ?", [num(w.id)])?
         let _ = tx.exec_params("UPDATE operations SET status = 'done', steps = ? WHERE id = ? AND status = 'running'", [txt(steps), num(op.id)])?
     } catch { e => { fail records(e) } }

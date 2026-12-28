@@ -1,197 +1,10 @@
-/// Talking to the daemon: HTTP/1.1 over its Unix socket, one request per connection, and
-/// starting it when it isn't running.
+/// Starting the daemon when it isn't running. Talking to it is in packages/client.
 namespace pulo
 
-const REPLY_MAX: u64 = 4_194_304
-const REPLY_NS: u64 = 30_000_000_000
 const DAEMON_START_NS: u64 = 10_000_000_000
-/// macOS cuts off a socket address at this length.
-const SOCKET_PATH_MAX: u64 = 103
 
-/// What ends a workspace command early: the exit code, what to tell the person, and the daemon's
-/// own error for `--json`.
-struct Trouble { code: u8, why: str, body: str = "" }
-
-/// Nothing is listening on the socket, or it stopped before it had answered.
-struct Unreachable { why: str }
-
-struct Reply { status: u64, body: str }
-
-@derive(std.Json) struct Problem { code: str, message: str, hint: str = "" }
-@derive(std.Json) struct Refusal { error: Problem }
-@derive(std.Json) struct DaemonStatus { version: str, pid: i64 }
-@derive(std.Json) struct Project { id: i64, name: str, root: str, trusted: bool, commands: Vec<str> }
-@derive(std.Json) struct Opened { project: Project, workspace: str }
-@derive(std.Json) struct ServiceInfo { name: str, status: str, address: str }
-@derive(std.Json) struct AppInfo { name: str, status: str, url: str, port: i64 }
-@derive(std.Json) struct Program { id: i64, command: str, pid: i64, port: i64, status: str }
-@derive(std.Json) struct Step { name: str, status: str, detail: str = "", ms: i64 = 0 }
-@derive(std.Json) struct Operation { id: i64, workspace: i64 = 0, kind: str, status: str, steps: Vec<Step>, error: Option<Problem>, notes: Vec<str> }
-@derive(std.Json) struct Workspace {
-    id: i64
-    name: str
-    status: str
-    branch: str
-    path: str
-    changes: i64
-    kept: bool = false
-    by_agent: bool = false
-    agents: i64 = 0
-    services: Vec<ServiceInfo>
-    apps: Vec<AppInfo>
-    programs: Vec<Program>
-    operation: Option<Operation> = .None
-    error: str
-}
-@derive(std.Json) struct WorkspaceList { workspaces: Vec<Workspace> }
-@derive(std.Json) struct EnvList { env: Vec<str> }
-@derive(std.Json) struct LogLines { lines: Vec<str>, path: str }
-@derive(std.Json) struct PortInfo { port: i64, address: str, pid: i64, program: str, workspace: str, project: str, managed: bool = false }
-@derive(std.Json) struct PortList { ports: Vec<PortInfo> }
-
-fn trouble(why: str) -> Trouble { Trouble { code: 1, why: why.clone() } }
-
-/// The exit code for one of the daemon's error codes.
-fn exit_code(code: str) -> u8 {
-    if code == "uncommitted_changes" { 4 }
-    else if code == "dependency_missing" { 3 }
-    else if code == "invalid_name" || code == "invalid_request" { 2 }
-    else { 1 }
-}
-
-fn explain(p: Problem) -> str {
-    if p.hint == "" { p.message.clone() } else { "${p.message}\n${p.hint}" }
-}
-
-/// Where Pulo keeps things. Absolute, because the daemon is started somewhere else.
-fn pulo_home() -> str needs { std.sys.Env, std.sys.FsSys } fails { Trouble, std.sys.IoError } {
-    let path = if std.sys.Env.var("PULO_HOME") is .Some(h) && h != "" { h.clone() } else {
-        let .Some(h) = std.sys.Env.var("HOME") else { fail Trouble { code: 3, why: "HOME isn't set. Set it, or set PULO_HOME to a folder for Pulo." } }
-        "$h/.pulo"
-    }
-    if path.starts_with("/") { path } else { "${std.sys.cwd()?}/$path" }
-}
-
-fn socket_path(home: str) -> str fails { Trouble } {
-    let path = "$home/pulo.sock"
-    if path.len() > SOCKET_PATH_MAX { fail trouble("$path is too long for macOS. Set PULO_HOME to a shorter folder.") }
-    path
-}
-
-fn own_program() -> str needs { boxes.Sys } fails { Trouble } {
-    boxes.self_path() catch { boxes.Failed { code, why } => { fail Trouble { code: code, why: why.clone() } } }
-}
-
-/// The body of a chunked response, or nothing when the last chunk is missing.
-fn dechunk(body: [u8]) -> Option<str> {
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while true {
-        let end = std.bytes.find(body, at, body.len(), b"\r\n")
-        if end == body.len() { return .None }
-        let line = std.text.from_utf8_slice(body[at..end]) catch { std.Malformed { .. } => { return .None } }
-        let size = std.num.parse_u64_radix(line.split(";")[0].trim(), 16) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
-        if size == 0 { break }
-        let start = end + 2
-        if size > body.len() - start || body.len() - start - size < 2 { return .None }
-        out.push_bytes(body[start..start + size])
-        at = start + size + 2
-    }
-    .Some(std.text.from_utf8_slice(out.view_of()) ?? "")
-}
-
-/// The response in `raw`, or nothing while more is to come. `eof`: the daemon has closed.
-fn parse_reply(raw: [u8], eof: bool) -> Option<Reply> {
-    let split = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
-    if split == raw.len() { return .None }
-    let head = std.text.from_utf8_slice(raw[0..split]) catch { std.Malformed { .. } => { return .None } }
-    let lines = head.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { return .None }
-    let status = std.num.parse_u64(first[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
-    let length: Option<u64> = .None
-    let chunked = false
-    for i in 1..lines.len() {
-        let line = std.text.ascii_lower_str(lines[i])
-        if line.starts_with("content-length:") {
-            length = .Some(std.num.parse_u64(line[15..line.len()].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } })
-        } else if line.starts_with("transfer-encoding:") && line.contains("chunked") {
-            chunked = true
-        }
-    }
-    let body = raw[split + 4..raw.len()]
-    if chunked {
-        let .Some(text) = dechunk(body) else { return .None }
-        return .Some(Reply { status: status, body: move text })
-    }
-    let take = body.len()
-    if length is .Some(n) {
-        if body.len() < n { return .None }
-        take = n
-    } else if !eof {
-        return .None
-    }
-    let text = std.text.from_utf8_slice(body[0..take]) catch { std.Malformed { .. } => { return .None } }
-    .Some(Reply { status: status, body: move text })
-}
-
-/// One request and its answer.
-fn exchange(socket: str, method: str, target: str, body: str) -> Reply needs { std.os.Libc } fails { Unreachable, Trouble } {
-    let fd = std.os.unix_connect(socket) catch { std.os.Errno { code } => { fail Unreachable { why: std.os.Errno { code: code }.message() } } }
-    defer std.os.close_quiet(move fd)
-    let request = "$method $target HTTP/1.1\r\nHost: pulo\r\nConnection: close\r\n"
-    if method == "POST" { request.push("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n") }
-    request.push("\r\n")
-    request.push(body)
-    std.os.send_all(fd, std.bytes.of_str(request)) catch { std.os.Errno { code } => { fail Unreachable { why: std.os.Errno { code: code }.message() } } }
-
-    let deadline = std.perf.now_ns() + REPLY_NS
-    let raw = std.bytes.Bytes.new()
-    let part: Vec<u8> = Vec.filled<u8>(65536, 0)
-    while true {
-        let now = std.perf.now_ns()
-        if now >= deadline { fail trouble("The daemon didn't answer in 30 seconds. Restart it with 'pulo daemon stop', then try again.") }
-        let ready = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, ((deadline - now) / 1_000_000 + 1).to_i32())
-        if ready <= 0 { continue }
-        let n = std.os.recv(fd, mut part) catch { std.os.Errno { code } => { fail Unreachable { why: std.os.Errno { code: code }.message() } } }
-        raw.push_bytes(part[0..n])
-        if raw.len() > REPLY_MAX { fail trouble("The daemon's answer is too large to read.") }
-        if parse_reply(raw.view_of(), n == 0) is .Some(reply) { return reply.clone() }
-        if n == 0 { break }
-    }
-    fail Unreachable { why: "it closed the connection before answering" }
-}
-
-/// The body of a successful answer; a refusal becomes the daemon's own message and hint.
-fn accept(move reply: Reply) -> str fails { Trouble } {
-    if reply.status >= 200 && reply.status < 300 { return reply.body.clone() }
-    let refusal = std.json.decode<Refusal>(reply.body) catch {
-        std.json.Bad { .. } => { fail trouble("The daemon answered with HTTP ${reply.status}. See daemon.log in Pulo's folder.") }
-    }
-    fail Trouble { code: exit_code(refusal.error.code), why: explain(refusal.error), body: reply.body.clone() }
-}
-
-/// A request to a daemon that is already known to be running.
-fn call(socket: str, method: str, target: str, body: str) -> str needs { std.os.Libc } fails { Trouble } {
-    let reply = exchange(socket, method, target, body) catch {
-        Unreachable { why } => { fail trouble("Lost the connection to the daemon: $why. Check with 'pulo ls' before trying again.") }
-        _ => ?
-    }
-    accept(move reply)?
-}
-
-fn decode<T: std.Json>(body: str) -> T fails { Trouble } {
-    std.json.decode<T>(body) catch {
-        std.json.Bad { .. } => { fail trouble("The daemon's answer wasn't understood. Restart it with 'pulo daemon stop', then try again.") }
-    }
-}
-
-/// Who is listening, or nothing.
-fn daemon_status(socket: str) -> Option<DaemonStatus> needs { std.os.Libc } {
-    let reply = exchange(socket, "GET", "/v1/status", "") catch { Unreachable { .. } | Trouble { .. } => { return .None } }
-    if reply.status != 200 { return .None }
-    let status = std.json.decode<DaemonStatus>(reply.body) catch { std.json.Bad { .. } => { return .None } }
-    .Some(move status)
+fn own_program() -> str needs { boxes.Sys } fails { client.Trouble } {
+    boxes.self_path() catch { boxes.Failed { code, why } => { fail client.Trouble { code: code, why: why.clone() } } }
 }
 
 fn log_end(path: str) -> str needs { std.sys.Fs } {
@@ -204,58 +17,38 @@ fn log_end(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// Starts `pulo daemon serve` in a session of its own and waits until it answers.
-fn start_daemon(home: str, socket: str) -> DaemonStatus
-    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError } {
+fn start_daemon(home: str, socket: str) -> client.DaemonStatus
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(home) ?? "/")?
-    std.os.mkdir(home, 448) catch { std.os.Errno { code } => { if code != std.os.EEXIST { fail trouble("Can't make $home: ${std.os.Errno { code: code }.message()}.") } } }
+    std.os.mkdir(home, 448) catch { std.os.Errno { code } => { if code != std.os.EEXIST { fail client.trouble("Can't make $home: ${std.os.Errno { code: code }.message()}.") } } }
     let log = "$home/daemon.log"
     let cmd = std.sys.command(own_program()?)
     cmd.args.push("daemon")
     cmd.args.push("serve")
     let out = std.sys.Stream.File { path: log.clone(), append: true }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
-        std.sys.IoError { .. } => { fail trouble("The daemon could not be started.") }
+        std.sys.IoError { .. } => { fail client.trouble("The daemon could not be started.") }
     }
     let until = std.perf.now_ns() + DAEMON_START_NS
-    let found: Option<DaemonStatus> = .None
+    let found: Option<client.DaemonStatus> = .None
     while found is .None && std.perf.now_ns() < until {
         // Another command may have started one first; then ours ends, and that one answers.
         let ended = (child.try_wait() ?? .None) is .Some(_)
         std.time.sleep(std.time.millis(20))
-        found = daemon_status(socket)
+        found = client.daemon_status(socket)
         if ended { break }
     }
     match move child.detach() {
         .Ok(_) => {}
         .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
     }
-    let .Some(status) = found else { fail trouble("The daemon didn't start. ${log_end(log)}") }
+    let .Some(status) = found else { fail client.trouble("The daemon didn't start. ${log_end(log)}") }
     status.clone()
 }
 
 /// The socket of a running daemon, starting one if there is none.
-fn reach_daemon(home: str) -> str needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError } {
-    let socket = socket_path(home)?
-    if daemon_status(socket) is .None { let _ = start_daemon(home, socket)? }
+fn reach_daemon(home: str) -> str needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let socket = client.socket_path(home)?
+    if client.daemon_status(socket) is .None { let _ = start_daemon(home, socket)? }
     socket
-}
-
-test "a reply is read whole, however it is framed" {
-    let plain = std.bytes.of_str("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}")
-    assert parse_reply(plain.view_of(), false) is .Some(r) && r.status == 202 && r.body == "{}"
-    assert parse_reply(plain.view_of()[0..plain.len() - 1], false) is .None
-    let chunks = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
-    assert parse_reply(chunks.view_of(), false) is .Some(r) && r.body == "{}"
-    let until_close = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhi")
-    assert parse_reply(until_close.view_of(), false) is .None
-    assert parse_reply(until_close.view_of(), true) is .Some(r) && r.body == "hi"
-}
-
-test "answers may hold more than we read, and nothing for an error" {
-    let op = std.json.decode<Operation>(r#"{"id":1,"workspace":2,"kind":"stop","status":"done","steps":[],"error":null,"notes":[]}"#)?
-    assert op.error is .None && op.status == "done"
-}
-
-test "refusals carry the exit code" {
-    assert exit_code("uncommitted_changes") == 4 && exit_code("dependency_missing") == 3 && exit_code("invalid_name") == 2 && exit_code("not_found") == 1
 }

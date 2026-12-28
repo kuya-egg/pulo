@@ -1,0 +1,133 @@
+/// The Pulo app: one loop that shows what the daemon says and passes on what the person does.
+///
+/// Pulo                        the window
+/// Pulo --drive                the same window, worked by commands on stdin (tests/app.py)
+/// Pulo --text [ROW] [--logs]  the screen as text, without a window
+namespace pulo_mac
+
+/// How long to wait for something to happen: with answers on the way, without, and unseen.
+const WAIT_BUSY_MS: u64 = 15
+const WAIT_MS: u64 = 100
+const WAIT_HIDDEN_MS: u64 = 1000
+
+priv extern service Posix {
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+}
+
+/// Whether the program that starts the daemon is still at it. Once it has ended, this lets go of it.
+fn still_starting(mut starter: i32) -> bool needs { Posix } {
+    if starter == 0 { return false }
+    let status: Vec<i32> = [0]
+    if Posix.waitpid(starter, mut status, 1) == 0 { return true }
+    starter = 0
+    false
+}
+
+/// Starts the daemon, without waiting for it: the model asks until it answers. Returns the process.
+///
+/// Through the person's own shell, because an app opened from the Finder is given almost no PATH,
+/// and what the daemon starts (npm, a language's own tools) must be found as it is in Terminal.
+fn start_daemon() -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let own = std.os.self_path() catch { std.os.Errno { .. } => { return 0 } }
+    let program = "${std.path.parent(std.path.parent(own) ?? "/") ?? "/"}/Resources/pulo"
+    if std.sys.Env.var("PULO_BIN") is .Some(p) { program = p.clone() }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+    if !(std.sys.Fs.exists(shell) ?? false) { shell = "/bin/zsh" }
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-l", "-i", "-c", "exec ${std.os.shell_quote(program)} daemon start"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .MergeStdout, detached: true, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("the daemon could not be started"); return 0 }
+    }
+    let pid = child.pid().to_i32()
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: kept, .. } = e; kept.abort() }
+    }
+    pid
+}
+
+/// Carries out what the model wants. Requests are only begun here.
+fn act(mut ui: Ui, socket: str, move todo: Vec<Do>, mut sent: Vec<u64>, mut requests: Vec<client.Request>, mut starter: i32)
+    needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for x in move todo {
+        match move x {
+            .Send { id, method, target, body } => {
+                sent.push(id)
+                requests.push_linear(client.Request.begin(socket, method, target, body))
+            }
+            .StartDaemon => { if !still_starting(mut starter) { starter = start_daemon() } }
+            .OpenUrl { url } => { let _ = ui.app.open_url(url) }
+            .Copy { text } => ui.app.set_clipboard(text)
+            .RevealFolder { path } => { let _ = ui.app.reveal(path) }
+            .Alert { title, text } => ui.pending.push(Pending { title: title, text: text })
+            .Confirm { title, text, button, then } => ui.pending.push(Pending { title: title, text: text, button: button, then: .Some(move then) })
+        }
+    }
+}
+
+fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, client.Trouble } {
+    let socket = client.socket_path(client.pulo_home()?)?
+    let ui = build(driven)
+    let m = new()
+    let sent: Vec<u64> = []
+    let requests = Vec.new_linear<client.Request>()
+    defer requests.drain_with { move r => client.Request.cancel(move r) }
+    let starter: i32 = 0
+    let driver = Driver { on: driven, heard: "" }
+    ui.window.show()
+    if !driven { ui.app.activate() }
+    while true {
+        let _ = still_starting(mut starter)
+        // Nobody is looking at a closed window, so nothing is asked for it.
+        let seen = ui.window.visible() || !requests.is_empty_linear()
+        if seen { act(mut ui, socket, tick(mut m, std.perf.now_ns()), mut sent, mut requests, mut starter) }
+        let changed = false
+        let i: u64 = 0
+        while i < requests.len_linear() {
+            let outcome = requests[i].advance()
+            if outcome is .None { i += 1; continue }
+            let (status, body) = match outcome {
+                .Some(.Answered { status, body }) => (status, body.clone())
+                .Some(.Unreachable { why }) => (0u64, why.clone())
+                .Some(.TooLarge) => (0u64, "its answer is too large to read")
+                _ => (0u64, "it took more than 30 seconds")
+            }
+            let id = sent[i]
+            // The two lists stay in step.
+            let _ = try sent.swap_remove(i)
+            requests.swap(i, requests.len_linear() - 1)
+            match move try requests.pop_linear() {
+                .Ok(r) => client.Request.cancel(move r)
+                .Err(_) => {}
+            }
+            act(mut ui, socket, answered(mut m, id, status, body, std.perf.now_ns()), mut sent, mut requests, mut starter)
+            changed = true
+        }
+        if changed { render(mut ui, screen(m, std.perf.now_ns())) }
+        next_sheet(mut ui)
+        if driven && !drive(mut driver, ui)? { break }
+
+        let wait = if !requests.is_empty_linear() || driven { WAIT_BUSY_MS } else if seen { WAIT_MS } else { WAIT_HIDDEN_MS }
+        let .Some(e) = ui.app.next_event(wait) else { continue }
+        if e is .Quit { break }
+        if e is .Reopen { ui.window.show() }
+        if meant(mut ui, e) is .Some(a) { act(mut ui, socket, asked(mut m, a, std.perf.now_ns()), mut sent, mut requests, mut starter) }
+        render(mut ui, screen(m, std.perf.now_ns()))
+    }
+    if driven { ui.app.drop_private_clipboard() }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Posix, appkit.Live } {
+        let args = std.os.args()
+        std.sys.Process.ignore_sigpipe()
+        let text = args.contains("--text")
+        try {
+            if text { run_text(args)? } else { run(args.contains("--drive"))? }
+        } catch {
+            client.Trouble { why, .. } => { std.sys.Stdio.eprintln("error: $why"); 1 }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

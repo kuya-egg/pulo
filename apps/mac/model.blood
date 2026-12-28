@@ -1,0 +1,1119 @@
+/// What the app knows and what it does next. No AppKit and no effects: the view sends what the
+/// person did and what the daemon answered, and reads back the screen and what to do.
+namespace pulo_mac
+
+const POLL_NS: u64 = 1_000_000_000
+const BUSY_POLL_NS: u64 = 250_000_000
+const LOG_POLL_NS: u64 = 1_000_000_000
+const PORTS_POLL_NS: u64 = 2_000_000_000
+const DISK_POLL_NS: u64 = 30_000_000_000
+/// How long a daemon may take to answer after being started before we say it can't be reached,
+/// and how long between attempts to start it.
+const DAEMON_NS: u64 = 10_000_000_000
+const LOG_LINES: u64 = 200
+
+// What the screen is made of.
+
+/// What the right side shows.
+@derive(Copy, Eq) pub enum Page { Workspace { id: i64 }, Project { id: i64 }, Mac, Nothing }
+/// The daemon.
+@derive(Eq) pub enum Link { Starting, Up, Down { why: str } }
+/// One sidebar line; `symbol` is an SF Symbol name.
+@derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool }
+/// An app, service or program. `id` is a program's number, 0 for the others.
+@derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0 }
+@derive(Eq) pub struct StepLine { pub symbol: str, pub name: str, pub took: str, pub detail: str }
+/// What works right now. `trust` is on a project's page only.
+@derive(Copy, Eq) pub struct Can {
+    pub create: bool = false
+    pub open: bool = false
+    pub copy_path: bool = false
+    pub copy_url: bool = false
+    pub start: bool = false
+    pub stop: bool = false
+    pub restart: bool = false
+    pub reset: bool = false
+    pub reset_code: bool = false
+    pub remove: bool = false
+    pub trust: bool = false
+    pub logs: bool = false
+    pub stop_program: bool = false
+}
+/// Everything the window shows.
+@derive(Eq) pub struct Screen {
+    pub link: Link
+    pub rows: Vec<Row>
+    /// Index into `rows`, -1 for none.
+    pub selected: i64
+    pub title: str
+    pub subtitle: str
+    /// Empty states and errors in full sentences; "" when there is none.
+    pub message: str
+    pub message_hint: str
+    pub facts: Vec<(str, str)>
+    pub apps: Vec<Item>
+    pub services: Vec<Item>
+    pub programs: Vec<Item>
+    pub steps: Vec<StepLine>
+    pub steps_title: str
+    /// On the Mac page: port, program, pid, project, workspace, address.
+    pub ports: Vec<Vec<str>>
+    pub logs: Vec<str>
+    pub log_name: str
+    pub log_text: str
+    pub logs_shown: bool
+    pub can: Can
+}
+/// What the person did.
+pub enum Ask {
+    Pick { row: i64 }
+    ShowLogs { shown: bool }
+    PickLog { name: str }
+    /// `app` "" opens the main one.
+    Open { app: str }
+    CopyPath
+    /// `name` is a service, or "" for all of them.
+    CopyUrl { name: str }
+    Reveal
+    Create { project: i64, name: str, from: str }
+    /// The answer to the question about a branch that already exists.
+    CreateOnBranch { project: i64, name: str, from: str }
+    Start
+    Stop
+    /// `id` is the workspace it was asked for, which may not be the selected one any more.
+    Restart { id: i64, name: str }
+    /// With `code`, comes back as a question first.
+    Reset { code: bool }
+    /// The answer to that question.
+    ResetCode { id: i64 }
+    /// Comes back as a question saying what would be lost.
+    Remove
+    /// The answer to that question, with what it said would be lost.
+    Destroy { id: i64, lost: Vec<str> }
+    AddProject { dir: str }
+    Trust { project: i64 }
+    StopProgram { id: i64 }
+    Retry
+}
+/// What must happen now.
+pub enum Do {
+    /// To the daemon; the answer comes back with `answered`.
+    Send { id: u64, method: str, target: str, body: str }
+    StartDaemon
+    OpenUrl { url: str }
+    Copy { text: str }
+    RevealFolder { path: str }
+    Alert { title: str, text: str }
+    /// A question with `button` and Cancel; on `button`, pass `then` to `asked`.
+    Confirm { title: str, text: str, button: str, then: Ask }
+}
+
+// State.
+
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes }
+
+struct Flight {
+    id: u64
+    call: Call
+    method: str
+    target: str
+    body: str
+    /// The workspace and project it is about, 0 for none.
+    ws: i64 = 0
+    project: i64 = 0
+    /// A log, app, service or workspace name, as the call needs.
+    name: str = ""
+    from: str = ""
+    /// `picks` when it was sent: a later pick wins over what the answer would select.
+    picks: u64 = 0
+    /// What the question about removing listed, when this looks again after the answer.
+    listed: Option<Vec<str>> = .None
+    /// An overview asked for before something changed, so not to be believed.
+    stale: bool = false
+}
+
+pub struct Model {
+    link: Link = .Starting
+    /// The first failure since the daemon was last up.
+    failing_since: Option<u64> = .None
+    /// When we last asked for the daemon to be started.
+    started_ns: Option<u64> = .None
+    projects: Vec<client.Project> = []
+    workspaces: Vec<client.Workspace> = []
+    loaded: bool = false
+    selected: Page = .Nothing
+    /// A workspace to select once the overview has it.
+    want: i64 = 0
+    picks: u64 = 0
+    flights: Vec<Flight> = []
+    last_id: u64 = 0
+    asked_overview: Option<u64> = .None
+    asked_logs: Option<u64> = .None
+    asked_ports: Option<u64> = .None
+    asked_disk: Option<u64> = .None
+    logs_shown: bool = false
+    log_name: str = ""
+    /// Whose text `log_text` is.
+    log_of: i64 = 0
+    log_from: str = ""
+    log_text: str = ""
+    ports: Vec<client.PortInfo> = []
+    ports_known: bool = false
+    disk: Option<client.Disk> = .None
+    /// Removals we started, as (workspace, operation), to tell their notes.
+    removing: Vec<(i64, i64)> = []
+}
+
+pub fn new() -> Model { Model {} }
+
+// Looking things up.
+
+fn ws_at(m: Model, id: i64) -> Option<u64> { m.workspaces.find_index { w => w.id == id } }
+fn project_at(m: Model, id: i64) -> Option<u64> { m.projects.find_index { p => p.id == id } }
+
+/// The selected workspace's place in `m.workspaces`.
+fn current(m: Model) -> Option<u64> {
+    if m.selected is .Workspace { id } { ws_at(m, id) } else { .None }
+}
+
+fn running_status(kind: str) -> str {
+    match kind {
+        "create" => "creating"
+        "start" => "starting"
+        "stop" => "stopping"
+        "reset" => "resetting"
+        "restart" => "restarting"
+        _ => "destroying"
+    }
+}
+
+fn changing_status(status: str) -> bool {
+    status == "creating" || status == "starting" || status == "stopping" || status == "resetting" || status == "restarting" || status == "destroying"
+}
+
+fn changes_workspace(call: Call) -> bool {
+    match call {
+        .Start => true
+        .Stop => true
+        .Restart => true
+        .Reset => true
+        .Destroy => true
+        .StopProgram => true
+        _ => false
+    }
+}
+
+/// Whether an operation runs on `w`, or one has been asked for.
+fn busy(m: Model, w: client.Workspace) -> bool {
+    if changing_status(w.status) { return true }
+    if w.operation is .Some(op) && op.status == "running" { return true }
+    (m.flights.any { f => f.ws == w.id && changes_workspace(f.call) })
+}
+
+fn trusted(m: Model, project: i64) -> bool {
+    if project_at(m, project) is .Some(i) { m.projects[i].trusted } else { false }
+}
+
+/// A log name goes into the address of a request, so only these characters.
+fn plain_name(s: str) -> bool {
+    s != "" && !s.starts_with(".") && std.bytes.of_str(s).all { b => std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 46 }
+}
+
+fn has_command(m: Model, project: i64, what: str) -> bool {
+    if project_at(m, project) is .Some(i) { (m.projects[i].commands.any { c => c.starts_with(what) }) } else { false }
+}
+
+/// The logs a workspace may have.
+fn log_names(m: Model, w: client.Workspace) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in w.apps { out.push(a.name.clone()) }
+    for s in w.services { out.push(s.name.clone()) }
+    for p in w.programs { out.push("run-${p.id}") }
+    for step in ["setup", "seed"] { if has_command(m, w.project, "$step:") { out.push(step.clone()) } }
+    out.retain { n => plain_name(n) }
+    out
+}
+
+/// The log to read: the one picked, or the one that most likely says what is wrong.
+fn log_choice(m: Model, w: client.Workspace) -> str {
+    let names = log_names(m, w)
+    if names.contains(m.log_name) { return m.log_name.clone() }
+    if w.operation is .Some(op) && op.status == "failed" {
+        for s in op.steps { if s.status == "failed" && names.contains(s.name) { return s.name.clone() } }
+    }
+    for a in w.apps { if a.status != "ready" && names.contains(a.name) { return a.name.clone() } }
+    for s in w.services { if s.status != "ready" && names.contains(s.name) { return s.name.clone() } }
+    if names.is_empty() { "" } else { names[0].clone() }
+}
+
+fn what_can(m: Model) -> Can {
+    let up = m.link is .Up
+    match m.selected {
+        .Project { id } => {
+            if project_at(m, id) is .None { return Can {} }
+            let asking = (m.flights.any { f => f.project == id && f.call is .Trust })
+            Can { create: up && trusted(m, id) && !creating(m, id), trust: up && !trusted(m, id) && !asking }
+        }
+        .Workspace { id } => {
+            let .Some(i) = ws_at(m, id) else { return Can {} }
+            let w = m.workspaces[i].clone()
+            let idle = up && !busy(m, w)
+            let ok = idle && trusted(m, w.project)
+            let running = w.status == "ready" || w.status == "degraded"
+            Can {
+                create: up && trusted(m, w.project) && !creating(m, w.project)
+                open: (w.apps.any { a => a.status == "ready" || a.status == "unhealthy" })
+                copy_path: w.path != "" && w.status != "creating" && w.status != "destroying"
+                copy_url: up && running && (w.services.any { s => s.address != "" })
+                start: ok && (w.status == "stopped" || w.status == "failed")
+                stop: idle && running
+                restart: ok && running && (!w.apps.is_empty() || !w.services.is_empty())
+                reset: ok && (running || w.status == "stopped")
+                reset_code: ok && (running || w.status == "stopped")
+                remove: idle
+                logs: !log_names(m, w).is_empty()
+                stop_program: idle && (w.programs.any { p => p.status == "running" })
+            }
+        }
+        _ => Can {}
+    }
+}
+
+fn creating(m: Model, project: i64) -> bool { (m.flights.any { f => f.project == project && f.call is .Create }) }
+
+// Sending.
+
+/// Queues a request, unless the same one is on the way.
+fn send(mut m: Model, mut out: Vec<Do>, move f: Flight) -> bool {
+    if (m.flights.any { g => g.method == f.method && g.target == f.target && g.body == f.body }) { return false }
+    m.last_id += 1
+    f.id = m.last_id
+    f.picks = m.picks
+    out.push(.Send { id: f.id, method: f.method.clone(), target: f.target.clone(), body: f.body.clone() })
+    m.flights.push(move f)
+    true
+}
+
+fn get(call: Call, move target: str) -> Flight { Flight { id: 0, call: call, method: "GET", target: target, body: "" } }
+fn post(call: Call, move target: str, move body: str) -> Flight { Flight { id: 0, call: call, method: "POST", target: target, body: body } }
+
+fn due(last: Option<u64>, every: u64, now_ns: u64) -> bool {
+    if last is .Some(t) { now_ns >= t + every } else { true }
+}
+
+fn overview_every(m: Model) -> u64 {
+    if m.link is .Starting || (m.workspaces.any { w => changing_status(w.status) }) { BUSY_POLL_NS } else { POLL_NS }
+}
+
+/// Asks for what is due.
+pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
+    let out: Vec<Do> = []
+    if due(m.asked_overview, overview_every(m), now_ns) && send(mut m, mut out, get(.Overview, "/v1/overview")) {
+        m.asked_overview = .Some(now_ns)
+    }
+    if !(m.link is .Up) { return out }
+    if m.selected is .Mac {
+        if due(m.asked_ports, PORTS_POLL_NS, now_ns) && send(mut m, mut out, get(.Ports, "/v1/ports")) { m.asked_ports = .Some(now_ns) }
+        if due(m.asked_disk, DISK_POLL_NS, now_ns) && send(mut m, mut out, get(.Disk, "/v1/disk")) { m.asked_disk = .Some(now_ns) }
+    }
+    if m.logs_shown && current(m) is .Some(i) {
+        let w = m.workspaces[i].clone()
+        let name = log_choice(m, w)
+        if name != "" && due(m.asked_logs, LOG_POLL_NS, now_ns) {
+            m.log_name = name.clone()
+            let f = get(.Logs, "/v1/workspaces/${w.id}/logs/$name?lines=$LOG_LINES")
+            f.ws = w.id
+            f.name = move name
+            if send(mut m, mut out, move f) { m.asked_logs = .Some(now_ns) }
+        }
+    }
+    out
+}
+
+// What the person did.
+
+/// Shows another page; what belonged to the last one is asked for afresh.
+fn show(mut m: Model, page: Page) {
+    if m.selected == page { return }
+    m.selected = page
+    m.asked_logs = .None
+    m.asked_ports = .None
+    m.asked_disk = .None
+    m.log_name = ""
+}
+
+/// A request about the selected workspace.
+fn about(w: client.Workspace, move f: Flight) -> Flight {
+    f.ws = w.id
+    f.project = w.project
+    f.name = w.name.clone()
+    f
+}
+
+fn action(w: client.Workspace, call: Call, what: str, move body: str) -> Flight {
+    about(w, post(call, "/v1/workspaces/${w.id}/$what", body))
+}
+
+fn create(mut m: Model, mut out: Vec<Do>, project: i64, name: str, from: str, reuse: bool) {
+    if !(m.link is .Up) || !trusted(m, project) {
+        let why = if m.link is .Up { "The project's commands haven't been approved." } else { "Pulo's daemon can't be reached. Try again once it answers." }
+        alert(mut out, "Couldn't create ${client.clean(name, false)}", why)
+        return
+    }
+    let body = std.json.encode(client.NewOrder { name: name.clone(), from: from.clone(), reuse_branch: reuse })
+    let f = post(.Create, "/v1/projects/$project/workspaces", move body)
+    f.project = project
+    f.name = name.clone()
+    f.from = from.clone()
+    let _ = send(mut m, mut out, move f)
+}
+
+fn destroy(mut m: Model, mut out: Vec<Do>, w: client.Workspace, force: bool) {
+    let _ = send(mut m, mut out, action(w, .Destroy, "destroy", std.json.encode(client.DestroyOrder { force: force })))
+}
+
+/// Something changed while a question was open. Saying yes to it must not do nothing silently.
+fn not_now(mut out: Vec<Do>, verb: str, w: client.Workspace) {
+    alert(mut out, "Couldn't $verb ${client.clean(w.name, false)}", "It is busy, or Pulo's daemon can't be reached. Try again in a moment.")
+}
+
+pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
+    let out: Vec<Do> = []
+    let can = what_can(m)
+    match a {
+        .Pick { row } => {
+            let list = rows(m)
+            if row >= 0 && row.to_u64() < list.len() {
+                m.picks += 1
+                m.want = 0
+                show(mut m, list[row.to_u64()].page)
+            }
+        }
+        .ShowLogs { shown } => {
+            m.logs_shown = shown
+            m.asked_logs = .None
+        }
+        .PickLog { name } => {
+            m.log_name = name.clone()
+            m.asked_logs = .None
+        }
+        .Open { app } => {
+            if can.open && current(m) is .Some(i) {
+                let url = app_url(m.workspaces[i].clone(), app)
+                if url.starts_with("http://") || url.starts_with("https://") { out.push(.OpenUrl { url: move url }) }
+            }
+        }
+        .CopyPath => { if can.copy_path && current(m) is .Some(i) { out.push(.Copy { text: m.workspaces[i].path.clone() }) } }
+        .Reveal => { if can.copy_path && current(m) is .Some(i) { out.push(.RevealFolder { path: m.workspaces[i].path.clone() }) } }
+        .CopyUrl { name } => {
+            if can.copy_url && current(m) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                let f = about(w, get(.Env, "/v1/workspaces/${w.id}/env"))
+                f.name = name.clone()
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        .Create { project, name, from } => create(mut m, mut out, project, name, from, false)
+        .CreateOnBranch { project, name, from } => create(mut m, mut out, project, name, from, true)
+        .Start => { if can.start && current(m) is .Some(i) { let _ = send(mut m, mut out, action(m.workspaces[i].clone(), .Start, "start", "{}")) } }
+        .Stop => { if can.stop && current(m) is .Some(i) { let _ = send(mut m, mut out, action(m.workspaces[i].clone(), .Stop, "stop", "{}")) } }
+        .Restart { id, name } => {
+            if ws_at(m, id) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if m.link is .Up && !busy(m, w) && trusted(m, w.project) {
+                    let _ = send(mut m, mut out, action(w, .Restart, "restart", std.json.encode(client.RestartOrder { name: name.clone() })))
+                } else {
+                    not_now(mut out, "restart in", w)
+                }
+            }
+        }
+        .Reset { code } => {
+            if can.reset && current(m) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if code {
+                    let called = client.clean(w.name, false)
+                    out.push(.Confirm {
+                        title: "Reset the data and code of $called?"
+                        text: "The databases go back to their starting data and the code to how it started. Your changes are first saved under refs/pulo/backup/$called/."
+                        button: "Reset"
+                        then: .ResetCode { id: w.id }
+                    })
+                } else {
+                    let _ = send(mut m, mut out, action(w, .Reset, "reset", std.json.encode(client.ResetOrder { code: false })))
+                }
+            }
+        }
+        .ResetCode { id } => {
+            if ws_at(m, id) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if m.link is .Up && !busy(m, w) && trusted(m, w.project) {
+                    let _ = send(mut m, mut out, action(w, .Reset, "reset", std.json.encode(client.ResetOrder { code: true })))
+                } else {
+                    not_now(mut out, "reset", w)
+                }
+            }
+        }
+        .Remove => {
+            if can.remove && current(m) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                let _ = send(mut m, mut out, about(w, get(.Changes, "/v1/workspaces/${w.id}/changes")))
+            }
+        }
+        .Destroy { id, lost } => {
+            if ws_at(m, id) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if m.link is .Up && !busy(m, w) {
+                    if lost.is_empty() { destroy(mut m, mut out, w, false) }
+                    else {
+                        // An agent may have written more while the question was open.
+                        let f = about(w, get(.Changes, "/v1/workspaces/${w.id}/changes"))
+                        f.listed = .Some(lost.clone())
+                        let _ = send(mut m, mut out, move f)
+                    }
+                } else {
+                    not_now(mut out, "remove", w)
+                }
+            }
+        }
+        .AddProject { dir } => {
+            if m.link is .Up {
+                let _ = send(mut m, mut out, post(.AddProject, "/v1/projects/open", std.json.encode(client.OpenOrder { dir: dir.clone() })))
+            } else {
+                alert(mut out, "Couldn't add the project", "Pulo's daemon can't be reached. Try again once it answers.")
+            }
+        }
+        .Trust { project } => {
+            if m.link is .Up && project_at(m, project) is .Some(i) && !m.projects[i].trusted {
+                // Exactly what was on screen: the daemon refuses if the file has changed since.
+                let body = std.json.encode(client.TrustOrder { commands: m.projects[i].commands.clone() })
+                let f = post(.Trust, "/v1/projects/$project/trust", move body)
+                f.project = project
+                f.name = m.projects[i].name.clone()
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        .StopProgram { id } => {
+            if can.stop_program && current(m) is .Some(i) {
+                let _ = send(mut m, mut out, action(m.workspaces[i].clone(), .StopProgram, "programs/$id/stop", ""))
+            }
+        }
+        .Retry => {
+            m.link = .Starting
+            m.failing_since = .None
+            m.started_ns = .Some(now_ns)
+            m.asked_overview = .None
+            out.push(.StartDaemon)
+            for x in move tick(mut m, now_ns) { out.push(x) }
+        }
+    }
+    out
+}
+
+/// The named app's address, or that of `web`, or else of the last one.
+fn app_url(w: client.Workspace, name: str) -> str {
+    let wanted = if name == "" { "web" } else { name.clone() }
+    for a in w.apps { if a.name == wanted { return client.clean(a.url, false) } }
+    if name != "" || w.apps.is_empty() { "" } else { client.clean(w.apps[w.apps.len() - 1].url, false) }
+}
+
+// What the daemon answered.
+
+fn alert(mut out: Vec<Do>, move title: str, text: str) {
+    out.push(.Alert { title: title, text: client.clean(text, true) })
+}
+
+/// What was being done, for a title: "start agent-1".
+fn doing(f: Flight) -> str {
+    let name = client.clean(f.name, false)
+    match f.call {
+        .Create => "create $name"
+        .Start => "start $name"
+        .Stop => "stop $name"
+        .Restart => "restart in $name"
+        .Reset => "reset $name"
+        .Destroy => "remove $name"
+        .StopProgram => "stop the program in $name"
+        .Trust => "approve the commands of $name"
+        .AddProject => "add the project"
+        .Changes => "remove $name"
+        .Env => "copy the connection string"
+        _ => "do that"
+    }
+}
+
+fn refusal(body: str) -> Option<client.Problem> {
+    match try std.json.decode<client.Refusal>(body) {
+        .Ok(r) => .Some(r.error.clone())
+        .Err(_) => .None
+    }
+}
+
+fn refused(mut out: Vec<Do>, f: Flight, status: u64, body: str) {
+    let title = "Couldn't ${doing(f)}"
+    match refusal(body) {
+        .Some(p) => {
+            if f.call is .Create && p.code == "branch_exists" {
+                out.push(.Confirm {
+                    title: "Use the existing branch?"
+                    text: client.clean("${p.message}\nThe new workspace can continue on it.", true)
+                    button: "Use Branch"
+                    then: .CreateOnBranch { project: f.project, name: f.name.clone(), from: f.from.clone() }
+                })
+                return
+            }
+            let hint = app_words(p.hint)
+            alert(mut out, move title, if hint == "" { p.message.clone() } else { "${p.message}\n$hint" })
+        }
+        .None => alert(mut out, move title, "The daemon answered with HTTP $status. See daemon.log in Pulo's folder.")
+    }
+}
+
+/// The daemon did not answer, or not with 200, when asked for the overview.
+/// `there`: something did answer, so starting another daemon would do nothing.
+fn lost(mut m: Model, mut out: Vec<Do>, why: str, there: bool, now_ns: u64) {
+    let said = if why == "" { "It didn't answer" } else { client.clean(why, true) }
+    let since = m.failing_since ?? now_ns
+    m.failing_since = .Some(since)
+    let was_up = m.link is .Up
+    if !(m.link is .Starting) || now_ns >= since + DAEMON_NS { m.link = .Down { why: move said } }
+    if !there && (due(m.started_ns, DAEMON_NS, now_ns) || was_up) {
+        m.started_ns = .Some(now_ns)
+        out.push(.StartDaemon)
+    }
+}
+
+/// The answer to a `Send`. Status 0: the daemon could not be reached, and `body` says why.
+pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> Vec<Do> {
+    let out: Vec<Do> = []
+    let .Some(at) = m.flights.find_index { f => f.id == id } else { return out }
+    let f = std.Vec.remove(mut m.flights, at) catch { std.NotFound { .. } => { return out } }
+    let ok = status >= 200 && status < 300
+    match f.call {
+        .Overview => {
+            if f.stale { return out }
+            if !ok {
+                let why = if status == 0 { body.clone() } else {
+                    "The running daemon doesn't understand the app; it may be an older Pulo. Run 'pulo daemon stop' in Terminal, then press Retry"
+                }
+                lost(mut m, mut out, why, status != 0, now_ns)
+                return out
+            }
+            match try std.json.decode<client.Overview>(body) {
+                .Ok(seen) => apply(mut m, mut out, seen.projects.clone(), seen.workspaces.clone())
+                .Err(_) => lost(mut m, mut out, "Its answer wasn't understood", true, now_ns)
+            }
+        }
+        // Reads for a page that is gone are dropped.
+        .Logs => {
+            if m.selected != (Page.Workspace { id: f.ws }) || !m.logs_shown || f.name != m.log_name { return out }
+            m.log_of = f.ws
+            m.log_from = f.name.clone()
+            m.log_text = ""
+            if ok && (try std.json.decode<client.LogLines>(body)) is .Ok(got) {
+                let lines: Vec<str> = []
+                for line in got.lines { lines.push(client.clean(line, false)) }
+                m.log_text = std.text.join(lines, "\n")
+            }
+        }
+        .Ports => {
+            if m.selected != .Mac || !ok { return out }
+            if (try std.json.decode<client.PortList>(body)) is .Ok(got) {
+                m.ports = got.ports.clone()
+                m.ports.sort_by_key { p => (p.project == "", p.project.clone(), p.workspace.clone(), p.port) }
+                m.ports_known = true
+            }
+        }
+        .Disk => {
+            if ok && (try std.json.decode<client.Disk>(body)) is .Ok(got) { m.disk = .Some(got.clone()) }
+        }
+        .Changes => {
+            // Answered already, a removal goes on wherever the person is looking by now.
+            if f.listed is .None && m.selected != (Page.Workspace { id: f.ws }) { return out }
+            if status == 0 { unreachable(mut out, f, body); return out }
+            let now = found_changes(status, body)
+            if f.listed is .Some(listed) && (now.all { x => listed.contains(x) }) {
+                if ws_at(m, f.ws) is .Some(i) { destroy(mut m, mut out, m.workspaces[i].clone(), true) }
+            } else { ask_remove(mut out, f, now, body) }
+        }
+        .Env => {
+            if m.selected != (Page.Workspace { id: f.ws }) { return out }
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else { copy_url(m, mut out, f, body) }
+        }
+        .Notes => {
+            if ok && (try std.json.decode<client.Operation>(body)) is .Ok(op) && !op.notes.is_empty() {
+                alert(mut out, "Removed ${client.clean(f.name, false)}", std.text.join(op.notes.clone(), "\n"))
+            }
+        }
+        _ => {
+            // Whatever the overview on its way says was true before this.
+            for i in 0..m.flights.len() { if m.flights[i].call is .Overview { m.flights[i].stale = true } }
+            m.asked_overview = .None
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else { done(mut m, f, body) }
+        }
+    }
+    out
+}
+
+fn unreachable(mut out: Vec<Do>, f: Flight, why: str) {
+    alert(mut out, "Couldn't ${doing(f)}", "Pulo's daemon didn't answer: $why.\nCheck whether it happened before trying again.")
+}
+
+/// What an accepted action says, so the screen changes before the next overview.
+fn done(mut m: Model, f: Flight, body: str) {
+    match f.call {
+        .Trust => { if project_at(m, f.project) is .Some(i) { m.projects[i].trusted = true } }
+        .AddProject => {
+            if (try std.json.decode<client.Opened>(body)) is .Ok(opened) {
+                let p = opened.project.clone()
+                let id = p.id
+                if project_at(m, id) is .Some(i) { m.projects[i] = move p } else { m.projects.push(move p) }
+                m.projects.sort_by_key { p => (p.name.clone(), p.id) }
+                if f.picks == m.picks { show(mut m, .Project { id: id }) }
+            }
+        }
+        .StopProgram => {
+            if (try std.json.decode<client.Program>(body)) is .Ok(program) && ws_at(m, f.ws) is .Some(i) {
+                for j in 0..m.workspaces[i].programs.len() {
+                    if m.workspaces[i].programs[j].id == program.id { m.workspaces[i].programs[j] = program.clone() }
+                }
+            }
+        }
+        _ => {
+            let .Ok(op) = try std.json.decode<client.Operation>(body) else { return }
+            if f.call is .Create && f.picks == m.picks { m.want = op.workspace }
+            if f.call is .Destroy { m.removing.push((op.workspace, op.id)) }
+            if ws_at(m, op.workspace) is .Some(i) {
+                if op.status == "running" { m.workspaces[i].status = running_status(op.kind) }
+                m.workspaces[i].operation = .Some(op.clone())
+            }
+        }
+    }
+}
+
+/// Stands in a list of changes for "it couldn't be told".
+const UNKNOWN: str = "?"
+
+/// What removing would lose, or `UNKNOWN`.
+fn found_changes(status: u64, body: str) -> Vec<str> {
+    if status == 200 && (try std.json.decode<ChangeList>(body)) is .Ok(found) { found.changes.clone() } else { [UNKNOWN.clone()] }
+}
+
+fn ask_remove(mut out: Vec<Do>, f: Flight, found: Vec<str>, body: str) {
+    let name = client.clean(f.name, false)
+    let kept = "Its data and folder are deleted. The branch is kept."
+    let text = kept.clone()
+    if found.contains(UNKNOWN) {
+        // The daemon refuses when it can't tell, so removing anyway has to be said.
+        let why = if refusal(body) is .Some(p) { client.clean(p.message, false) } else { "" }
+        text = "Pulo couldn't check for work that would be lost. $why\n\n$kept"
+    } else if !found.is_empty() {
+        let shown: Vec<str> = []
+        for x in found { if shown.len() < 10 { shown.push(client.visible(x)) } }
+        let more = if found.len() > shown.len() { "\nand ${found.len() - shown.len()} more" } else { "" }
+        let head = if f.listed is .Some(_) { "This changed while you were deciding. " } else { "" }
+        text = "${head}Work that would be lost:\n${std.text.join(shown, "\n")}$more\n\n$kept"
+    }
+    out.push(.Confirm { title: "Remove $name?", text: move text, button: "Remove", then: .Destroy { id: f.ws, lost: found.clone() } })
+}
+
+@derive(std.Json) struct ChangeList { changes: Vec<str> }
+
+/// Copies the settings that point at a service. They hold passwords: nothing else ever sees them.
+fn copy_url(m: Model, mut out: Vec<Do>, f: Flight, body: str) {
+    let .Some(i) = ws_at(m, f.ws) else { return }
+    let .Ok(got) = try std.json.decode<client.EnvList>(body) else {
+        alert(mut out, "Couldn't ${doing(f)}", "The daemon's answer wasn't understood.")
+        return
+    }
+    let found: Vec<str> = []
+    for line in got.env {
+        let .Ok(at) = try line.find("=") else { continue }
+        let value = line[at + 1..line.len()]
+        for s in m.workspaces[i].services {
+            if (f.name == "" || s.name == f.name) && s.address != "" && holds(value, s.address) {
+                found.push(line.clone())
+                break
+            }
+        }
+    }
+    if found.is_empty() {
+        alert(mut out, "Nothing to copy", "No setting in env of pulo.yaml holds the address of ${if f.name == "" { "a service" } else { f.name.clone() }}.")
+    } else {
+        // One is pasted where an address goes; several need their names to be told apart.
+        let one = found[0].clone()
+        let text = if found.len() == 1 { one[(one.find("=") ?? 0) + 1..one.len()].clone() } else { std.text.join(found, "\n") }
+        out.push(.Copy { text: move text })
+    }
+}
+
+/// Whether `value` holds `address`, and not a longer port that starts the same.
+fn holds(value: str, address: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let found = value.find_from(address, at) catch { std.NotFound { .. } => { return false } }
+        let end = found + address.len()
+        if end == value.len() || !std.text.is_ascii_digit(value.byte(end)) { return true }
+        at = found + 1
+    }
+    false
+}
+
+/// Takes a new overview, keeping the selection on the same thing.
+fn apply(mut m: Model, mut out: Vec<Do>, move projects: Vec<client.Project>, move workspaces: Vec<client.Workspace>) {
+    let before = rows(m)
+    projects.sort_by_key { p => (p.name.clone(), p.id) }
+    workspaces.sort_by_key { w => (w.name.clone(), w.id) }
+    m.projects = move projects
+    m.workspaces = move workspaces
+    m.link = .Up
+    m.failing_since = .None
+    m.started_ns = .None
+    let first = !m.loaded
+    m.loaded = true
+
+    let left: Vec<(i64, i64)> = []
+    for (ws, op) in m.removing.clone() {
+        match ws_at(m, ws) {
+            .Some(i) => {
+                if m.workspaces[i].operation is .Some(now) && now.id == op && now.status == "running" { left.push((ws, op)) }
+            }
+            .None => {
+                let f = get(.Notes, "/v1/operations/$op")
+                f.ws = ws
+                if row_of(before, .Workspace { id: ws }) is .Some(r) { f.name = before[r].title.clone() }
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+    }
+    m.removing = move left
+
+    if m.want != 0 && ws_at(m, m.want) is .Some(_) {
+        show(mut m, .Workspace { id: m.want })
+        m.want = 0
+        return
+    }
+    let page = m.selected
+    let gone = match page {
+        .Workspace { id } => ws_at(m, id) is .None
+        .Project { id } => project_at(m, id) is .None
+        .Mac => false
+        .Nothing => first || !m.projects.is_empty()
+    }
+    if gone { show(mut m, neighbour(m, before, page)) }
+}
+
+fn row_of(list: Vec<Row>, page: Page) -> Option<u64> { list.find_index { r => r.page == page } }
+
+fn exists(m: Model, page: Page) -> bool {
+    match page {
+        .Workspace { id } => ws_at(m, id) is .Some(_)
+        .Project { id } => project_at(m, id) is .Some(_)
+        _ => false
+    }
+}
+
+/// What to select when `page` is gone: the next workspace of its project, else the one before,
+/// else the project; with nothing to go by, the first workspace or project.
+fn neighbour(m: Model, before: Vec<Row>, page: Page) -> Page {
+    if row_of(before, page) is .Some(at) {
+        let i = at + 1
+        while i < before.len() && before[i].page is .Workspace {
+            if exists(m, before[i].page) { return before[i].page }
+            i += 1
+        }
+        let j = at
+        while j > 0 {
+            j -= 1
+            if exists(m, before[j].page) { return before[j].page }
+        }
+    }
+    let list = rows(m)
+    for r in list { if r.page is .Workspace { return r.page } }
+    for r in list { if r.page is .Project { return r.page } }
+    .Nothing
+}
+
+// Words.
+
+/// What the daemon advises for the terminal, and what that is here. `*` stands for a name.
+const ADVICE: [(str, str); 25] = [
+    ("Run 'pulo start *' to finish creating it.", "Press Start to finish creating it."),
+    ("Run 'pulo start *' to continue it.", "Press Start to continue it."),
+    ("Start it first: 'pulo start *'.", "Press Start first."),
+    ("Run 'pulo stop *', then 'pulo start *'.", "Press Stop, then Start."),
+    ("See 'pulo logs * *', fix it, then run 'pulo start *'.", "Show the logs of {2}, fix it, then press Start."),
+    ("See 'pulo logs' for the service, fix it, then try again.", "Show the logs of the service, fix it, then try again."),
+    ("Fix that, then run 'pulo start *'.", "Fix that, then press Start."),
+    ("Run 'pulo trust' again.", "Read the commands again, then press Trust."),
+    ("Read them and approve with 'pulo trust'.", "Open the project's page, read them and press Trust."),
+    ("Pick another name, or remove it with 'pulo rm *'.", "Pick another name, or remove that workspace."),
+    ("Remove it with 'pulo rm *' and create it again.", "Press Remove, then create it again."),
+    ("Wait for it to be created, or remove it with 'pulo rm'.", "Wait for it to be created, or press Remove."),
+    ("Look at *, move away what you want to keep, then run 'pulo rm * --force'.", "Look at {1}, move away what you want to keep, then press Remove."),
+    ("Look at it first. Then 'pulo rm * --force' and 'pulo new * --reuse-branch' keep its commits.", "Look at it first. Then press Remove and create it again with the same name: its commits can be kept."),
+    ("Remove this workspace, then create it with --reuse-branch or another name.", "Press Remove, then create it again; you can keep the branch, or pick another name."),
+    ("Use --reuse-branch to continue on it, or pick another name.", "Continue on it, or pick another name."),
+    ("Stop some programs ('pulo ports'), then try again.", "Stop some programs (This Mac lists them), then try again."),
+    ("Stop what uses it ('pulo ports'), then try again.", "Stop what uses it (This Mac shows what does), then try again."),
+    ("See 'pulo ports', stop them, then try again.", "Find them on This Mac, stop them, then try again."),
+    ("'pulo show *' lists them. A program started with run is stopped and run again instead.", "The workspace's page lists what can be restarted. A program started with run is stopped and run again instead."),
+    ("Check --from, or repo.base in pulo.yaml.", "Check the branch you started from, or repo.base in pulo.yaml."),
+    ("Look at * first. Use --force to remove it anyway.", "Look at {1} first. Press Remove to remove it anyway."),
+    ("'pulo show *' lists its programs.", "The workspace's page lists its programs."),
+    ("It may have been removed; 'pulo ls' lists them.", "It may have been removed; the sidebar lists what there is."),
+    ("*Commit or move it, or use --force to remove it anyway.", "{1}Commit or move it, or press Remove to remove it anyway."),
+]
+
+/// What `*` stands for in `pattern`, when all of `text` matches it.
+fn matched(pattern: str, text: str) -> Option<Vec<str>> {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return if pattern == text { .Some([]) } else { .None } }
+    if !text.starts_with(parts[0]) { return .None }
+    let at = parts[0].len()
+    let found: Vec<str> = []
+    for i in 1..parts.len() {
+        let end = if i + 1 == parts.len() {
+            if !text.ends_with(parts[i]) || text.len() - parts[i].len() < at { return .None }
+            text.len() - parts[i].len()
+        } else {
+            text.find_from(parts[i], at) catch { std.NotFound { .. } => { return .None } }
+        }
+        found.push(text[at..end].clone())
+        at = end + parts[i].len()
+    }
+    .Some(found)
+}
+
+/// A hint as it makes sense in the app. One we don't know says where its command goes.
+fn app_words(hint: str) -> str {
+    for (pattern, said) in ADVICE {
+        if matched(pattern, hint) is .Some(names) {
+            let out = said.clone()
+            for i in 0..names.len() { out = out.replace("{${i + 1}}", names[i]) }
+            return out
+        }
+    }
+    if hint.contains("'pulo ") { "${hint}\n(Commands starting with pulo are run in Terminal.)" } else { hint.clone() }
+}
+
+/// Bytes as the Finder counts them.
+fn human_bytes(n: i64) -> str {
+    if n < 1000 { return "${std.num.max(n, 0)} bytes" }
+    let units = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let size = n
+    while size >= 999_950 && unit + 1 < 4 { size = size / 1000; unit += 1 }
+    let tenths = (size + 50) / 100
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+fn human_ms(ms: i64) -> str {
+    let tenths = (std.num.max(ms, 0) + 50) / 100
+    if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
+    let secs = (ms + 500) / 1000
+    if secs < 3600 { "${secs / 60} min ${secs % 60} s" } else { "${secs / 3600} h ${secs % 3600 / 60} min" }
+}
+
+fn status_word(status: str) -> str {
+    match status {
+        "ready" => "Ready"
+        "degraded" => "Degraded"
+        "stopped" => "Stopped"
+        "failed" => "Failed"
+        "creating" => "Creating…"
+        "starting" => "Starting…"
+        "stopping" => "Stopping…"
+        "resetting" => "Resetting…"
+        "restarting" => "Restarting…"
+        "destroying" => "Removing…"
+        _ => client.clean(status, false)
+    }
+}
+
+/// Each status has a shape of its own, so colour is never the only difference.
+fn status_symbol(status: str) -> str {
+    match status {
+        "ready" => "checkmark.circle"
+        "degraded" => "exclamationmark.triangle"
+        "stopped" => "pause.circle"
+        "failed" => "xmark.octagon"
+        "creating" => "plus.circle.dashed"
+        "starting" => "play.circle"
+        "stopping" => "stop.circle"
+        "resetting" => "arrow.counterclockwise.circle"
+        "restarting" => "arrow.clockwise.circle"
+        "destroying" => "trash"
+        _ => "questionmark.diamond"
+    }
+}
+
+fn step_symbol(status: str) -> str {
+    match status {
+        "done" => "checkmark"
+        "running" => "arrow.triangle.2.circlepath"
+        "failed" => "xmark"
+        _ => "circle"
+    }
+}
+
+fn kind_word(kind: str) -> str {
+    match kind {
+        "create" => "Create"
+        "start" => "Start"
+        "stop" => "Stop"
+        "reset" => "Reset"
+        "restart" => "Restart"
+        "destroy" => "Remove"
+        _ => "Operation"
+    }
+}
+
+// The screen.
+
+fn rows(m: Model) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if !m.loaded { return out }
+    for p in m.projects {
+        out.push(Row {
+            page: .Project { id: p.id }, title: client.clean(p.name, false), detail: if p.trusted { "" } else { "Not approved" }
+            symbol: if p.trusted { "folder" } else { "lock" }, header: true
+        })
+        for w in m.workspaces {
+            if w.project != p.id { continue }
+            out.push(Row { page: .Workspace { id: w.id }, title: client.clean(w.name, false), detail: status_word(w.status), symbol: status_symbol(w.status), header: false })
+        }
+    }
+    out.push(Row { page: .Mac, title: "This Mac", detail: "", symbol: "desktopcomputer", header: false })
+    out
+}
+
+fn blank(link: Link) -> Screen {
+    Screen {
+        link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_text: "", logs_shown: false, can: Can {}
+    }
+}
+
+fn tell(mut s: Screen, move message: str, move hint: str) {
+    s.message = message
+    s.message_hint = hint
+}
+
+fn workspace_screen(m: Model, mut s: Screen, i: u64) {
+    let w = m.workspaces[i].clone()
+    let name = client.clean(w.name, false)
+    s.title = name.clone()
+    let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
+    s.subtitle = "$project · ${status_word(w.status)}"
+    s.facts.push(("Branch", client.clean(w.branch, false)))
+    s.facts.push(("Folder", client.clean(w.path, false)))
+    s.facts.push(("Agents", if w.agents > 0 { "${w.agents} connected" } else { "None" }))
+    s.facts.push(("Uncommitted changes", "${w.changes}"))
+    for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "" }) }
+    for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "" }) }
+    for x in w.programs {
+        s.programs.push(Item { name: "run-${x.id}", value: "port ${x.port}", status: client.clean(x.status, false), note: client.clean(x.command, false), id: x.id })
+    }
+
+    let failure: Option<client.Problem> = .None
+    if w.operation is .Some(op) {
+        let running = op.status == "running"
+        if running || op.status == "failed" {
+            s.steps_title = if running { "${status_word(running_status(op.kind))} $name" } else { "${kind_word(op.kind)} failed" }
+            for step in op.steps {
+                let took = if step.status == "waiting" || (step.status == "running" && step.ms <= 0) { "" } else { human_ms(step.ms) }
+                s.steps.push(StepLine { symbol: step_symbol(step.status), name: client.clean(step.name, false), took: took, detail: client.clean(step.detail, true) })
+            }
+        }
+        if op.status == "failed" {
+            if op.error is .Some(problem) { failure = .Some(problem.clone()) }
+        }
+        for note in op.notes { s.facts.push(("Note", client.clean(note, false))) }
+    }
+
+    s.logs = log_names(m, w)
+    s.log_name = log_choice(m, w)
+    s.logs_shown = m.logs_shown
+    if m.logs_shown && m.log_of == w.id && m.log_from == s.log_name { s.log_text = m.log_text.clone() }
+
+    if failure is .Some(p) {
+        let kind = if w.operation is .Some(op) { kind_word(op.kind) } else { "Operation" }
+        tell(mut s, "$kind failed: ${client.clean(p.message, true)}", client.clean(app_words(p.hint), true))
+    } else {
+        match w.status {
+            "failed" => tell(mut s, if w.error == "" { "$name failed." } else { client.clean(w.error, true) }, "Press Start to try again, or Remove.")
+            "degraded" => {
+                // An app that runs but says it is unwell has most often lost its data.
+                if (w.apps.any { a => a.status == "unhealthy" }) { tell(mut s, "An app in $name runs, but says something is wrong.", "Look at its logs. If its data is damaged, press Reset Data.") }
+                else { tell(mut s, "Something in $name isn't running.", "Look at its logs, or press Restart.") }
+            }
+            "stopped" => tell(mut s, "$name is stopped. Its data is kept.", "Press Start to run it.")
+            "resetting" => tell(mut s, "Resetting $name…", "Its data goes back to the starting data.")
+            "restarting" => tell(mut s, "Restarting…", "")
+            "destroying" => tell(mut s, "Removing $name…", "")
+            _ => {}
+        }
+    }
+    if !trusted(m, w.project) && !changing_status(w.status) {
+        if s.message == "" { s.message = "The commands of $project haven't been approved." }
+        s.message_hint = "Open the project's page, read them and press Trust."
+    }
+}
+
+fn project_screen(m: Model, mut s: Screen, i: u64) {
+    let p = m.projects[i].clone()
+    let name = client.clean(p.name, false)
+    s.title = name.clone()
+    s.subtitle = client.clean(p.root, false)
+    s.facts.push(("Folder", client.clean(p.root, false)))
+    // Exactly, with anything that could hide or disguise part of a command spelled out.
+    for c in p.commands { s.facts.push(("Command", client.visible(c))) }
+    if !p.trusted {
+        tell(mut s, "The commands of $name haven't been approved.", "They run on your Mac. Read them, then press Trust.")
+    } else if !(m.workspaces.any { w => w.project == p.id }) {
+        tell(mut s, "No workspaces in $name yet.", "Press New Workspace to make one.")
+    }
+}
+
+fn mac_screen(m: Model, mut s: Screen) {
+    s.title = "This Mac"
+    if m.disk is .Some(d) {
+        let used = human_bytes(d.bytes)
+        let free = human_bytes(d.free)
+        s.subtitle = "Pulo uses $used · $free free"
+        s.facts.push(("Pulo uses", used))
+        s.facts.push(("Free on disk", free))
+    }
+    for p in m.ports {
+        s.ports.push([
+            "${p.port}", client.clean(p.program, false), "${p.pid}", client.clean(p.project, false), client.clean(p.workspace, false), client.clean(p.address, false),
+        ])
+    }
+    if m.ports_known && m.ports.is_empty() { tell(mut s, "Nothing is listening.", "") }
+}
+
+pub fn screen(m: Model, now_ns: u64) -> Screen {
+    let s = blank(m.link.clone())
+    s.rows = rows(m)
+    if row_of(s.rows, m.selected) is .Some(at) { s.selected = at.to_i64() }
+    s.can = what_can(m)
+    match m.selected {
+        .Workspace { id } => { if ws_at(m, id) is .Some(i) { workspace_screen(m, mut s, i) } }
+        .Project { id } => { if project_at(m, id) is .Some(i) { project_screen(m, mut s, i) } }
+        .Mac => mac_screen(m, mut s)
+        .Nothing => {
+            if m.loaded && m.projects.is_empty() { tell(mut s, "No projects yet.", "Choose Add Project and pick a folder that has a pulo.yaml.") }
+        }
+    }
+    // The daemon's state comes before anything about the page.
+    match m.link {
+        .Up => {}
+        .Starting => tell(mut s, "Starting Pulo…", "")
+        .Down { why } => tell(mut s, "Pulo's daemon can't be reached.", "$why. Trying again; press Retry to try now.")
+    }
+    s
+}

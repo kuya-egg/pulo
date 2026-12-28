@@ -46,6 +46,8 @@ layer Api: http.App needs { Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std
         b.add(.Get, "/v1/workspaces/{id}/changes", 16)?
         b.add(.Post, "/v1/workspaces/{id}/restart", 17)?
         b.add(.Post, "/v1/workspaces/{id}/ports", 18)?
+        b.add(.Get, "/v1/overview", 19)?
+        b.add(.Get, "/v1/disk", 20)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -66,6 +68,29 @@ fn body<T: std.Json>(req: http.Request, like: str) -> T fails { Oops } {
     std.json.decode_bytes<T>(bytes) catch { std.json.Bad { .. } => { fail bad_body(like) } }
 }
 
+/// The number in column `at` of the last line a command prints, times 1024. 0 when it can't be told.
+fn kilobytes(program: str, args: Vec<str>, at: u64) -> i64 needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    // Requests wait their turn, so none may take long.
+    cmd.timeout_ns = 2_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { return 0 } }
+    let lines = out.stdout.trim().lines()
+    if lines.is_empty() { return 0 }
+    let words: Vec<str> = []
+    for w in lines[lines.len() - 1].replace("\t", " ").split(" ") { if w != "" { words.push(w.clone()) } }
+    if at >= words.len() { return 0 }
+    (std.num.parse_i64(words[at]) ?? 0) * 1024
+}
+
+/// Boxes, seeds, images and logs. Not the worktrees: they are the person's code, and can hold far too
+/// many files to count while someone waits. Copies that share their blocks are each counted whole.
+fn used_bytes(home: str) -> i64 needs { std.sys.Process } {
+    kilobytes("/usr/bin/du", ["-skc", "$home/boxes", "$home/seeds", "$home/images/", "$home/logs"], 0)
+}
+
+fn free_bytes(home: str) -> i64 needs { std.sys.Process } { kilobytes("/bin/df", ["-k", home.clone()], 3) }
+
 fn number(req: http.Request, at: u64) -> i64 { std.num.parse_i64(req.param(at) ?? "") ?? 0 }
 
 fn answer(home: str, lib: str, req: http.Request) -> http.Response
@@ -80,9 +105,21 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
             let p = project(home, number(req, 0))?
             let deadline = now_ms() + GIT_MS
             let out: Vec<WorkspaceShown> = []
-            for w in workspaces(home)? { if w.project == p.id { out.push(view(home, w, deadline)?) } }
+            for w in workspaces(home)? { if w.project == p.id { out.push(view(home, w, deadline, false)?) } }
             return http.Response.json(200, WorkspaceList { workspaces: move out })
         }
+        19 => {
+            let shown: Vec<ProjectShown> = []
+            for p in projects(home)? { shown.push(project_shown(p)) }
+            let deadline = now_ms() + GIT_MS
+            let out: Vec<WorkspaceShown> = []
+            // Counting changes may not get to all of them in time, so each look starts further on.
+            let all = workspaces(home)?
+            let first = if all.is_empty() { 0 } else { (now_ms() / 1000).to_u64() % all.len() }
+            for i in 0..all.len() { out.push(view(home, all[(first + i) % all.len()], deadline, true)?) }
+            return http.Response.json(200, Overview { projects: move shown, workspaces: move out })
+        }
+        20 => { return http.Response.json(200, Disk { bytes: used_bytes(home), free: free_bytes(home) }) }
         5 => { return create_workspace(home, lib, project(home, number(req, 0))?, body<CreateBody>(req, "{\"name\": \"agent-1\"}")?)? }
         15 => {
             let id = number(req, 0)
@@ -93,7 +130,7 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
     }
     let w = workspace(home, number(req, 0))?
     match req.route_id {
-        6 => { return http.Response.json(200, view(home, w, now_ms() + GIT_MS)?) }
+        6 => { return http.Response.json(200, view(home, w, now_ms() + GIT_MS, false)?) }
         7 => {
             let p = project(home, w.project)?
             return http.Response.json(200, EnvShown { env: workspace_env(home, p, w, load_manifest(p.root)?)? })

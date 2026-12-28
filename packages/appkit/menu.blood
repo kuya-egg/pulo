@@ -1,0 +1,204 @@
+/// The menu bar. The App, Edit, Window and Help menus and File > Close work by themselves.
+namespace appkit
+
+/// One line of a menu. `key` is the character, "return", "delete" or "" for none; Command is
+/// held unless `command` is off.
+pub struct MenuItem {
+    id: i64 = 0,
+    title: str = "",
+    key: str = "",
+    command: bool = true,
+    shift: bool = false,
+    option: bool = false,
+    control: bool = false,
+    enabled: bool = true,
+    separator: bool = false,
+    children: Vec<MenuItem> = [],
+}
+
+pub struct Menu {
+    title: str,
+    items: Vec<MenuItem>,
+}
+
+fn menu_signature(mut s: std.bytes.Bytes, items: [MenuItem]) {
+    for it in items {
+        add(mut s, "${it.id} ${it.enabled} ${it.separator} ${it.command} ${it.shift} ${it.option} ${it.control}")
+        add(mut s, it.title)
+        add(mut s, it.key)
+        menu_signature(mut s, it.children.view_of())
+    }
+    // Ends the list, so that neighbouring menus cannot read the same.
+    s.push_byte(29)
+}
+
+pub fn MenuItem.line() -> MenuItem { MenuItem { separator: true } }
+
+/// The menus of the caller. "File" gets Close at its end and comes before Edit; "View" and the
+/// others follow Edit in the order given. Ids are above 0.
+pub fn App.set_menu(a: App, menus: [Menu]) needs { Ui } {
+    objc.with_autorelease_pool() { build_menu(a, menus) }
+}
+
+fn build_menu(a: App, menus: [Menu]) needs { Raw } {
+    hang(a.me, c"menu", new_dict())
+    let known = hung(a.me, c"menu")
+    let name = hung_str(a.me, c"name")
+    let bar = submenu_holder("")
+    let app = Cocoa.shared_app(Cocoa.app_class())
+
+    let about = add_menu(bar, name)
+    standard(about, "About $name", c"orderFrontStandardAboutPanel:", "", 0)
+    line(about)
+    standard(about, "Hide $name", c"hide:", "h", COMMAND)
+    standard(about, "Hide Others", c"hideOtherApplications:", "h", COMMAND | OPTION)
+    standard(about, "Show All", c"unhideAllApplications:", "", 0)
+    line(about)
+    standard(about, "Quit $name", c"terminate:", "q", COMMAND)
+
+    let file = add_menu(bar, "File")
+    // Or AppKit enables the caller's items whatever they were set to.
+    Cocoa.set_autoenables(file, false)
+    for m in menus {
+        if m.title == "File" {
+            fill_menu(a.me, file, m.items.view_of(), known)
+            line(file)
+        }
+    }
+    standard(file, "Close", c"performClose:", "w", COMMAND)
+
+    let edit = add_menu(bar, "Edit")
+    standard(edit, "Undo", c"undo:", "z", COMMAND)
+    standard(edit, "Redo", c"redo:", "z", COMMAND | SHIFT)
+    line(edit)
+    standard(edit, "Cut", c"cut:", "x", COMMAND)
+    standard(edit, "Copy", c"copy:", "c", COMMAND)
+    standard(edit, "Paste", c"paste:", "v", COMMAND)
+    standard(edit, "Delete", c"delete:", "", 0)
+    standard(edit, "Select All", c"selectAll:", "a", COMMAND)
+    line(edit)
+    finder(edit, "Find\u{2026}", "f", COMMAND, 1)
+    finder(edit, "Find Next", "g", COMMAND, 2)
+    finder(edit, "Find Previous", "g", COMMAND | SHIFT, 3)
+
+    for m in menus {
+        if m.title != "File" {
+            let menu = add_menu(bar, m.title)
+            Cocoa.set_autoenables(menu, false)
+            fill_menu(a.me, menu, m.items.view_of(), known)
+        }
+    }
+
+    let window = add_menu(bar, "Window")
+    standard(window, "Minimize", c"performMiniaturize:", "m", COMMAND)
+    standard(window, "Zoom", c"performZoom:", "", 0)
+    line(window)
+    standard(window, "Bring All to Front", c"arrangeInFront:", "", 0)
+    Cocoa.set_windows_menu(app, window)
+
+    Cocoa.set_help_menu(app, add_menu(bar, "Help"))
+    Cocoa.set_main_menu(app, bar)
+}
+
+const SHIFT: u64 = 131072
+const CONTROL: u64 = 262144
+const OPTION: u64 = 524288
+const COMMAND: u64 = 1048576
+
+fn submenu_holder(title: str) -> Obj needs { Raw } {
+    auto(Cocoa.init_menu(Cocoa.alloc(Cocoa.menu_class()), ns(title)))
+}
+
+fn add_menu(bar: Obj, title: str) -> Obj needs { Raw } {
+    let item = new_menu_item("", .None, "")
+    let menu = submenu_holder(title)
+    Cocoa.set_submenu(item, menu)
+    Cocoa.add_item(bar, item)
+    menu
+}
+
+fn new_menu_item(title: str, action: Option<objc.ObjcSel>, key: str) -> Obj needs { Raw } {
+    auto(Cocoa.init_menu_item(Cocoa.alloc(Cocoa.menu_item_class()), ns(title), action, ns(key)))
+}
+
+/// An item AppKit handles: no target, so it goes to whatever has the focus.
+fn standard(menu: Obj, title: str, action: std.ffi.CStr, key: str, mask: u64) -> Obj needs { Raw } {
+    let item = new_menu_item(title, .Some(sel(action)), key)
+    Cocoa.set_modifiers(item, mask)
+    Cocoa.add_item(menu, item)
+    item
+}
+
+fn finder(menu: Obj, title: str, key: str, mask: u64, what: i64) needs { Raw } {
+    Cocoa.set_tag(standard(menu, title, c"performTextFinderAction:", key, mask), what)
+}
+
+fn line(menu: Obj) needs { Raw } { Cocoa.add_item(menu, Cocoa.separator(Cocoa.menu_item_class())) }
+
+/// Adds `items` to `menu`; `known` collects them by id for later changes.
+fn fill_menu(me: Obj, menu: Obj, items: [MenuItem], known: Option<Obj>) needs { Raw } {
+    for it in items {
+        if it.separator {
+            line(menu)
+        } else if !it.children.is_empty() {
+            let item = new_menu_item(it.title, .None, "")
+            let sub = submenu_holder(it.title)
+            Cocoa.set_autoenables(sub, false)
+            fill_menu(me, sub, it.children.view_of(), known)
+            Cocoa.set_submenu(item, sub)
+            Cocoa.add_item(menu, item)
+        } else {
+            let key = match it.key {
+                "return" => "\r",
+                "delete" => "\u{8}",
+                other => other,
+            }
+            let item = new_menu_item(it.title, .Some(sel(c"act:")), key)
+            let mask = (if it.command { COMMAND } else { 0 }) | (if it.shift { SHIFT } else { 0 })
+                | (if it.option { OPTION } else { 0 }) | (if it.control { CONTROL } else { 0 })
+            Cocoa.set_modifiers(item, mask)
+            Cocoa.set_target(item, .Some(me))
+            Cocoa.set_tag(item, it.id)
+            Cocoa.set_enabled(item, it.enabled)
+            Cocoa.add_item(menu, item)
+            if known is .Some(dict) {
+                // The item, and the menu that holds it, for later changes.
+                let pair = new_list()
+                Cocoa.push(pair, item)
+                Cocoa.push(pair, menu)
+                Cocoa.put(dict, pair, ns("${it.id}"))
+            }
+        }
+    }
+}
+
+fn menu_entry(a: App, id: i64) -> Option<Obj> needs { Raw } {
+    let .Some(known) = hung(a.me, c"menu") else { return .None }
+    Cocoa.lookup(known, ns("$id"))
+}
+
+pub fn App.set_menu_enabled(a: App, id: i64, enabled: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if menu_entry(a, id) is .Some(pair) { Cocoa.set_enabled(Cocoa.at(pair, 0), enabled) }
+    }
+}
+
+/// For items that name the other state, such as Show Logs and Hide Logs.
+pub fn App.set_menu_title(a: App, id: i64, title: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if menu_entry(a, id) is .Some(pair) { Cocoa.set_title(Cocoa.at(pair, 0), ns(title)) }
+    }
+}
+
+/// The same as choosing the item; false when it is missing or disabled. For tests.
+pub fn App.choose_menu(a: App, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if menu_entry(a, id) is .Some(pair) && Cocoa.is_enabled(Cocoa.at(pair, 0)) {
+            let menu = Cocoa.at(pair, 1)
+            Cocoa.perform_item(menu, Cocoa.index_of_item(menu, Cocoa.at(pair, 0)))
+            true
+        } else {
+            false
+        }
+    }
+}

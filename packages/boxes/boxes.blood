@@ -236,6 +236,35 @@ fn clone_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Fail
     if !cloned { fail failed(apart) }
 }
 
+fn le64(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = n * 256 + b[at + 7 - i].to_u64() }
+    n
+}
+
+/// Writes out an empty disk from what tools/pack-disk.py kept of it. The rest stays a hole, so 64 GB
+/// takes a few megabytes.
+fn lay_out_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let packed = std.sys.Fs.read(from)?
+    let broken = "$from is damaged; install Pulo again"
+    if packed.len() < 8 { fail failed(broken) }
+    let size = le64(packed.view_of(), 0)
+    let file = std.sys.Fs.open(to, .CreateNew)?
+    defer std.os.close_quiet(move file)
+    let at: u64 = 8
+    while at < packed.len() {
+        if packed.len() - at < 16 { fail failed(broken) }
+        let place = le64(packed.view_of(), at)
+        let len = le64(packed.view_of(), at + 8)
+        at += 16
+        if len == 0 || len > packed.len() - at || place > size || len > size - place { fail failed(broken) }
+        let done: u64 = 0
+        while done < len { done += file.pwrite(packed.view_of()[at + done..at + len], place + done)? }
+        at += len
+    }
+    std.os.ftruncate(mut file, size)?
+}
+
 /// Copies to a name next to `to` and renames it, so `to` is never half a disk.
 fn replace_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
     let part = "$to.new"
@@ -339,7 +368,7 @@ pub fn create(home: str, lib: str, id: str, wants: Vec<Want>, digests: Vec<str>,
         folder(part)?
         errdefer { let _ = try std.os.remove_all(part) }
         folder("$part/logs")?
-        clone_disk(if disk == "" { "$lib/empty.ext4" } else { disk.clone() }, "$part/disk")?
+        if disk == "" { lay_out_disk("$lib/empty.disk", "$part/disk")? } else { clone_disk(disk, "$part/disk")? }
         let file = std.sys.Fs.open("$part/box.json", .CreateNew)?
         defer std.os.close_quiet(move file)
         // Passwords can be in the variables, so no one else may read this.

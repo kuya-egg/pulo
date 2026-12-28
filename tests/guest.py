@@ -46,7 +46,7 @@ class Box:
         """Each service is (script, memory_mb, digest, ready check) with all but the first optional."""
         self.dir = f"{HOME}/boxes/{name}"
         os.makedirs(self.dir + "/logs")
-        subprocess.run(["cp", "-c", f"{ROOT}/dist/lib/empty.ext4", self.dir + "/disk"], check=True)
+        subprocess.run(["cp", "-c", os.path.expanduser("~/.cache/pulo/empty.ext4"), self.dir + "/disk"], check=True)
         self.configure(**services)
 
     def configure(self, **services):

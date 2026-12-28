@@ -1,0 +1,100 @@
+/// A thin, safe wrapper over AppKit: windows, lists, forms, menus and sheets as standard controls.
+///
+/// Who owns what: AppKit owns every object. A handle (`App`, `Window`, `Sidebar`, `Table`, `Form`,
+/// `LogView`, `Popup`, `View`) is a plain copyable number with nothing to close. Create each one
+/// once and then change what it shows: every handle keeps its control alive until the program ends.
+/// What changes often (rows, form items, log text, toolbar and menu states, sheets, names in a
+/// pop-up) is released as it is replaced, and views are changed in place or used again, so showing
+/// it for hours does not grow memory. The one exception is AppKit's own: macOS 26 and 27 keep a
+/// little for every view ever put on screen, which for a log view is 3 to 4 KB per new text.
+///
+/// Everything runs on the main thread, in `App.next_event`. AppKit runs its own loop while a menu
+/// is open or a window is being resized, so `next_event` does not return until that ends: the
+/// window keeps drawing and reacting, but the caller's periodic work pauses.
+///
+/// A program using this depends on `appkit` and on `objc` with `allow_ffi: true`, wires
+/// `provide { appkit.Live }` in `main`, and asks for `needs { appkit.Ui }` elsewhere.
+Package {
+    name: "appkit"
+    caps: []
+    deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "NSAlert", "NSAppearance", "NSApplication", "NSButton", "NSColor", "NSDate", "NSEvent", "NSFont",
+            "NSImage", "NSImageView", "NSIndexSet", "NSMenu", "NSMenuItem", "NSMutableArray",
+            "NSMutableDictionary", "NSObject", "NSOpenPanel", "NSPasteboard", "NSPopUpButton", "NSProcessInfo",
+            "NSScrollView", "NSSortDescriptor", "NSSplitViewController", "NSSplitViewItem", "NSStackView",
+            "NSString", "NSTableCellView", "NSTableColumn", "NSTableView", "NSTextField", "NSTextView",
+            "NSToolbar", "NSToolbarItem", "NSURL", "NSView", "NSViewController", "NSWindow", "NSWorkspace",
+            "URLWithString:", "UTF8String", "activateIgnoringOtherApps:", "addArrangedSubview:",
+            "addButtonWithTitle:", "addItem:", "addObject:", "addSplitViewItem:", "addSubview:",
+            "addTableColumn:", "alloc", "appearanceNamed:", "appendString:", "appkit_act", "appkit_answer",
+            "appkit_cell", "appkit_chose", "appkit_copy", "appkit_double", "appkit_flipped", "appkit_group",
+            "appkit_item", "appkit_items", "appkit_menu", "appkit_reopen", "appkit_rows", "appkit_selectable",
+            "appkit_selected", "appkit_sheet_ended", "appkit_should_close", "appkit_sorted",
+            "appkit_terminate", "applicationShouldHandleReopen:hasVisibleWindows:", "arrangedSubviews",
+            "attachedSheet", "beginSheetModalForWindow:completionHandler:",
+            "bitmapImageRepForCachingDisplayInRect:", "bottomAnchor", "bounds",
+            "buttonWithImage:target:action:", "buttonWithTitle:target:action:",
+            "cacheDisplayInRect:toBitmapImageRep:", "cancel:", "center", "centerYAnchor", "class_addMethod",
+            "clearContents", "clickedRow", "constraintEqualToAnchor:constant:", "constraintEqualToConstant:",
+            "constraintLessThanOrEqualToAnchor:constant:", "contentView", "convertPoint:fromView:", "count",
+            "dateWithTimeIntervalSinceNow:", "deselectAll:", "documentView", "documentVisibleRect",
+            "endSheet:", "fileURLWithPath:", "finishLaunching", "generalPasteboard", "heightAnchor",
+            "identifier", "imageView", "imageViewWithImage:",
+            "imageWithSystemSymbolName:accessibilityDescription:", "indexOfItem:", "indexOfSelectedItem",
+            "indexSetWithIndex:", "init", "initWithBytes:length:encoding:",
+            "initWithContentRect:styleMask:backing:defer:", "initWithFrame:", "initWithFrame:pullsDown:",
+            "initWithIdentifier:", "initWithItemIdentifier:", "initWithTitle:",
+            "initWithTitle:action:keyEquivalent:", "isActive", "isCollapsed", "isEnabled", "isKindOfClass:",
+            "isRowSelected:", "isVisible", "itemWithTag:", "labelColor", "labelWithString:", "layout",
+            "layoutSubtreeIfNeeded", "leadingAnchor", "locationInWindow", "makeFirstResponder:",
+            "makeKeyAndOrderFront:", "makeViewWithIdentifier:owner:", "menu", "menuForEvent:",
+            "monospacedSystemFontOfSize:weight:", "mutableString",
+            "nextEventMatchingMask:untilDate:inMode:dequeue:", "noteNumberOfRowsChanged", "numberOfRows",
+            "numberOfSelectedRows", "objc_allocateClassPair", "objc_autorelease", "objc_getAssociatedObject",
+            "objc_registerClassPair", "objc_retain", "objc_setAssociatedObject", "object", "objectAtIndex:",
+            "objectForKey:", "openPanel", "openURL:", "orderOut:",
+            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+            "panel:validateURL:error:", "pasteboardWithName:", "path", "performActionForItemAtIndex:",
+            "performClick:", "performClose:", "postEvent:atStart:", "preferredFontForTextStyle:options:",
+            "processInfo", "reflectScrolledClipView:", "releaseGlobally", "reloadData",
+            "reloadDataForRowIndexes:columnIndexes:", "removeAllItems", "removeFromSuperview",
+            "removeObjectAtIndex:", "representationUsingType:properties:", "rowAtPoint:",
+            "safeAreaLayoutGuide", "scrollToBeginningOfDocument:", "scrollToEndOfDocument:", "scrollToPoint:",
+            "scrollableTextView", "secondaryLabelColor", "selectFile:inFileViewerRootedAtPath:",
+            "selectItemAtIndex:", "selectRowIndexes:byExtendingSelection:", "selectedRow",
+            "sendAction:to:from:", "sendEvent:", "separatorItem", "setAccessibilityLabel:",
+            "setAccessoryView:", "setAction:", "setActivationPolicy:", "setActive:", "setAlignment:",
+            "setAllowsMultipleSelection:", "setAllowsUndo:", "setAppearance:", "setAutoenablesItems:",
+            "setAutohidesScrollers:", "setAutovalidates:", "setBordered:", "setCanChooseDirectories:",
+            "setCanChooseFiles:", "setCanCollapse:", "setCanCreateDirectories:", "setCollapsed:",
+            "setColumnAutoresizingStyle:", "setContentCompressionResistancePriority:forOrientation:",
+            "setContentHuggingPriority:forOrientation:", "setContentMinSize:", "setContentSize:",
+            "setContentViewController:", "setDataSource:", "setDelegate:", "setDisplayMode:",
+            "setDocumentView:", "setDoubleAction:", "setDrawsBackground:", "setEditable:", "setEnabled:",
+            "setFloatsGroupRows:", "setFont:", "setFrame:", "setFrameAutosaveName:",
+            "setHasDestructiveAction:", "setHasHorizontalScroller:", "setHasVerticalScroller:",
+            "setHeaderView:", "setHelpMenu:", "setHoldingPriority:", "setIdentifier:", "setImage:",
+            "setImageView:", "setIncrementalSearchingEnabled:", "setInformativeText:",
+            "setInitialFirstResponder:", "setKeyEquivalent:", "setKeyEquivalentModifierMask:", "setLabel:",
+            "setLineBreakMode:", "setMainMenu:", "setMaximumThickness:", "setMessage:", "setMessageText:",
+            "setMinWidth:", "setMinimumThickness:", "setNextKeyView:", "setObject:forKey:", "setOrientation:",
+            "setPaletteLabel:", "setPlaceholderString:", "setPriority:", "setProcessName:", "setPrompt:",
+            "setReleasedWhenClosed:", "setRichText:", "setSelectable:", "setSortDescriptorPrototype:",
+            "setSortDescriptors:", "setSpacing:", "setString:", "setString:forType:", "setStringValue:",
+            "setStyle:", "setSubmenu:", "setSubtitle:", "setTag:", "setTarget:", "setTextColor:",
+            "setTextField:", "setTitle:", "setToolTip:", "setToolbar:", "setToolbarStyle:",
+            "setTranslatesAutoresizingMaskIntoConstraints:", "setUsesAlternatingRowBackgroundColors:",
+            "setUsesFindBar:", "setVertical:", "setView:", "setWidth:", "setWindowsMenu:", "sharedApplication",
+            "sharedWorkspace", "sheetParent", "sidebarWithViewController:", "smallSystemFontSize",
+            "sortDescriptorWithKey:ascending:selector:", "sortDescriptors", "sortedArrayUsingDescriptors:",
+            "splitView", "splitViewItemWithViewController:", "string", "stringForType:", "stringValue",
+            "subviews", "superview", "tableColumns", "tag", "terminate:", "textField", "textStorage",
+            "titleOfSelectedItem", "topAnchor", "trailingAnchor", "viewAtColumn:row:makeIfNecessary:",
+            "viewWithTag:", "widthAnchor", "window", "windowNumber", "wrappingLabelWithString:",
+            "writeToFile:atomically:",
+        ]
+        macos: Link { frameworks: ["AppKit"] }
+    }
+}

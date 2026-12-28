@@ -1,0 +1,13 @@
+/// Pulo for the Mac: a client of the daemon, like `pulo`.
+Package {
+    name: "pulo_mac"
+    version: "0.1.0"
+    entry: "pulo_mac.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "client", allow_ffi: true, caps: [.Env, .Fs, .Net] }
+        Dep { name: "appkit", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["waitpid"] }
+}

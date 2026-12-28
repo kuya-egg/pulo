@@ -4,7 +4,7 @@ An island for every coding agent.
 
 Pulo will give each AI agent on your Mac its own copy of a project, with its own code, databases, ports and URLs, and show you all of them in one window. You won't need Docker.
 
-> **Status:** in development. Workspaces and agents work; the Mac app comes next. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
+> **Status:** in development. Everything works from the terminal and in the Mac app, which still gets its final look. There is no download yet. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
 
 ## What it does
 
@@ -32,6 +32,19 @@ agent-1 is ready in 1.9 s
 - **No leftovers:** 10 minutes after an agent leaves or crashes, Pulo stops everything in its workspace. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
+
+## The app
+
+![The Pulo window: agent-1's app, two databases, a program its agent started, and the app's log.](docs/images/app.png)
+
+One window for every agent. Add a project, approve its commands, make a workspace, open its app, copy a connection string, read its logs, and reset, restart, stop or remove it. **This Mac** lists every port in use and who holds it. The window follows whatever agents and the terminal do.
+
+It's made of standard Mac controls, and it only talks to Pulo's daemon: closing or quitting it stops nothing.
+
+```sh
+tools/build-app.sh       # builds dist/Pulo.app
+open dist/Pulo.app
+```
 
 ## Connect your agents
 
@@ -77,12 +90,8 @@ Run `pulo` to see every command.
 
 ## Still to come for v0.1
 
-- The Mac app
+- The app's final look and icon, and a signed download
 - Importing a Compose file, and exporting one for deployment
-
-![An early window showing three agents. agent-1's table was deleted, and a Reset button offers to bring the data back.](docs/images/window.png)
-
-*An early experiment with the app, showing real databases.*
 
 Pulo is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. Pulo's container engine is new and unaudited, so it isn't suitable for untrusted images, real customer data or production.
 
@@ -103,9 +112,11 @@ Building the Linux side also needs [uv](https://docs.astral.sh/uv/) and Docker o
 guest/kernel/build.sh    # builds the Linux kernel, once
 tools/empty-disk.sh      # makes an empty Linux disk, once
 tools/build.sh           # builds dist/pulo
+tools/build-app.sh       # builds dist/Pulo.app, with dist/pulo inside
 
 tests/workspaces.py      # the demo: three agents, one wrecked database, one reset
 tests/agents.py          # agents that crash, come back and leave (--claude uses Claude Code)
+tests/app.py             # the app, worked through its own buttons, from first launch to a crash
 tests/commands.py        # what the commands say, with a pretend daemon
 tests/mcp.py             # the agents' tools, with a pretend daemon
 packages/daemon/test.py  # keeps your work safe, even when Pulo is killed (add "vm" for real VMs)

@@ -1,0 +1,46 @@
+/// What the daemon says, as docs/api.md describes it.
+namespace client
+
+@derive(std.Json) pub struct Problem { pub code: str, pub message: str, pub hint: str = "" }
+@derive(std.Json) pub struct Refusal { pub error: Problem }
+@derive(std.Json) pub struct DaemonStatus { pub version: str, pub pid: i64 }
+@derive(std.Json) pub struct Project { pub id: i64, pub name: str, pub root: str, pub trusted: bool, pub commands: Vec<str> }
+@derive(std.Json) pub struct Opened { pub project: Project, pub workspace: str }
+@derive(std.Json) pub struct ServiceInfo { pub name: str, pub status: str, pub address: str }
+@derive(std.Json) pub struct AppInfo { pub name: str, pub status: str, pub url: str, pub port: i64 }
+@derive(std.Json) pub struct Program { pub id: i64, pub command: str, pub pid: i64, pub port: i64, pub status: str }
+@derive(std.Json) pub struct Step { pub name: str, pub status: str, pub detail: str = "", pub ms: i64 = 0 }
+@derive(std.Json) pub struct Operation { pub id: i64, pub workspace: i64 = 0, pub kind: str, pub status: str, pub steps: Vec<Step>, pub error: Option<Problem>, pub notes: Vec<str> }
+@derive(std.Json) pub struct Workspace {
+    pub id: i64
+    pub project: i64 = 0
+    pub name: str
+    pub status: str
+    pub branch: str
+    pub path: str
+    pub changes: i64
+    pub kept: bool = false
+    pub by_agent: bool = false
+    pub agents: i64 = 0
+    pub services: Vec<ServiceInfo>
+    pub apps: Vec<AppInfo>
+    pub programs: Vec<Program>
+    pub operation: Option<Operation> = .None
+    pub error: str
+}
+@derive(std.Json) pub struct WorkspaceList { pub workspaces: Vec<Workspace> }
+@derive(std.Json) pub struct EnvList { pub env: Vec<str> }
+@derive(std.Json) pub struct LogLines { pub lines: Vec<str>, pub path: str }
+@derive(std.Json) pub struct PortInfo { pub port: i64, pub address: str, pub pid: i64, pub program: str, pub workspace: str, pub project: str, pub managed: bool = false }
+@derive(std.Json) pub struct PortList { pub ports: Vec<PortInfo> }
+@derive(std.Json) pub struct Overview { pub projects: Vec<Project>, pub workspaces: Vec<Workspace> }
+/// What Pulo's folder uses, and what the disk has left.
+@derive(std.Json) pub struct Disk { pub bytes: i64, pub free: i64 }
+
+// What is sent with a request.
+@derive(std.Json) pub struct OpenOrder { pub dir: str }
+@derive(std.Json) pub struct TrustOrder { pub commands: Vec<str> }
+@derive(std.Json) pub struct NewOrder { pub name: str, pub from: str, pub reuse_branch: bool }
+@derive(std.Json) pub struct ResetOrder { pub code: bool }
+@derive(std.Json) pub struct DestroyOrder { pub force: bool }
+@derive(std.Json) pub struct RestartOrder { pub name: str }

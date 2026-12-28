@@ -132,6 +132,7 @@ The seed key is a hash of the image digests, service settings, seed commands and
 | --- | --- |
 | Linux kernel | Containers need Linux. Pulo builds a small, unmodified kernel from source and publishes that source, as its GPL-2.0 licence requires. |
 | Apple's Virtualization framework | macOS provides it for running VMs. |
+| Apple's AppKit | It draws the app's window and controls. |
 | Apple's networking, for HTTPS downloads | Blood's TLS is unaudited, so image downloads use the system's. |
 | A C library inside the guest | Blood's Linux programs link against musl. |
 | Git | Pulo runs the installed `git` for worktrees. |
@@ -340,6 +341,10 @@ One window. The left side lists projects and their workspaces. The right side sh
 - **Keyboard:** `⌘N` new, `⌘R` reset, `⌘⌫` destroy, `⌘L` logs, arrow keys to move
 - **Confirmation:** destroy always asks; reset asks only when it would discard code
 
+The window is made of AppKit's own controls, called from Blood, not drawn by us. That gives it the Mac's sidebar, toolbar, menus, light and dark mode and accessibility, and a tenth of the memory of the first experiment.
+
+Remove looks for unsaved work again after you say yes, and asks once more if an agent has changed something meanwhile.
+
 Visual direction: black and white, one restrained accent, no gradients or glow. Closing the window leaves the daemon running.
 
 ## Workspace lifecycle
@@ -423,13 +428,16 @@ State is in SQLite, with foreign keys turned on for every connection. App logs r
 ```text
 pulo/
 ├── apps/cli/               # pulo: commands, daemon and MCP server
-├── apps/desktop/           # Mac app
+├── apps/mac/               # Mac app: model (what it knows), view (the window)
 ├── apps/guest/             # pulo-guest: the Linux side
-├── packages/api/           # shared request, response and event types
-├── packages/engine/        # VM, images, containers, disks
-├── packages/workspace/     # manifest, lifecycle, recovery
-├── packages/supervisor/    # processes, ports, health, logs, proxy
-├── packages/store/         # SQLite
+├── packages/appkit/        # the Mac's own controls, from Blood
+├── packages/client/        # the daemon's shapes and requests, for the CLI and the app
+├── packages/daemon/        # the API, lifecycle, processes, ports, recovery, SQLite
+├── packages/manifest/      # pulo.yaml
+├── packages/boxes/         # boxes: a VM's settings, disk and services
+├── packages/engine/        # the process that runs one VM
+├── packages/image/         # downloads and keeps container images
+├── packages/vz/            # Apple's Virtualization framework
 ├── guest/kernel/           # kernel config and build script
 ├── examples/demo-app/      # used by the demo and tests
 ├── examples/deploy/        # Compose template and its test
@@ -471,6 +479,8 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 ### M4: Mac app
 
 **Done when** every designed state renders in a test, and the app follows a reset started from the CLI.
+
+The functions are done and tested. Left: the final look, an icon, VoiceOver and keyboard checks by hand.
 
 ### Compose export
 

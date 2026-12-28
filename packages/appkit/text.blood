@@ -1,0 +1,149 @@
+/// The log view and the pop-up button.
+namespace appkit
+
+/// Read-only monospaced text: selectable, searchable with ⌘F, and following its end while the
+/// person is looking at the end.
+@derive(Copy)
+pub struct LogView {
+    priv scroll: Obj,
+    priv text: Obj,
+}
+
+/// A scrolling text view that cannot be edited, in the small monospaced system font.
+fn mono_text() -> Obj needs { Raw } {
+    let scroll = Cocoa.scrollable_text(Cocoa.text_view_class())
+    let text = Cocoa.document(scroll)
+    Cocoa.set_editable(text, false)
+    Cocoa.set_selectable(text, true)
+    Cocoa.set_rich(text, false)
+    Cocoa.set_undo(text, false)
+    style_mono(text)
+    scroll
+}
+
+fn style_mono(text: Obj) needs { Raw } {
+    let size = Cocoa.small_size(Cocoa.font_class())
+    Cocoa.set_font(text, Cocoa.mono_font(Cocoa.font_class(), size, 0.0))
+    Cocoa.set_text_color(text, Cocoa.label_color(Cocoa.color_class()))
+}
+
+pub fn App.log_view(_a: App) -> LogView needs { Ui } {
+    objc.with_autorelease_pool() {
+        let scroll = keep(mono_text())
+        let text = Cocoa.document(scroll)
+        Cocoa.set_find_bar(text, true)
+        Cocoa.set_incremental(text, true)
+        LogView { scroll, text }
+    }
+}
+
+pub fn LogView.view(l: LogView) -> View { View { o: l.scroll, fill: true } }
+
+fn at_end(l: LogView) -> bool needs { Raw } {
+    let seen = Cocoa.visible_rect(l.scroll)
+    let tall = Cocoa.bounds(l.text).size.height
+    seen.size.height <= 0.0 || seen.origin.y + seen.size.height >= tall - 4.0
+}
+
+/// Runs `change`, then stays at the end if it was there, and where it was if not.
+fn follow(l: LogView, change: || -> () from { change }) needs { Raw } {
+    let at = scroll_origin(l.scroll)
+    // Making the window smaller leaves the end below the fold without the person having scrolled:
+    // still where the last change left it counts as at the end.
+    let stay = at_end(l) || hung_str(l.text, c"left") == "${at.y}"
+    change()
+    Cocoa.layout_now(l.scroll)
+    if stay {
+        Cocoa.scroll_to_end(l.text, .None)
+        hang_str(l.text, c"left", "${scroll_origin(l.scroll).y}")
+    } else {
+        unhang(l.text, c"left")
+        scroll_back(l.scroll, at)
+    }
+}
+
+/// Replaces the text. Does nothing when it is the same, so a person's selection survives.
+/// AppKit (macOS 26 and 27) keeps 3 to 4 KB for each new text it lays out; asking it to draw
+/// the old way would instead hold the whole log as a picture, about 100 MB for 500 lines.
+pub fn LogView.set(l: LogView, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if read(Cocoa.text_of(l.text)) == text { return }
+        follow(l) {
+            Cocoa.set_text(l.text, ns(text))
+            style_mono(l.text)
+        }
+    }
+}
+
+pub fn LogView.append(l: LogView, more: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if more.is_empty() { return }
+        follow(l) {
+            Cocoa.append_string(Cocoa.mutable_string(Cocoa.storage(l.text)), ns(more))
+            style_mono(l.text)
+        }
+    }
+}
+
+pub fn LogView.text(l: LogView) -> str needs { Ui } {
+    objc.with_autorelease_pool() { read(Cocoa.text_of(l.text)) }
+}
+
+pub fn LogView.at_end(l: LogView) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { at_end(l) }
+}
+
+/// The same as the person scrolling to the top. For tests.
+pub fn LogView.scroll_to_top(l: LogView) needs { Ui } {
+    objc.with_autorelease_pool() { scroll_back(l.scroll, objc.CgPoint.zero()) }
+}
+
+/// A button showing one name out of a list.
+@derive(Copy)
+pub struct Popup {
+    priv me: Obj,
+    priv button: Obj,
+}
+
+/// `id` is what its `Chosen` events carry.
+pub fn App.popup(a: App, id: i64) -> Popup needs { Ui } {
+    objc.with_autorelease_pool() {
+        // Not autoreleased: the handle holds it.
+        let button = Cocoa.init_popup(Cocoa.alloc(Cocoa.popup_class()), zero_rect(), false)
+        Cocoa.set_tag(button, id)
+        Cocoa.set_target(button, .Some(a.me))
+        Cocoa.set_action(button, sel(c"act:"))
+        Popup { me: a.me, button }
+    }
+}
+
+pub fn Popup.view(p: Popup) -> View { View { o: p.button, fill: false } }
+
+/// Shows `names` with the one at `chosen` showing. Sends no event.
+pub fn Popup.set(p: Popup, names: [str], chosen: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let signature = std.bytes.Bytes.new()
+        for name in names { add(mut signature, name) }
+        let whole = signature.to_str() ?? ""
+        if hung(p.button, c"signature") is .None || hung_str(p.button, c"signature") != whole {
+            hang_str(p.button, c"signature", whole)
+            fill_popup(p.button, names)
+        }
+        if chosen < names.len() { Cocoa.select_item(p.button, chosen.to_i64()) }
+    }
+}
+
+/// Through the menu, because the button's own calls drop names that repeat.
+fn fill_popup(button: Obj, names: [str]) needs { Raw } {
+    Cocoa.remove_all(button)
+    let menu = Cocoa.menu_of(button)
+    for name in names { Cocoa.add_item(menu, new_menu_item(name, .None, "")) }
+}
+
+/// The same as picking the name. For tests.
+pub fn Popup.choose(p: Popup, index: u64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.select_item(p.button, index.to_i64())
+        let _ = Cocoa.send_action(Cocoa.shared_app(Cocoa.app_class()), sel(c"act:"), .Some(p.me), .Some(p.button))
+    }
+}

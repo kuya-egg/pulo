@@ -17,6 +17,8 @@ blood build pulo.main --release -o "$work/pulo"
 # macOS only lets a signed program start a VM.
 codesign --sign - --force --entitlements apps/cli/entitlements.plist "$work/pulo"
 # cp -c makes an instant copy; renaming over the old files leaves running boxes theirs.
-cp -c "$cache/kernel/Image" "$cache/empty.ext4" "$work/"
-mv -f "$work/init.cpio" "$work/Image" "$work/empty.ext4" dist/lib/
+cp -c "$cache/kernel/Image" "$work/"
+tools/pack-disk.py "$cache/empty.ext4" "$work/empty.disk"
+rm -f dist/lib/empty.ext4
+mv -f "$work/init.cpio" "$work/Image" "$work/empty.disk" dist/lib/
 mv -f "$work/pulo" dist/pulo

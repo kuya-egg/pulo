@@ -1,0 +1,28 @@
+namespace client
+
+test "a reply is read whole, however it is framed" {
+    let plain = std.bytes.of_str("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}")
+    assert parse_reply(plain.view_of(), false) is .Some(r) && r.status == 202 && r.body == "{}"
+    assert parse_reply(plain.view_of()[0..plain.len() - 1], false) is .None
+    let chunks = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    assert parse_reply(chunks.view_of(), false) is .Some(r) && r.body == "{}"
+    let until_close = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhi")
+    assert parse_reply(until_close.view_of(), false) is .None
+    assert parse_reply(until_close.view_of(), true) is .Some(r) && r.body == "hi"
+}
+
+test "answers may hold more than we read, and nothing for an error" {
+    let op = std.json.decode<Operation>(r#"{"id":1,"workspace":2,"kind":"stop","status":"done","steps":[],"error":null,"notes":[]}"#)?
+    assert op.error is .None && op.status == "done"
+}
+
+test "refusals carry the exit code" {
+    assert exit_code("uncommitted_changes") == 4 && exit_code("dependency_missing") == 3 && exit_code("invalid_name") == 2 && exit_code("not_found") == 1
+}
+
+test "terminal codes are taken out" {
+    assert clean("\x1b[1;32mok\x1b[0m\r\n\x1b]0;title\x07done\x07", true) == "ok\ndone"
+    assert clean("a\nb\tc\u{9b}31m\u{202e}d", false) == "a b c31md"
+    assert visible("rm x\u{202e}") == "rm x\\xe2\\x80\\xae" && visible("é ok ✓ 日本") == "é ok ✓ 日本"
+    for hidden in ["./run\u{200b}.sh", "a\u{a0}b", "a\u{2028}b", "a\u{feff}b", "a\u{e0041}b", "a\u{3164}b", "a\u{200f}b"] { assert visible(hidden) != hidden && visible(hidden).contains("\\x") }
+}

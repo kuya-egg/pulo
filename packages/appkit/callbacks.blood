@@ -1,0 +1,170 @@
+/// The Objective-C classes made here, and the methods AppKit calls on them. A callback has no
+/// state of its own: what it needs hangs on the object it gets, and what it saw goes to the queue.
+namespace appkit
+
+fn controller_class() -> objc.ObjcClass needs { Raw } {
+    if objc.Runtime.get_class(c"AppKitController") is .Some(c) { c } else { Cocoa.object_class() }
+}
+
+fn table_class_of_ours() -> objc.ObjcClass needs { Raw } {
+    if objc.Runtime.get_class(c"AppKitTable") is .Some(c) { c } else { Cocoa.table_class() }
+}
+
+fn flipped_class() -> objc.ObjcClass needs { Raw } {
+    if objc.Runtime.get_class(c"AppKitFlipped") is .Some(c) { c } else { Cocoa.view_class() }
+}
+
+fn method<F>(c: objc.ObjcClass, name: std.ffi.CStr, f: std.ffi.CFn<F>, types: std.ffi.CStr) needs { Raw } {
+    let _ = Cocoa.add_method(c, sel(name), f.raw(), types)
+}
+
+/// Makes the classes, once.
+fn register() needs { Raw } {
+    if Cocoa.new_class(Cocoa.object_class(), c"AppKitController", 0) is .Some(c) {
+        method(c, c"act:", Cocoa.act_callback(), c"v@:@")
+        method(c, c"doubled:", Cocoa.double_callback(), c"v@:@")
+        method(c, c"answer:", Cocoa.answer_callback(), c"v@:@")
+        method(c, c"numberOfRowsInTableView:", Cocoa.rows_callback(), c"q@:@")
+        method(c, c"tableView:viewForTableColumn:row:", Cocoa.cell_callback(), c"@@:@@q")
+        method(c, c"tableView:isGroupRow:", Cocoa.group_callback(), c"B@:@q")
+        method(c, c"tableView:shouldSelectRow:", Cocoa.selectable_callback(), c"B@:@q")
+        method(c, c"tableViewSelectionDidChange:", Cocoa.selected_callback(), c"v@:@")
+        method(c, c"tableView:sortDescriptorsDidChange:", Cocoa.sorted_callback(), c"v@:@@")
+        method(c, c"toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:", Cocoa.item_callback(), c"@@:@@B")
+        method(c, c"toolbarDefaultItemIdentifiers:", Cocoa.items_callback(), c"@@:@")
+        method(c, c"toolbarAllowedItemIdentifiers:", Cocoa.items_callback(), c"@@:@")
+        method(c, c"windowShouldClose:", Cocoa.close_callback(), c"B@:@")
+        method(c, c"windowDidEndSheet:", Cocoa.ended_callback(), c"v@:@")
+        method(c, c"panel:validateURL:error:", Cocoa.chose_callback(), c"B@:@@^@")
+        method(c, c"applicationShouldTerminate:", Cocoa.terminate_callback(), c"Q@:@")
+        method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Cocoa.reopen_callback(), c"B@:@B")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.table_class(), c"AppKitTable", 0) is .Some(c) {
+        method(c, c"copy:", Cocoa.copy_callback(), c"v@:@")
+        method(c, c"menuForEvent:", Cocoa.menu_callback(), c"@@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.view_class(), c"AppKitFlipped", 0) is .Some(c) {
+        method(c, c"isFlipped", Cocoa.flipped_callback(), c"B@:")
+        Cocoa.register_class(c)
+    }
+}
+
+/// Menu items, toolbar items, form buttons and pop-ups.
+@c_fn("appkit_act") pub fn on_act(me: Obj, _cmd: objc.ObjcSel, sender: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        if Cocoa.is_a(sender, Cocoa.popup_class()) {
+            emit(me, "chosen", Cocoa.tag(sender), Cocoa.selected_item(sender), [])
+        } else {
+            emit(me, "command", Cocoa.tag(sender), 0, [])
+        }
+    }
+}
+
+@c_fn("appkit_double") pub fn on_double(me: Obj, _cmd: objc.ObjcSel, table: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let row = Cocoa.clicked_row(table)
+        if row >= 0 && !is_header(table, row) { emit(me, "double", Cocoa.tag(table), origin(table, row), []) }
+    }
+}
+
+@c_fn("appkit_answer") pub fn on_answer(me: Obj, _cmd: objc.ObjcSel, button: Obj) {
+    provide { Cocoa, objc.Runtime } { answered(me, button) }
+}
+
+@c_fn("appkit_rows") pub fn on_rows(_me: Obj, _cmd: objc.ObjcSel, table: Obj) -> i64 {
+    provide { Cocoa, objc.Runtime } {
+        if hung(table, c"rows") is .Some(rows) { Cocoa.count(rows).to_i64() } else { 0 }
+    }
+}
+
+@c_fn("appkit_cell") pub fn on_cell(_me: Obj, _cmd: objc.ObjcSel, table: Obj, column: Option<Obj>, row: i64) -> Obj {
+    provide { Cocoa, objc.Runtime } {
+        // A header row has no column.
+        if column is .Some(c) && hung(table, c"columns") is .Some(_) { data_cell(table, c, row) } else { side_cell(table, row) }
+    }
+}
+
+@c_fn("appkit_group") pub fn on_group(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> bool {
+    provide { Cocoa, objc.Runtime } { is_header(table, row) }
+}
+
+@c_fn("appkit_selectable") pub fn on_selectable(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> bool {
+    provide { Cocoa, objc.Runtime } { !is_header(table, row) }
+}
+
+@c_fn("appkit_selected") pub fn on_selected(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let table = notification_object(note)
+        let row = Cocoa.selected_row(table)
+        // `quiet` is set while the program itself changes the selection.
+        if hung(table, c"quiet") is .None && row >= 0 && !is_header(table, row) {
+            emit(me, "selected", Cocoa.tag(table), origin(table, row), [])
+        }
+    }
+}
+
+@c_fn("appkit_sorted") pub fn on_sorted(_me: Obj, _cmd: objc.ObjcSel, table: Obj, _old: Option<Obj>) {
+    provide { Cocoa, objc.Runtime } { arrange(table) }
+}
+
+@c_fn("appkit_item") pub fn on_item(_me: Obj, _cmd: objc.ObjcSel, bar: Obj, id: Obj, _now: bool) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        if hung(bar, c"items") is .Some(items) { Cocoa.lookup(items, id) } else { .None }
+    }
+}
+
+@c_fn("appkit_items") pub fn on_items(_me: Obj, _cmd: objc.ObjcSel, bar: Obj) -> Obj {
+    provide { Cocoa, objc.Runtime } { hung(bar, c"order") ?? new_list() }
+}
+
+@c_fn("appkit_should_close") pub fn on_should_close(me: Obj, _cmd: objc.ObjcSel, _window: Obj) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        emit(me, "closed", 0, 0, [])
+        true
+    }
+}
+
+@c_fn("appkit_sheet_ended") pub fn on_sheet_ended(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
+    provide { Cocoa, objc.Runtime } { panel_ended(me, notification_object(note)) }
+}
+
+/// Only Open asks this of a folder panel's delegate, never Cancel: that is how the two differ.
+@c_fn("appkit_chose") pub fn on_chose(_me: Obj, _cmd: objc.ObjcSel, panel: Obj, url: Obj, _error: u64) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        hang(panel, c"chosen", Cocoa.url_path(url))
+        true
+    }
+}
+
+@c_fn("appkit_terminate") pub fn on_terminate(me: Obj, _cmd: objc.ObjcSel, _app: Obj) -> u64 {
+    provide { Cocoa, objc.Runtime } {
+        // NSTerminateNow. Anything else would also call off a logout, which waits for this answer.
+        if hung_str(me, c"quits") == "yes" { return 1 }
+        emit(me, "quit", 0, 0, [])
+        // NSTerminateCancel: ending the program is the caller's job.
+        0
+    }
+}
+
+@c_fn("appkit_reopen") pub fn on_reopen(me: Obj, _cmd: objc.ObjcSel, _app: Obj, _visible: bool) -> bool {
+    provide { Cocoa, objc.Runtime } {
+        emit(me, "reopen", 0, 0, [])
+        true
+    }
+}
+
+@c_fn("appkit_copy") pub fn on_copy(table: Obj, _cmd: objc.ObjcSel, _sender: Option<Obj>) {
+    provide { Cocoa, objc.Runtime } { copy_rows(table) }
+}
+
+/// Right-click or Control-click. Tables without row menus keep their own answer: none.
+@c_fn("appkit_menu") pub fn on_menu(table: Obj, _cmd: objc.ObjcSel, event: Obj) -> Option<Obj> {
+    provide { Cocoa, objc.Runtime } {
+        let at = Cocoa.convert_point(table, Cocoa.event_location(event), .None)
+        row_menu(table, Cocoa.row_at(table, at))
+    }
+}
+
+@c_fn("appkit_flipped") pub fn on_flipped(_me: Obj, _cmd: objc.ObjcSel) -> bool { true }

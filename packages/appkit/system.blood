@@ -1,0 +1,50 @@
+/// The Mac around the app: browser, Finder and clipboard.
+namespace appkit
+
+/// Opens `url` in the browser; false when it is not an address that can be opened.
+pub fn App.open_url(_a: App, url: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(address) = Cocoa.url(Cocoa.url_class(), ns(url)) else { return false }
+        Cocoa.open_url(Cocoa.workspace(Cocoa.workspace_class()), address)
+    }
+}
+
+/// Shows the folder selected in a Finder window; false when it is not there.
+pub fn App.reveal(_a: App, path: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.select_file(Cocoa.workspace(Cocoa.workspace_class()), ns(path), ns(""))
+    }
+}
+
+fn board(me: Obj) -> Obj needs { Raw } {
+    let name = hung_str(me, c"board")
+    if name.is_empty() {
+        Cocoa.general_pasteboard(Cocoa.pasteboard_class())
+    } else {
+        Cocoa.named_pasteboard(Cocoa.pasteboard_class(), ns(name))
+    }
+}
+
+fn put_clipboard(me: Obj, text: str) needs { Raw } {
+    let it = board(me)
+    let _ = Cocoa.clear_pasteboard(it)
+    let _ = Cocoa.set_pasted(it, ns(text), ns("public.utf8-plain-text"))
+}
+
+pub fn App.set_clipboard(a: App, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { put_clipboard(a.me, text) }
+}
+
+/// The clipboard's text, "" when it holds none.
+pub fn App.clipboard(a: App) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.pasted(board(a.me), ns("public.utf8-plain-text")) is .Some(t) { read(t) } else { "" }
+    }
+}
+
+/// Removes a private clipboard from the Mac, at the end of a test.
+pub fn App.drop_private_clipboard(a: App) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if !hung_str(a.me, c"board").is_empty() { Cocoa.release_pasteboard(board(a.me)) }
+    }
+}

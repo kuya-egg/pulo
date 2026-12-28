@@ -1,0 +1,328 @@
+/// A scrolling column of headings, name and value rows, rows with buttons and paragraphs.
+/// Every text wraps, so a narrow window makes it taller instead of cutting it off.
+namespace appkit
+
+/// A button in a row of a form. It sends `Command { id }`, with ids above 0.
+/// Without a title it shows its symbol, and `label` says what it does.
+pub struct Button {
+    id: i64,
+    title: str = "",
+    symbol: str = "",
+    label: str = "",
+    enabled: bool = true,
+}
+
+pub enum FormItem {
+    Heading { text: str },
+    /// The value can be selected and copied.
+    Pair { name: str, value: str },
+    Row { symbol: str, title: str, detail: str, buttons: Vec<Button> },
+    Paragraph { text: str },
+}
+
+@derive(Copy)
+pub struct Form {
+    priv me: Obj,
+    priv scroll: Obj,
+    priv stack: Obj,
+}
+
+pub fn App.form(a: App) -> Form needs { Ui } {
+    objc.with_autorelease_pool() {
+        let scroll = keep(make(Cocoa.scroll_class()))
+        Cocoa.set_vertical_scroller(scroll, true)
+        Cocoa.set_autohides(scroll, true)
+        Cocoa.set_draws_background(scroll, false)
+        // Flipped, so that the content starts at the top.
+        let page = make(flipped_class())
+        manual(page)
+        Cocoa.set_document(scroll, page)
+        let clip = Cocoa.content_view(scroll)
+        pin(Cocoa.leading(page), Cocoa.leading(clip), 0.0)
+        pin(Cocoa.trailing(page), Cocoa.trailing(clip), 0.0)
+        pin(Cocoa.top(page), Cocoa.top(clip), 0.0)
+        let stack = keep(column_stack(8.0))
+        manual(stack)
+        Cocoa.add_subview(page, stack)
+        pin(Cocoa.leading(stack), Cocoa.leading(page), 20.0)
+        pin(Cocoa.trailing(stack), Cocoa.trailing(page), -20.0)
+        pin(Cocoa.top(stack), Cocoa.top(page), 16.0)
+        pin(Cocoa.bottom(page), Cocoa.bottom(stack), 16.0)
+        Form { me: a.me, scroll, stack }
+    }
+}
+
+pub fn Form.view(f: Form) -> View { View { o: f.scroll, fill: true } }
+
+fn column_stack(spacing: f64) -> Obj needs { Raw } {
+    let stack = make(Cocoa.stack_class())
+    Cocoa.set_orientation(stack, 1)
+    Cocoa.set_alignment(stack, 5)
+    Cocoa.set_spacing(stack, spacing)
+    stack
+}
+
+fn row_stack(alignment: i64) -> Obj needs { Raw } {
+    let stack = make(Cocoa.stack_class())
+    Cocoa.set_alignment(stack, alignment)
+    Cocoa.set_spacing(stack, 8.0)
+    stack
+}
+
+fn paragraph(text: str) -> Obj needs { Raw } {
+    let field = Cocoa.wrapping_label(Cocoa.field_class(), ns(text))
+    // Let the width come from the window, not from the longest line.
+    Cocoa.set_resistance(field, 250.0, 0)
+    field
+}
+
+fn secondary(field: Obj) needs { Raw } { Cocoa.set_text_color(field, Cocoa.secondary_color(Cocoa.color_class())) }
+
+/// Replaces the content, keeping the scroll position. Does nothing when it is the same.
+///
+/// Rows are updated in place when the items are of the same kinds as before, and otherwise taken
+/// from those set aside earlier. That keeps a selection while values change, and it has to: AppKit
+/// (macOS 26 and 27) keeps a little memory for every text field ever made, even once freed.
+pub fn Form.set(f: Form, items: [FormItem]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let whole = signature_of(items)
+        if hung(f.stack, c"signature") is .Some(_) && hung_str(f.stack, c"signature") == whole { return }
+        hang_str(f.stack, c"signature", whole)
+        let at = scroll_origin(f.scroll)
+
+        let shown = Cocoa.arranged(f.stack)
+        let rows: Vec<Obj> = []
+        for i in 0..Cocoa.count(shown) { rows.push(Cocoa.at(shown, i)) }
+        let same_kinds = rows.len() == items.len()
+        for i in 0..items.len() {
+            if same_kinds && hung_str(rows[i], c"shape") != shape_of(items[i]) { same_kinds = false }
+        }
+        if same_kinds {
+            for i in 0..items.len() { update(rows[i], items[i]) }
+        } else {
+            let spare = hung(f.stack, c"spare") ?? new_dict()
+            hang(f.stack, c"spare", spare)
+            for row in rows {
+                Cocoa.push(set_aside(spare, hung_str(row, c"shape")), row)
+                Cocoa.remove_from_superview(row)
+            }
+            for item in items {
+                let shape = shape_of(item)
+                let kept = set_aside(spare, shape)
+                let n = Cocoa.count(kept)
+                let row = if n > 0 {
+                    let row = auto(keep(Cocoa.at(kept, n - 1)))
+                    Cocoa.remove_at(kept, n - 1)
+                    row
+                } else {
+                    let row = build(f.me, item)
+                    hang_str(row, c"shape", shape)
+                    row
+                }
+                update(row, item)
+                Cocoa.add_arranged(f.stack, row)
+                pin(Cocoa.width(row), Cocoa.width(f.stack), 0.0)
+            }
+        }
+        Cocoa.layout_now(f.scroll)
+        scroll_back(f.scroll, at)
+    }
+}
+
+fn set_aside(spare: Obj, shape: str) -> Obj needs { Raw } {
+    let key = ns(shape)
+    if Cocoa.lookup(spare, key) is .Some(list) { return list }
+    let list = new_list()
+    Cocoa.put(spare, list, key)
+    list
+}
+
+/// How a button looks, which decides what it is made with.
+fn style_of(b: Button) -> str needs { Raw } {
+    let drawn = symbol(b.symbol, "") is .Some(_)
+    if !drawn { "t" } else if b.title.is_empty() { "i" } else { "b" }
+}
+
+/// Items with the same shape can show each other's content in the same views.
+fn shape_of(item: FormItem) -> str needs { Raw } {
+    match item {
+        .Heading { .. } => "h",
+        .Paragraph { .. } => "p",
+        .Pair { .. } => "v",
+        .Row { symbol: icon, detail, buttons, .. } => {
+            let s = std.bytes.Bytes.new()
+            s.push_byte(114)
+            if symbol(icon, "") is .Some(_) { s.push_byte(33) }
+            if !detail.is_empty() { s.push_byte(100) }
+            for b in buttons { s.push_str(style_of(b)) }
+            s.to_str() ?? ""
+        }
+    }
+}
+
+/// The views of an item, empty; `update` fills them. `parts` lists those that change.
+fn build(me: Obj, item: FormItem) -> Obj needs { Raw } {
+    let parts = new_list()
+    let row = match item {
+        .Heading { .. } => {
+            let field = paragraph("")
+            Cocoa.set_font(field, Cocoa.text_style(Cocoa.font_class(), ns("UICTFontTextStyleHeadline"), new_dict()))
+            Cocoa.push(parts, field)
+            field
+        }
+        .Paragraph { .. } => {
+            let field = paragraph("")
+            Cocoa.push(parts, field)
+            field
+        }
+        .Pair { .. } => pair_row(parts),
+        .Row { symbol: icon, detail, buttons, .. } => button_row(me, parts, icon, !detail.is_empty(), buttons.view_of()),
+    }
+    hang(row, c"parts", parts)
+    row
+}
+
+fn put_text(field: Obj, text: str) needs { Raw } {
+    // Leaving an unchanged value alone keeps what the person selected in it.
+    if read(Cocoa.string_value(field)) != text { Cocoa.set_string_value(field, ns(text)) }
+}
+
+fn update(row: Obj, item: FormItem) needs { Raw } {
+    let .Some(parts) = hung(row, c"parts") else { return }
+    match item {
+        .Heading { text } => put_text(Cocoa.at(parts, 0), text),
+        .Paragraph { text } => put_text(Cocoa.at(parts, 0), text),
+        .Pair { name, value } => {
+            put_text(Cocoa.at(parts, 0), name)
+            put_text(Cocoa.at(parts, 1), value)
+            Cocoa.set_accessibility(Cocoa.at(parts, 1), ns("$name: $value"))
+        }
+        .Row { symbol: icon, title, detail, buttons } => {
+            let next = 0u64
+            if symbol(icon, "") is .Some(image) {
+                Cocoa.set_image(Cocoa.at(parts, next), .Some(image))
+                next += 1
+            }
+            put_text(Cocoa.at(parts, next), title)
+            next += 1
+            if !detail.is_empty() {
+                put_text(Cocoa.at(parts, next), detail)
+                next += 1
+            }
+            for b in buttons {
+                dress_button(Cocoa.at(parts, next), b, title)
+                next += 1
+            }
+        }
+    }
+}
+
+fn dress_button(button: Obj, b: Button, row_title: str) needs { Raw } {
+    let spoken = if !b.label.is_empty() { b.label.clone() } else if !b.title.is_empty() { b.title.clone() } else { b.symbol.clone() }
+    let style = style_of(b)
+    if style != "i" { Cocoa.set_title(button, ns(if b.title.is_empty() { spoken } else { b.title })) }
+    if style != "t" && symbol(b.symbol, if style == "i" { spoken } else { "" }) is .Some(image) { Cocoa.set_image(button, .Some(image)) }
+    Cocoa.set_tag(button, b.id)
+    Cocoa.set_enabled(button, b.enabled)
+    // Which row the button belongs to, said as well as shown.
+    Cocoa.set_accessibility(button, ns("$spoken, $row_title"))
+    Cocoa.set_tooltip(button, ns(spoken))
+}
+
+fn signature_of(items: [FormItem]) -> str {
+    let s = std.bytes.Bytes.new()
+    for item in items {
+        match item {
+            .Heading { text } => { add(mut s, "h"); add(mut s, text) }
+            .Paragraph { text } => { add(mut s, "p"); add(mut s, text) }
+            .Pair { name, value } => { add(mut s, "v"); add(mut s, name); add(mut s, value) }
+            .Row { symbol, title, detail, buttons } => {
+                add(mut s, "r"); add(mut s, symbol); add(mut s, title); add(mut s, detail)
+                for b in buttons {
+                    add(mut s, "${b.id} ${b.enabled}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label)
+                }
+            }
+        }
+    }
+    s.to_str() ?? ""
+}
+
+fn add(mut s: std.bytes.Bytes, part: str) {
+    s.push_str(part)
+    s.push_byte(31)
+}
+
+fn pair_row(parts: Obj) -> Obj needs { Raw } {
+    let row = row_stack(12)
+    let left = paragraph("")
+    secondary(left)
+    Cocoa.set_selectable(left, false)
+    Cocoa.add_arranged(row, left)
+    pin_size(Cocoa.width(left), 160.0)
+    let right = paragraph("")
+    Cocoa.set_hugging(right, 1.0, 0)
+    Cocoa.add_arranged(row, right)
+    Cocoa.push(parts, left)
+    Cocoa.push(parts, right)
+    row
+}
+
+fn button_row(me: Obj, parts: Obj, icon: str, detailed: bool, buttons: [Button]) -> Obj needs { Raw } {
+    let row = row_stack(10)
+    if symbol(icon, "") is .Some(image) {
+        let picture = Cocoa.image_view(Cocoa.image_view_class(), image)
+        Cocoa.add_arranged(row, picture)
+        pin_size(Cocoa.width(picture), 20.0)
+        Cocoa.push(parts, picture)
+    }
+    let texts = column_stack(2.0)
+    Cocoa.set_hugging(texts, 1.0, 0)
+    Cocoa.set_resistance(texts, 250.0, 0)
+    Cocoa.add_arranged(row, texts)
+    let top_line = paragraph("")
+    Cocoa.add_arranged(texts, top_line)
+    pin(Cocoa.width(top_line), Cocoa.width(texts), 0.0)
+    Cocoa.push(parts, top_line)
+    if detailed {
+        let under = paragraph("")
+        secondary(under)
+        Cocoa.add_arranged(texts, under)
+        pin(Cocoa.width(under), Cocoa.width(texts), 0.0)
+        Cocoa.push(parts, under)
+    }
+    for b in buttons {
+        let button = if style_of(b) == "i" && symbol(b.symbol, b.label) is .Some(image) {
+            Cocoa.image_button(Cocoa.button_class(), image, me, sel(c"act:"))
+        } else {
+            Cocoa.button(Cocoa.button_class(), ns(b.title), me, sel(c"act:"))
+        }
+        // Texts wrap before a button gets cut.
+        Cocoa.set_resistance(button, 1000.0, 0)
+        Cocoa.set_hugging(button, 750.0, 0)
+        Cocoa.add_arranged(row, button)
+        Cocoa.push(parts, button)
+    }
+    row
+}
+
+/// The same as clicking the button with this id; false when missing or disabled. For tests.
+pub fn Form.press(f: Form, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.view_with_tag(f.stack, id) is .Some(button) && Cocoa.is_enabled(button) {
+            Cocoa.perform_click(button, .None)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// How far down the form is scrolled. For tests.
+pub fn Form.scrolled(f: Form) -> f64 needs { Ui } {
+    objc.with_autorelease_pool() { scroll_origin(f.scroll).y }
+}
+
+/// The same as scrolling to `y`. For tests.
+pub fn Form.scroll_to(f: Form, y: f64) needs { Ui } {
+    objc.with_autorelease_pool() { scroll_back(f.scroll, objc.CgPoint.new(0.0, y)) }
+}

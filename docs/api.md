@@ -17,6 +17,8 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | Call | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/status` | | `{"version", "pid"}` |
+| `GET /v1/overview` | | `{"projects": [Project], "workspaces": [Workspace]}`: everything, for one look |
+| `GET /v1/disk` | | `{"bytes", "free"}`: what boxes, seeds, images and logs take, and what the disk has left. Code isn't counted, and copies that share their blocks are each counted whole. 0 when it can't be told |
 | `POST /v1/projects/open` | `{"dir"}` | `{"project", "workspace"}`; `workspace` is the name when `dir` is inside one, else `""` |
 | `POST /v1/projects/{p}/trust` | `{"commands": [...]}` | `{"project"}`, only while these are exactly the current commands |
 | `GET /v1/projects/{p}/workspaces` | | `{"workspaces": [Workspace]}` |

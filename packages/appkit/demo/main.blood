@@ -1,0 +1,475 @@
+/// appkit_demo                 the window, to try by hand (quit with ⌘Q)
+/// appkit_demo --test [DIR]    presses every piece and checks the events; a picture goes to DIR
+/// appkit_demo --shots DIR     screenshots of every state, light and dark, into DIR
+namespace appkit_demo
+
+priv extern service Posix {
+    fn getpid() -> i32 = "getpid"
+    fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut into: [u64]) -> i32 = "proc_pid_rusage"
+}
+
+const SIDE: i64 = 1
+const TABLE: i64 = 2
+const PICK_LOG: i64 = 3
+
+const NEW: i64 = 10
+const LOGS: i64 = 11
+const ASK: i64 = 12
+const FORM: i64 = 13
+const TEXT: i64 = 14
+const FOLDER: i64 = 15
+const PAGE: i64 = 16
+const OFF: i64 = 17
+const RESET: i64 = 20
+const TRASH: i64 = 21
+
+struct Ui {
+    app: appkit.App,
+    window: appkit.Window,
+    side: appkit.Sidebar,
+    table: appkit.Table,
+    form: appkit.Form,
+    log: appkit.LogView,
+    pick: appkit.Popup,
+    form_shown: bool,
+}
+
+fn item(id: i64, title: str, key: str) -> appkit.MenuItem { appkit.MenuItem { id, title: title.clone(), key: key.clone() } }
+
+fn build(testing: bool) -> Ui needs { appkit.Ui } {
+    let app = appkit.App.new("Appkit Demo", dock: !testing, pasteboard: if testing { "appkit-demo-test" } else { "" })
+    app.set_menu([
+        appkit.Menu { title: "File", items: [item(NEW, "New Workspace\u{2026}", "n"), item(FOLDER, "Add Project\u{2026}", "o")] },
+        appkit.Menu { title: "Demo", items: [
+            item(ASK, "Ask a Question", "return"),
+            item(FORM, "Ask for a Form", "r"),
+            item(TEXT, "Show Long Text", ""),
+            appkit.MenuItem.line(),
+            appkit.MenuItem { title: "More", children: [item(OFF, "Cannot Be Chosen", "delete")] },
+        ] },
+        appkit.Menu { title: "View", items: [item(LOGS, "Show Logs", "l"), item(PAGE, "Table or Form", "t")] },
+    ])
+    app.set_menu_enabled(OFF, false)
+    let window = app.window(title: "agent-1", subtitle: "main \u{b7} running", autosave: if testing { "" } else { "appkit-demo" })
+    window.set_toolbar([
+        .Sidebar,
+        .Divider,
+        .Space,
+        .Button { id: RESET, symbol: "arrow.counterclockwise", label: "Reset Data", tooltip: "Put the data back as it was" },
+        .Button { id: TRASH, symbol: "trash", label: "Remove", tooltip: "Remove the workspace" },
+    ])
+    let side = app.sidebar(SIDE)
+    let table = app.table(TABLE, [
+        appkit.Column { title: "Port", width: 80.0 },
+        appkit.Column { title: "Program", width: 160.0 },
+        appkit.Column { title: "Address", width: 260.0 },
+    ])
+    let form = app.form()
+    let log = app.log_view()
+    let pick = app.popup(PICK_LOG)
+    window.set_sidebar(side.view())
+    window.set_content(form.view())
+    window.set_bottom(app.column([pick.view(), log.view()]))
+    let ui = Ui { app, window, side, table, form, log, pick, form_shown: true }
+    ui.side.set_rows(rows(3, "running").view_of())
+    ui.side.select(.Some(1))
+    ui.table.set_rows(ports().view_of())
+    ui.form.set(page(1, 0).view_of())
+    ui.pick.set(["web", "worker", "web"], 0)
+    ui.log.set(lines(40, 0))
+    ui
+}
+
+/// Two projects as ordinary rows with their workspaces under them, and a group at the end.
+fn rows(n: u64, state: str) -> Vec<appkit.SideRow> {
+    let list: Vec<appkit.SideRow> = [appkit.SideRow { symbol: "folder", title: "demo-app", menu: [item(FORM, "New Workspace\u{2026}", "")] }]
+    for i in 1..=n {
+        list.push(appkit.SideRow {
+            symbol: "shippingbox", title: "agent-$i", detail: state.clone(), level: 1,
+            menu: [item(RESET, "Reset Data", ""), appkit.MenuItem.line(), item(TRASH, "Remove\u{2026}", "")],
+        })
+    }
+    list.push(appkit.SideRow { title: "This Mac", header: true })
+    list.push(appkit.SideRow { symbol: "desktopcomputer", title: "Ports and disk" })
+    list
+}
+
+fn ports() -> Vec<Vec<str>> {
+    [["5432", "postgres", "localhost:5432"], ["80", "web 10", "http://localhost:80"], ["6379", "web 9", "localhost:6379"]]
+}
+
+fn many(n: u64, note: str) -> Vec<Vec<str>> {
+    let list: Vec<Vec<str>> = []
+    for i in 0..n { list.push(["${1000 + i}", "program $i", note.clone()]) }
+    list
+}
+
+fn page(n: u64, round: u64) -> Vec<appkit.FormItem> {
+    let items: Vec<appkit.FormItem> = [
+        .Heading { text: "Workspace" },
+        .Pair { name: "Branch", value: "pulo/agent-1" },
+        .Pair { name: "Folder", value: "/Users/someone/work/a-very-long-folder-name/that-goes-on/and-on/demo-app/.pulo/workspaces/agent-1" },
+        .Pair { name: "Uncommitted changes", value: "$round files" },
+        .Heading { text: "Services" },
+    ]
+    for i in 0..n {
+        items.push(.Row {
+            symbol: "cylinder", title: "postgres $i", detail: "running since $round, on localhost:54$i, with a detail long enough to wrap when the window is narrow",
+            buttons: [
+                appkit.Button { id: 100 + i.to_i64(), title: "Restart" },
+                appkit.Button { id: 200 + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string" },
+                appkit.Button { id: 300 + i.to_i64(), title: "Stop", enabled: false },
+            ],
+        })
+    }
+    items.push(.Paragraph { text: "Every workspace has its own copy of the data. Reset puts it back as it was when the workspace was made." })
+    items
+}
+
+fn lines(n: u64, round: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        out.push_str("$round:$i  GET /health 200 in 3 ms\n")
+    }
+    out.to_str() ?? ""
+}
+
+fn describe(e: appkit.Event) -> str {
+    match e {
+        .Command { id } => "command $id",
+        .Selected { table, row } => "selected $table $row",
+        .DoubleClicked { table, row } => "double $table $row",
+        .Chosen { popup, index } => "chosen $popup $index",
+        .Answered { sheet, button, texts } => "answered $sheet $button [${std.text.join(texts, "|")}]",
+        .Closed => "closed",
+        .Reopen => "reopen",
+        .Quit => "quit",
+    }
+}
+
+/// Does what a person's choice asks for; false to end the program.
+fn react(mut ui: Ui, e: appkit.Event) -> bool needs { appkit.Ui, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(describe(e))
+    match e {
+        .Command { id } => {
+            if id == LOGS {
+                let show = !ui.window.bottom_visible()
+                ui.window.set_bottom_visible(show)
+                ui.app.set_menu_title(LOGS, if show { "Hide Logs" } else { "Show Logs" })
+            } else if id == PAGE {
+                ui.form_shown = !ui.form_shown
+                ui.window.set_content(if ui.form_shown { ui.form.view() } else { ui.table.view() })
+            } else if id == ASK || id == RESET || id == TRASH {
+                ui.window.ask(ASK, "Remove agent-1?", "Its changes that are not committed are lost.", [
+                    appkit.Choice { title: "Remove", destructive: true },
+                    appkit.Choice { title: "Cancel", cancel: true },
+                    appkit.Choice { title: "Keep the Folder" },
+                ])
+            } else if id == FORM || id == NEW {
+                ui.window.ask_form(FORM, "New Workspace", "It gets its own branch, databases and ports.", [
+                    appkit.Field { label: "Name", placeholder: "agent-2" },
+                    appkit.Field { label: "Start from", value: "main", options: ["develop", "main"] },
+                ], [appkit.Choice { title: "Create" }, appkit.Choice { title: "Cancel", cancel: true }])
+            } else if id == TEXT {
+                ui.window.ask_text(TEXT, "Trust this project?", "It will run these commands.", lines(30, 0), [
+                    appkit.Choice { title: "Trust" },
+                    appkit.Choice { title: "Cancel", cancel: true },
+                ])
+            } else if id == FOLDER {
+                ui.window.choose_folder(FOLDER, "Add Project")
+            }
+        }
+        .Closed => {}
+        .Reopen => ui.window.show(),
+        .Quit => { return false }
+        _ => {}
+    }
+    true
+}
+
+/// Waits for the next event and compares it.
+fn expect(ui: Ui, want: str, mut failed: u64) needs { appkit.Ui, std.sys.Stdio } {
+    let got = if ui.app.next_event(if want.is_empty() { 100 } else { 3000 }) is .Some(e) { describe(e) } else { "" }
+    check(got == want, "event: wanted '$want', got '$got'", mut failed)
+}
+
+fn check(ok: bool, what: str, mut failed: u64) needs { std.sys.Stdio } {
+    if !ok {
+        std.sys.Stdio.eprintln("FAILED $what")
+        failed += 1
+    }
+}
+
+fn settle(ui: Ui) needs { appkit.Ui, std.sys.Stdio } {
+    while ui.app.next_event(150) is .Some(e) { std.sys.Stdio.eprintln("  (also ${describe(e)})") }
+}
+
+/// The process's physical footprint, the number Activity Monitor calls Memory.
+fn footprint_kb() -> u64 needs { Posix } {
+    // `struct rusage_info_v0`: a UUID, then eight counters, of which the last is `ri_phys_footprint`.
+    let usage: Vec<u64> = Vec.filled<u64>(12, 0)
+    if Posix.proc_pid_rusage(Posix.getpid(), 0, mut usage) != 0 { return 0 }
+    usage[9] / 1024
+}
+
+/// Replaces everything that changes during a long run. Every hundredth round also changes the
+/// shape (other numbers of rows and kinds of form items), as when the person switches pages.
+fn churn(ui: Ui, from: u64, to: u64) needs { appkit.Ui } {
+    for round in from..to {
+        let odd = round / 100 % 2
+        ui.form.set(page(2 + odd, round).view_of())
+        ui.side.set_rows(rows(12 + odd, "round $round").view_of())
+        ui.table.set_rows(many(20 + odd, "round $round").view_of())
+        ui.log.set(lines(500, round))
+        ui.log.append("one more line\n")
+        ui.pick.set(["web", "worker $round"], 1)
+        ui.app.set_menu_title(PAGE, "Table or Form $round")
+        ui.window.set_toolbar_item(RESET, if odd == 0 { "arrow.counterclockwise" } else { "arrow.clockwise" }, "Reset Data", "Round $round")
+        ui.window.set_title("agent-1", "round $round")
+        // Drawing is the slow part: every tenth round reaches the screen, both shapes in turn.
+        if round % 10 == 0 { while ui.app.next_event(0) is .Some(_) {} }
+    }
+}
+
+fn run_test(mut ui: Ui, shots: str) -> u64 needs { appkit.Ui, Posix, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let failed = 0u64
+    ui.window.show()
+    settle(ui)
+    check(ui.window.visible() && ui.window.number() > 0, "the window shows", mut failed)
+
+    // Sidebar.
+    check(ui.side.selected() == .Some(1), "select keeps quiet and selects", mut failed)
+    expect(ui, "", mut failed)
+    ui.side.choose(2)
+    expect(ui, "selected $SIDE 2", mut failed)
+    ui.side.choose(4)
+    expect(ui, "", mut failed)
+    check(ui.side.selected() == .Some(2), "a header cannot be selected", mut failed)
+    check(ui.side.choose_in_menu(3, RESET), "context menu", mut failed)
+    expect(ui, "selected $SIDE 3", mut failed)
+    expect(ui, "command $RESET", mut failed)
+    check(!ui.side.choose_in_menu(4, RESET), "a header has no menu", mut failed)
+    ui.side.choose(2)
+    expect(ui, "selected $SIDE 2", mut failed)
+    ui.side.set_rows(rows(5, "stopped").view_of())
+    expect(ui, "", mut failed)
+    check(ui.side.selected() == .Some(2), "new rows keep the selection", mut failed)
+
+    ui.side.set_rows(rows(60, "running").view_of())
+    settle(ui)
+    ui.side.scroll_to(300.0)
+    settle(ui)
+    let down = ui.side.scrolled()
+    ui.side.set_rows(rows(60, "stopped").view_of())
+    settle(ui)
+    ui.side.set_rows(rows(61, "stopped").view_of())
+    settle(ui)
+    check(down > 200.0 && ui.side.scrolled() == down, "new rows keep the sidebar's scroll: $down then ${ui.side.scrolled()}", mut failed)
+    check(ui.side.selected() == .Some(2), "new rows keep the selection when scrolled", mut failed)
+    ui.side.set_rows(rows(5, "stopped").view_of())
+    settle(ui)
+
+    // Table: rows are reported by where they came from, whatever the order.
+    check(ui.app.choose_menu(PAGE), "menu item", mut failed)
+    if ui.app.next_event(1000) is .Some(e) { let _ = react(mut ui, e) }
+    settle(ui)
+    ui.table.sort(1, true)
+    check(ui.table.cell(0, 1) == "postgres" && ui.table.cell(1, 1) == "web 9" && ui.table.cell(2, 1) == "web 10", "sorted by name, numbers as numbers", mut failed)
+    ui.table.sort(0, true)
+    check(ui.table.cell(0, 0) == "80", "sorted by port", mut failed)
+    ui.table.choose(0)
+    expect(ui, "selected $TABLE 1", mut failed)
+    ui.table.copy_selection()
+    check(ui.app.clipboard() == "80\tweb 10\thttp://localhost:80", "⌘C copies the row, got '${ui.app.clipboard()}'", mut failed)
+    ui.table.set_rows(many(100, "old").view_of())
+    ui.table.sort(0, true)
+    ui.table.choose(40)
+    expect(ui, "selected $TABLE 40", mut failed)
+    ui.table.scroll_to(300.0)
+    settle(ui)
+    let lower = ui.table.scrolled()
+    ui.table.set_rows(many(100, "new").view_of())
+    settle(ui)
+    ui.table.set_rows(many(101, "new").view_of())
+    expect(ui, "", mut failed)
+    check(lower > 200.0 && ui.table.scrolled() == lower, "new rows keep the table's scroll: $lower then ${ui.table.scrolled()}", mut failed)
+    ui.table.set_rows(ports().view_of())
+    check(ui.table.row_count() == 3, "three rows", mut failed)
+    ui.app.set_clipboard("copied \u{e9}")
+    check(ui.app.clipboard() == "copied \u{e9}", "clipboard reads back", mut failed)
+    ui.window.set_content(ui.form.view())
+    settle(ui)
+
+    // Form.
+    check(ui.form.press(100), "form button", mut failed)
+    expect(ui, "command 100", mut failed)
+    check(!ui.form.press(300), "a disabled form button does nothing", mut failed)
+    ui.form.set(page(20, 1).view_of())
+    ui.form.scroll_to(200.0)
+    settle(ui)
+    let at = ui.form.scrolled()
+    ui.form.set(page(20, 2).view_of())
+    settle(ui)
+    check(at > 100.0 && ui.form.scrolled() == at, "new content keeps the scroll position: $at then ${ui.form.scrolled()}", mut failed)
+    ui.form.set(page(2, 3).view_of())
+
+    // Toolbar, menu and pop-up.
+    check(ui.window.press_toolbar(RESET), "toolbar button", mut failed)
+    expect(ui, "command $RESET", mut failed)
+    ui.window.set_toolbar_enabled(RESET, false)
+    check(!ui.window.press_toolbar(RESET), "a disabled toolbar button does nothing", mut failed)
+    ui.window.set_toolbar_enabled(RESET, true)
+    check(!ui.app.choose_menu(OFF), "a disabled menu item does nothing", mut failed)
+    check(ui.app.choose_menu(LOGS), "show logs", mut failed)
+    if ui.app.next_event(1000) is .Some(e) { let _ = react(mut ui, e) }
+    check(ui.window.bottom_visible(), "logs are shown", mut failed)
+    ui.pick.choose(2)
+    expect(ui, "chosen $PICK_LOG 2", mut failed)
+    settle(ui)
+
+    // Log view.
+    ui.log.set(lines(500, 1))
+    settle(ui)
+    check(ui.log.at_end(), "a new log is at its end", mut failed)
+    ui.window.set_size(680.0, 420.0)
+    settle(ui)
+    ui.log.append("after making the window small\n")
+    settle(ui)
+    check(ui.log.at_end(), "a smaller window still follows the log", mut failed)
+    ui.window.set_size(960.0, 640.0)
+    settle(ui)
+    ui.log.scroll_to_top()
+    ui.log.append("new at the bottom\n")
+    check(!ui.log.at_end(), "a person reading further up stays there", mut failed)
+    check(ui.log.text().ends_with("new at the bottom\n"), "appended", mut failed)
+
+    if !shots.is_empty() { check(ui.window.snapshot("$shots/window.png"), "picture", mut failed) }
+
+    // Sheets.
+    ui.window.ask(ASK, "Remove agent-1?", "Its changes are lost.", [
+        appkit.Choice { title: "Remove", destructive: true },
+        appkit.Choice { title: "Cancel", cancel: true },
+    ])
+    settle(ui)
+    check(ui.window.has_sheet(), "the question is up", mut failed)
+    if !shots.is_empty() { let _ = ui.window.snapshot("$shots/behind-sheet.png") }
+    check(ui.window.answer(1), "answer", mut failed)
+    expect(ui, "answered $ASK 1 []", mut failed)
+    settle(ui)
+    check(!ui.window.has_sheet(), "the sheet is gone", mut failed)
+
+    let _ = react(mut ui, .Command { id: NEW })
+    settle(ui)
+    ui.window.type_in(0, "agent-7")
+    check(ui.window.answer(0), "create", mut failed)
+    expect(ui, "answered $FORM 0 [agent-7|main]", mut failed)
+    settle(ui)
+
+    let _ = react(mut ui, .Command { id: TEXT })
+    settle(ui)
+    check(ui.window.answer(0), "trust", mut failed)
+    expect(ui, "answered $TEXT 0 []", mut failed)
+    settle(ui)
+
+    ui.window.choose_folder(FOLDER, "Add Project")
+    settle(ui)
+    check(ui.window.has_sheet(), "the folder panel is up", mut failed)
+    check(ui.window.answer(1), "cancel the panel", mut failed)
+    expect(ui, "answered $FOLDER 1 []", mut failed)
+    settle(ui)
+
+    ui.window.choose_folder(FOLDER, "Add Project")
+    settle(ui)
+    check(ui.window.pick_folder("/usr/share"), "choose a folder", mut failed)
+    expect(ui, "answered $FOLDER 0 [/usr/share]", mut failed)
+    settle(ui)
+
+    ui.app.request_reopen()
+    expect(ui, "reopen", mut failed)
+
+    // Closing and quitting are only news: the program goes on.
+    ui.window.close()
+    expect(ui, "closed", mut failed)
+    check(!ui.window.visible(), "closed window is hidden", mut failed)
+    ui.window.show()
+    settle(ui)
+    ui.app.request_quit()
+    expect(ui, "quit", mut failed)
+
+    // Long runs: the same content rebuilt again and again must not grow.
+    let started = std.perf.now_ns()
+    let seen: Vec<u64> = []
+    for k in 0..4u64 {
+        churn(ui, k * 500, (k + 1) * 500)
+        seen.push(footprint_kb())
+        std.sys.Stdio.eprintln("  ${(k + 1) * 500}: ${seen[k]} KB at ${(std.perf.now_ns() - started) / 1_000_000} ms")
+    }
+    let seconds = (std.perf.now_ns() - started) / 1_000_000_000
+    std.sys.Stdio.eprintln("phys_footprint after 500, 1000, 1500, 2000 rebuilds: ${seen[0]}, ${seen[1]}, ${seen[2]}, ${seen[3]} KB ($seconds s)")
+    // AppKit's own caches still settle during the first half. What is left is its log view, which
+    // keeps a few KB for each text it lays out, two a round here; a leak of our views would be far more.
+    check(seen[1] > 0 && seen[3] < seen[1] + 10000, "rebuilding does not keep growing memory", mut failed)
+    check(!ui.app.is_active(), "the test never takes the focus", mut failed)
+
+    ui.app.drop_private_clipboard()
+    failed
+}
+
+fn capture(ui: Ui, path: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process } {
+    settle(ui)
+    let shot = std.sys.command("screencapture")
+    shot.args = ["-x", "-o", "-l", "${ui.window.number()}", path.clone()]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(shot)
+    if out is .None { std.sys.Stdio.eprintln("screencapture failed for $path") }
+}
+
+/// Pictures of every state in both appearances, as the screen shows them.
+fn take_shots(mut ui: Ui, dir: str) needs { appkit.Ui, std.sys.Stdio, std.sys.Process } {
+    ui.window.show()
+    ui.window.set_bottom_visible(true)
+    for name in ["light", "dark"] {
+        ui.app.set_appearance(if name == "light" { .Light } else { .Dark })
+        // The change of appearance is animated: let it finish.
+        for _ in 0..10 { let _ = ui.app.next_event(100) }
+        ui.window.set_size(960.0, 640.0)
+        ui.window.set_content(ui.form.view())
+        capture(ui, "$dir/$name-form.png")
+        ui.window.set_size(680.0, 420.0)
+        capture(ui, "$dir/$name-narrow.png")
+        ui.window.set_size(960.0, 640.0)
+        ui.window.set_content(ui.table.view())
+        ui.table.choose(0)
+        capture(ui, "$dir/$name-table.png")
+        for id in [ASK, FORM, TEXT] {
+            let _ = react(mut ui, .Command { id })
+            capture(ui, "$dir/$name-sheet-$id.png")
+            let _ = ui.window.answer(1)
+            settle(ui)
+        }
+    }
+    ui.app.set_appearance(.System)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, appkit.Live, Posix } {
+        let args = std.os.args()
+        let testing = !args.is_empty()
+        let ui = build(testing)
+        if testing && args.len() > 1 && args[0] == "--shots" {
+            take_shots(mut ui, args[1])
+            ui.app.drop_private_clipboard()
+            return 0
+        }
+        if testing {
+            let failed = run_test(mut ui, if args.len() > 1 { args[1].clone() } else { "" })
+            std.sys.Stdio.eprintln(if failed == 0 { "all passed" } else { "$failed failed" })
+            return if failed == 0 { 0 } else { 1 }
+        }
+        ui.window.show()
+        ui.app.activate()
+        while true {
+            if ui.app.next_event(1000) is .Some(e) && !react(mut ui, e) { break }
+        }
+        0
+    }
+}

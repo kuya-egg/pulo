@@ -193,6 +193,12 @@ class Fake:
     def route(self, method, path, query, body):
         if (method, path) == ("GET", "/v1/status"):
             return 200, {"version": "0.1.0", "pid": self.pid}
+        if (method, path) == ("GET", "/v1/overview"):
+            project = {"id": 1, "name": self.name, "root": self.root, "trusted": self.trusted, "commands": self.commands}
+            workspaces = [self.show(w) for w in list(self.workspaces.values())]
+            return 200, {"projects": [project], "workspaces": workspaces}
+        if (method, path) == ("GET", "/v1/disk"):
+            return 200, {"bytes": 7340032000, "free": 48318382080}
         if (method, path) == ("GET", "/v1/ports"):
             return 200, {"ports": self.ports}
         if (method, path) == ("POST", "/v1/projects/open"):

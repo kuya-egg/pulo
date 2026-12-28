@@ -1,0 +1,7 @@
+/// The daemon's shapes and HTTP, for the programs that are its clients.
+Package {
+    name: "client"
+    caps: [.Env, .Fs, .Net]
+    // Nothing of its own in C; this lets its tests provide `std.os.Libc`.
+    ffi: Ffi { symbols: [] }
+}

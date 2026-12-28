@@ -1,0 +1,424 @@
+/// The Objective-C side: every selector the package uses, and the few rules of ownership.
+///
+/// Rules: every object made here is autoreleased at once (`make`, `auto`), so whoever holds it
+/// next (a view, a window, an array) is its only owner. `keep` is for the few that a handle holds.
+/// Every public function runs inside its own autorelease pool.
+namespace appkit
+
+@derive(Copy) @repr(transparent) struct Obj { priv raw: u64 }
+
+/// The Objective-C calls. A program wires it with `provide { appkit.Live }`.
+pub extern service Cocoa {
+    @objc_class("NSObject") fn object_class() -> objc.ObjcClass
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSMutableArray") fn array_class() -> objc.ObjcClass
+    @objc_class("NSMutableDictionary") fn dict_class() -> objc.ObjcClass
+    @objc_class("NSProcessInfo") fn process_class() -> objc.ObjcClass
+    @objc_class("NSApplication") fn app_class() -> objc.ObjcClass
+    @objc_class("NSEvent") fn event_class() -> objc.ObjcClass
+    @objc_class("NSDate") fn date_class() -> objc.ObjcClass
+    @objc_class("NSAppearance") fn appearance_class() -> objc.ObjcClass
+    @objc_class("NSWindow") fn window_class() -> objc.ObjcClass
+    @objc_class("NSView") fn view_class() -> objc.ObjcClass
+    @objc_class("NSViewController") fn controller_class() -> objc.ObjcClass
+    @objc_class("NSSplitViewController") fn split_class() -> objc.ObjcClass
+    @objc_class("NSSplitViewItem") fn split_item_class() -> objc.ObjcClass
+    @objc_class("NSScrollView") fn scroll_class() -> objc.ObjcClass
+    @objc_class("NSStackView") fn stack_class() -> objc.ObjcClass
+    @objc_class("NSTableView") fn table_class() -> objc.ObjcClass
+    @objc_class("NSTableColumn") fn column_class() -> objc.ObjcClass
+    @objc_class("NSTableCellView") fn cell_class() -> objc.ObjcClass
+    @objc_class("NSSortDescriptor") fn sort_class() -> objc.ObjcClass
+    @objc_class("NSTextField") fn field_class() -> objc.ObjcClass
+    @objc_class("NSTextView") fn text_view_class() -> objc.ObjcClass
+    @objc_class("NSButton") fn button_class() -> objc.ObjcClass
+    @objc_class("NSPopUpButton") fn popup_class() -> objc.ObjcClass
+    @objc_class("NSImage") fn image_class() -> objc.ObjcClass
+    @objc_class("NSImageView") fn image_view_class() -> objc.ObjcClass
+    @objc_class("NSFont") fn font_class() -> objc.ObjcClass
+    @objc_class("NSColor") fn color_class() -> objc.ObjcClass
+    @objc_class("NSToolbar") fn toolbar_class() -> objc.ObjcClass
+    @objc_class("NSToolbarItem") fn toolbar_item_class() -> objc.ObjcClass
+    @objc_class("NSMenu") fn menu_class() -> objc.ObjcClass
+    @objc_class("NSMenuItem") fn menu_item_class() -> objc.ObjcClass
+    @objc_class("NSAlert") fn alert_class() -> objc.ObjcClass
+    @objc_class("NSOpenPanel") fn open_panel_class() -> objc.ObjcClass
+    @objc_class("NSWorkspace") fn workspace_class() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_class() -> objc.ObjcClass
+    @objc_class("NSPasteboard") fn pasteboard_class() -> objc.ObjcClass
+
+    // Objects, strings and collections.
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("isKindOfClass:") fn is_a(o: Obj, c: objc.ObjcClass) -> bool
+    @objc("initWithBytes:length:encoding:") fn init_bytes(o: Obj, bytes: [u8], encoding: u64) -> Obj
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<str>
+    @objc("addObject:") fn push(list: Obj, item: Obj)
+    @objc("removeObjectAtIndex:") fn remove_at(list: Obj, i: u64)
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndex:") fn at(list: Obj, i: u64) -> Obj
+    @objc("setObject:forKey:") fn put(dict: Obj, value: Obj, key: Obj)
+    @objc("objectForKey:") fn lookup(dict: Obj, key: Obj) -> Option<Obj>
+    @objc("sortedArrayUsingDescriptors:") fn sorted(list: Obj, by: Obj) -> Obj
+
+    fn set_assoc(o: Obj, key: objc.ObjcSel, value: Option<Obj>, policy: u64) = "objc_setAssociatedObject"
+    fn get_assoc(o: Obj, key: objc.ObjcSel) -> Option<Obj> = "objc_getAssociatedObject"
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn autorelease(o: Obj) -> Obj = "objc_autorelease"
+
+    // The three classes of our own.
+    fn new_class(parent: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<objc.ObjcClass> = "objc_allocateClassPair"
+    fn add_method(c: objc.ObjcClass, name: objc.ObjcSel, code: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn register_class(c: objc.ObjcClass) = "objc_registerClassPair"
+
+    // Application and events.
+    @objc("sharedApplication") fn shared_app(c: objc.ObjcClass) -> Obj
+    @objc("processInfo") fn process_info(c: objc.ObjcClass) -> Obj
+    @objc("setProcessName:") fn set_process_name(o: Obj, name: Obj)
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc("finishLaunching") fn finish_launching(app: Obj)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, force: bool)
+    @objc("terminate:") fn terminate(app: Obj, sender: Option<Obj>)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("sendEvent:") fn send_event(app: Obj, event: Obj)
+    @objc("postEvent:atStart:") fn post_event(app: Obj, event: Obj, first: bool)
+    @objc("sendAction:to:from:") fn send_action(app: Obj, action: objc.ObjcSel, to: Option<Obj>, from: Option<Obj>) -> bool
+    @objc("dateWithTimeIntervalSinceNow:") fn date_in(c: objc.ObjcClass, seconds: f64) -> Obj
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:") fn make_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, a: i64, b: i64) -> Obj
+
+    @objc("object") fn object_of(notification: Obj) -> Obj
+
+    @objc("appearanceNamed:") fn appearance(c: objc.ObjcClass, name: Obj) -> Obj
+    @objc("setAppearance:") fn set_appearance(app: Obj, appearance: Option<Obj>)
+    @objc("isActive") fn is_active(app: Obj) -> bool
+    @objc("applicationShouldHandleReopen:hasVisibleWindows:") fn ask_reopen(delegate: Obj, app: Obj, visible: bool) -> bool
+
+    // Windows and layout.
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Obj, move frame: objc.CgRect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(w: Obj, yes: bool)
+    @objc("setContentViewController:") fn set_content_controller(w: Obj, c: Obj)
+    @objc("setContentSize:") fn set_content_size(w: Obj, move size: objc.CgSize)
+    @objc("setContentMinSize:") fn set_content_min(w: Obj, move size: objc.CgSize)
+    @objc("center") fn center(w: Obj)
+    @objc("setFrameAutosaveName:") fn set_autosave(w: Obj, name: Obj) -> bool
+    @objc("setTitle:") fn set_title(o: Obj, title: Obj)
+    @objc("setSubtitle:") fn set_subtitle(w: Obj, subtitle: Obj)
+    @objc("setToolbarStyle:") fn set_toolbar_style(w: Obj, style: i64)
+    @objc("setToolbar:") fn set_toolbar(w: Obj, bar: Obj)
+    @objc("makeKeyAndOrderFront:") fn show(w: Obj, sender: Option<Obj>)
+    @objc("performClose:") fn perform_close(w: Obj, sender: Option<Obj>)
+    @objc("isVisible") fn is_visible(w: Obj) -> bool
+    @objc("windowNumber") fn window_number(w: Obj) -> i64
+    @objc("window") fn window_of(o: Obj) -> Obj
+    @objc("window") fn window_of_alert(alert: Obj) -> Obj
+    @objc("sheetParent") fn sheet_parent(w: Obj) -> Option<Obj>
+    @objc("attachedSheet") fn attached_sheet(w: Obj) -> Option<Obj>
+    @objc("endSheet:") fn end_sheet(w: Obj, sheet: Obj)
+    @objc("orderOut:") fn order_out(w: Obj, sender: Option<Obj>)
+    @objc("setInitialFirstResponder:") fn set_first_responder(w: Obj, v: Obj)
+    @objc("makeFirstResponder:") fn make_first_responder(w: Obj, v: Obj) -> bool
+    @objc("setNextKeyView:") fn set_next_key(v: Obj, next: Obj)
+    @objc("contentView") fn content_view(o: Obj) -> Obj
+    @objc("superview") fn superview(v: Obj) -> Obj
+    @objc("bounds") fn bounds(v: Obj) -> objc.CgRect
+    @objc("bitmapImageRepForCachingDisplayInRect:") fn bitmap(v: Obj, move r: objc.CgRect) -> Obj
+    @objc("cacheDisplayInRect:toBitmapImageRep:") fn cache_display(v: Obj, move r: objc.CgRect, into: Obj)
+    @objc("representationUsingType:properties:") fn image_data(rep: Obj, kind: u64, properties: Obj) -> Option<Obj>
+    @objc("writeToFile:atomically:") fn write_file(data: Obj, path: Obj, atomically: bool) -> bool
+
+    @objc("sidebarWithViewController:") fn sidebar_item(c: objc.ObjcClass, vc: Obj) -> Obj
+    @objc("splitViewItemWithViewController:") fn split_item(c: objc.ObjcClass, vc: Obj) -> Obj
+    @objc("addSplitViewItem:") fn add_split_item(split: Obj, item: Obj)
+    @objc("splitView") fn split_view(split: Obj) -> Obj
+    @objc("setVertical:") fn set_vertical(split: Obj, vertical: bool)
+    @objc("setMinimumThickness:") fn set_min_thickness(item: Obj, value: f64)
+    @objc("setMaximumThickness:") fn set_max_thickness(item: Obj, value: f64)
+    @objc("setCanCollapse:") fn set_can_collapse(item: Obj, yes: bool)
+    @objc("setCollapsed:") fn set_collapsed(item: Obj, yes: bool)
+    @objc("isCollapsed") fn is_collapsed(item: Obj) -> bool
+    @objc("setHoldingPriority:") fn set_holding(item: Obj, priority: f32)
+    @objc("setView:") fn set_view(vc: Obj, v: Obj)
+
+    @objc("addSubview:") fn add_subview(v: Obj, child: Obj)
+    @objc("removeFromSuperview") fn remove_from_superview(v: Obj)
+    @objc("subviews") fn subviews(v: Obj) -> Obj
+    @objc("viewWithTag:") fn view_with_tag(v: Obj, tag: i64) -> Option<Obj>
+    @objc("setFrame:") fn set_frame(v: Obj, move frame: objc.CgRect)
+    @objc("layoutSubtreeIfNeeded") fn layout_now(v: Obj)
+    @objc("setTranslatesAutoresizingMaskIntoConstraints:") fn set_autoresizing(v: Obj, yes: bool)
+    @objc("safeAreaLayoutGuide") fn safe_area(v: Obj) -> Obj
+    @objc("leadingAnchor") fn leading(v: Obj) -> Obj
+    @objc("trailingAnchor") fn trailing(v: Obj) -> Obj
+    @objc("topAnchor") fn top(v: Obj) -> Obj
+    @objc("bottomAnchor") fn bottom(v: Obj) -> Obj
+    @objc("widthAnchor") fn width(v: Obj) -> Obj
+    @objc("heightAnchor") fn height(v: Obj) -> Obj
+    @objc("centerYAnchor") fn center_y(v: Obj) -> Obj
+    @objc("constraintEqualToAnchor:constant:") fn equal(a: Obj, b: Obj, plus: f64) -> Obj
+    @objc("constraintLessThanOrEqualToAnchor:constant:") fn at_most(a: Obj, b: Obj, plus: f64) -> Obj
+    @objc("constraintEqualToConstant:") fn fixed(a: Obj, value: f64) -> Obj
+    @objc("setPriority:") fn set_priority(constraint: Obj, priority: f32)
+    @objc("setActive:") fn set_active(constraint: Obj, yes: bool)
+    @objc("setContentHuggingPriority:forOrientation:") fn set_hugging(v: Obj, priority: f32, orientation: i64)
+    @objc("setContentCompressionResistancePriority:forOrientation:") fn set_resistance(v: Obj, priority: f32, orientation: i64)
+
+    @objc("addArrangedSubview:") fn add_arranged(stack: Obj, v: Obj)
+    @objc("arrangedSubviews") fn arranged(stack: Obj) -> Obj
+    @objc("setOrientation:") fn set_orientation(stack: Obj, orientation: i64)
+    @objc("setAlignment:") fn set_alignment(stack: Obj, attribute: i64)
+    @objc("setSpacing:") fn set_spacing(stack: Obj, value: f64)
+
+    @objc("setDocumentView:") fn set_document(scroll: Obj, v: Obj)
+    @objc("documentView") fn document(scroll: Obj) -> Obj
+    @objc("documentVisibleRect") fn visible_rect(scroll: Obj) -> objc.CgRect
+    @objc("setHasVerticalScroller:") fn set_vertical_scroller(scroll: Obj, yes: bool)
+    @objc("setHasHorizontalScroller:") fn set_horizontal_scroller(scroll: Obj, yes: bool)
+    @objc("setAutohidesScrollers:") fn set_autohides(scroll: Obj, yes: bool)
+    @objc("setDrawsBackground:") fn set_draws_background(o: Obj, yes: bool)
+    @objc("scrollToPoint:") fn scroll_clip(clip: Obj, move at: objc.CgPoint)
+    @objc("reflectScrolledClipView:") fn reflect_scroll(scroll: Obj, clip: Obj)
+
+    // Tables.
+    @objc("setStyle:") fn set_style(table: Obj, style: i64)
+    @objc("setHeaderView:") fn set_header(table: Obj, header: Option<Obj>)
+    @objc("initWithIdentifier:") fn init_identifier(o: Obj, id: Obj) -> Obj
+    @objc("identifier") fn identifier(o: Obj) -> Obj
+    @objc("setIdentifier:") fn set_identifier(o: Obj, id: Obj)
+    @objc("addTableColumn:") fn add_column(table: Obj, column: Obj)
+    @objc("tableColumns") fn columns(table: Obj) -> Obj
+    @objc("setWidth:") fn set_width(column: Obj, value: f64)
+    @objc("setMinWidth:") fn set_min_width(column: Obj, value: f64)
+    @objc("setSortDescriptorPrototype:") fn set_sort_prototype(column: Obj, descriptor: Obj)
+    @objc("sortDescriptorWithKey:ascending:selector:") fn sort_descriptor(c: objc.ObjcClass, key: Obj, ascending: bool, compare: objc.ObjcSel) -> Obj
+    @objc("sortDescriptors") fn sort_descriptors(table: Obj) -> Obj
+    @objc("setSortDescriptors:") fn set_sort_descriptors(table: Obj, list: Obj)
+    @objc("setColumnAutoresizingStyle:") fn set_column_resizing(table: Obj, style: u64)
+    @objc("setAllowsMultipleSelection:") fn set_multiple(table: Obj, yes: bool)
+    @objc("setUsesAlternatingRowBackgroundColors:") fn set_striped(table: Obj, yes: bool)
+    @objc("setDataSource:") fn set_data_source(o: Obj, source: Obj)
+    @objc("setDelegate:") fn set_delegate(o: Obj, delegate: Obj)
+    @objc("noteNumberOfRowsChanged") fn rows_changed(table: Obj)
+    @objc("viewAtColumn:row:makeIfNecessary:") fn cell_at(table: Obj, column: i64, row: i64, make_it: bool) -> Option<Obj>
+    @objc("reloadDataForRowIndexes:columnIndexes:") fn reload_row(table: Obj, rows: Obj, columns: Obj)
+    @objc("reloadData") fn reload(table: Obj)
+    @objc("numberOfRows") fn row_total(table: Obj) -> i64
+    @objc("selectedRow") fn selected_row(table: Obj) -> i64
+    @objc("clickedRow") fn clicked_row(table: Obj) -> i64
+    @objc("numberOfSelectedRows") fn selected_count(table: Obj) -> u64
+    @objc("isRowSelected:") fn row_selected(table: Obj, row: i64) -> bool
+    @objc("deselectAll:") fn deselect_all(table: Obj, sender: Option<Obj>)
+    @objc("selectRowIndexes:byExtendingSelection:") fn select_rows(table: Obj, indexes: Obj, extend: bool)
+    @objc("indexSetWithIndex:") fn index_set(c: objc.ObjcClass, i: u64) -> Obj
+    @objc_class("NSIndexSet") fn index_set_class() -> objc.ObjcClass
+    @objc("setDoubleAction:") fn set_double_action(table: Obj, action: objc.ObjcSel)
+    @objc("makeViewWithIdentifier:owner:") fn reuse_view(table: Obj, id: Obj, owner: Option<Obj>) -> Option<Obj>
+    @objc("textField") fn cell_text(cell: Obj) -> Obj
+    @objc("imageView") fn cell_image(cell: Obj) -> Obj
+    @objc("setTextField:") fn set_cell_text(cell: Obj, field: Obj)
+    @objc("setImageView:") fn set_cell_image(cell: Obj, image: Obj)
+
+    @objc("setFloatsGroupRows:") fn set_floats_groups(table: Obj, yes: bool)
+    @objc("locationInWindow") fn event_location(event: Obj) -> objc.CgPoint
+    @objc("convertPoint:fromView:") fn convert_point(v: Obj, move at: objc.CgPoint, from: Option<Obj>) -> objc.CgPoint
+    @objc("rowAtPoint:") fn row_at(table: Obj, move at: objc.CgPoint) -> i64
+    @objc("itemWithTag:") fn item_with_tag(menu: Obj, tag: i64) -> Option<Obj>
+
+    // Controls and text.
+    @objc("labelWithString:") fn label(c: objc.ObjcClass, text: Obj) -> Obj
+    @objc("wrappingLabelWithString:") fn wrapping_label(c: objc.ObjcClass, text: Obj) -> Obj
+    @objc("buttonWithTitle:target:action:") fn button(c: objc.ObjcClass, title: Obj, target: Obj, action: objc.ObjcSel) -> Obj
+    @objc("buttonWithImage:target:action:") fn image_button(c: objc.ObjcClass, image: Obj, target: Obj, action: objc.ObjcSel) -> Obj
+    @objc("imageViewWithImage:") fn image_view(c: objc.ObjcClass, image: Obj) -> Obj
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(c: objc.ObjcClass, name: Obj, description: Obj) -> Option<Obj>
+    @objc("setImage:") fn set_image(o: Obj, image: Option<Obj>)
+    @objc("setAccessibilityLabel:") fn set_accessibility(o: Obj, label: Obj)
+    @objc("setStringValue:") fn set_string_value(o: Obj, value: Obj)
+    @objc("stringValue") fn string_value(o: Obj) -> Obj
+    @objc("setPlaceholderString:") fn set_placeholder(o: Obj, value: Obj)
+    @objc("setSelectable:") fn set_selectable(o: Obj, yes: bool)
+    @objc("setEditable:") fn set_editable(o: Obj, yes: bool)
+    @objc("setAlignment:") fn set_text_alignment(o: Obj, alignment: i64)
+    @objc("setLineBreakMode:") fn set_line_break(o: Obj, mode: u64)
+    @objc("setFont:") fn set_font(o: Obj, font: Obj)
+    @objc("setTextColor:") fn set_text_color(o: Obj, color: Obj)
+    @objc("preferredFontForTextStyle:options:") fn text_style(c: objc.ObjcClass, style: Obj, options: Obj) -> Obj
+    @objc("monospacedSystemFontOfSize:weight:") fn mono_font(c: objc.ObjcClass, size: f64, weight: f64) -> Obj
+    @objc("smallSystemFontSize") fn small_size(c: objc.ObjcClass) -> f64
+    @objc("secondaryLabelColor") fn secondary_color(c: objc.ObjcClass) -> Obj
+    @objc("labelColor") fn label_color(c: objc.ObjcClass) -> Obj
+    @objc("setTag:") fn set_tag(o: Obj, tag: i64)
+    @objc("tag") fn tag(o: Obj) -> i64
+    @objc("setTarget:") fn set_target(o: Obj, target: Option<Obj>)
+    @objc("setAction:") fn set_action(o: Obj, action: objc.ObjcSel)
+    @objc("setEnabled:") fn set_enabled(o: Obj, yes: bool)
+    @objc("isEnabled") fn is_enabled(o: Obj) -> bool
+    @objc("setToolTip:") fn set_tooltip(o: Obj, text: Obj)
+    @objc("setHasDestructiveAction:") fn set_destructive(b: Obj, yes: bool)
+    @objc("setKeyEquivalent:") fn set_key(o: Obj, key: Obj)
+    @objc("performClick:") fn perform_click(o: Obj, sender: Option<Obj>)
+
+    @objc("initWithFrame:pullsDown:") fn init_popup(o: Obj, move frame: objc.CgRect, pulls_down: bool) -> Obj
+    @objc("initWithFrame:") fn init_frame(o: Obj, move frame: objc.CgRect) -> Obj
+    @objc("menu") fn menu_of(o: Obj) -> Obj
+    @objc("removeAllItems") fn remove_all(o: Obj)
+    @objc("selectItemAtIndex:") fn select_item(popup: Obj, i: i64)
+    @objc("indexOfSelectedItem") fn selected_item(popup: Obj) -> i64
+    @objc("titleOfSelectedItem") fn selected_title(popup: Obj) -> Option<Obj>
+
+    @objc("scrollableTextView") fn scrollable_text(c: objc.ObjcClass) -> Obj
+    @objc("string") fn text_of(view: Obj) -> Obj
+    @objc("setString:") fn set_text(view: Obj, text: Obj)
+    @objc("textStorage") fn storage(view: Obj) -> Obj
+    @objc("mutableString") fn mutable_string(storage: Obj) -> Obj
+    @objc("appendString:") fn append_string(string: Obj, more: Obj)
+    @objc("scrollToBeginningOfDocument:") fn scroll_to_start(view: Obj, sender: Option<Obj>)
+    @objc("scrollToEndOfDocument:") fn scroll_to_end(view: Obj, sender: Option<Obj>)
+    @objc("setUsesFindBar:") fn set_find_bar(view: Obj, yes: bool)
+    @objc("setIncrementalSearchingEnabled:") fn set_incremental(view: Obj, yes: bool)
+    @objc("setAllowsUndo:") fn set_undo(view: Obj, yes: bool)
+    @objc("setRichText:") fn set_rich(view: Obj, yes: bool)
+
+    // Toolbar and menus.
+    @objc("initWithItemIdentifier:") fn init_toolbar_item(o: Obj, id: Obj) -> Obj
+    @objc("setLabel:") fn set_label(o: Obj, label: Obj)
+    @objc("setPaletteLabel:") fn set_palette_label(o: Obj, label: Obj)
+    @objc("setBordered:") fn set_bordered(o: Obj, yes: bool)
+    @objc("setAutovalidates:") fn set_autovalidates(o: Obj, yes: bool)
+    @objc("setDisplayMode:") fn set_display_mode(bar: Obj, mode: u64)
+    @objc("initWithTitle:") fn init_menu(o: Obj, title: Obj) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn init_menu_item(o: Obj, title: Obj, action: Option<objc.ObjcSel>, key: Obj) -> Obj
+    @objc("separatorItem") fn separator(c: objc.ObjcClass) -> Obj
+    @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("setSubmenu:") fn set_submenu(item: Obj, menu: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_modifiers(item: Obj, mask: u64)
+    @objc("setAutoenablesItems:") fn set_autoenables(menu: Obj, yes: bool)
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, menu: Obj)
+    @objc("setWindowsMenu:") fn set_windows_menu(app: Obj, menu: Obj)
+    @objc("setHelpMenu:") fn set_help_menu(app: Obj, menu: Obj)
+    @objc("indexOfItem:") fn index_of_item(menu: Obj, item: Obj) -> i64
+    @objc("performActionForItemAtIndex:") fn perform_item(menu: Obj, i: i64)
+
+    // Sheets, panels and the system.
+    @objc("setMessageText:") fn set_message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn set_informative(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn add_alert_button(alert: Obj, title: Obj) -> Obj
+    @objc("setAccessoryView:") fn set_accessory(alert: Obj, v: Obj)
+    @objc("layout") fn layout_alert(alert: Obj)
+    @objc("beginSheetModalForWindow:completionHandler:") fn begin_sheet(o: Obj, parent: Obj, handler: Option<Obj>)
+    @objc("openPanel") fn open_panel(c: objc.ObjcClass) -> Obj
+    @objc("setCanChooseDirectories:") fn set_directories(panel: Obj, yes: bool)
+    @objc("setCanChooseFiles:") fn set_files(panel: Obj, yes: bool)
+    @objc("setCanCreateDirectories:") fn set_create_directories(panel: Obj, yes: bool)
+    @objc("setMessage:") fn set_panel_message(panel: Obj, text: Obj)
+    @objc("setPrompt:") fn set_prompt(panel: Obj, text: Obj)
+    @objc("fileURLWithPath:") fn file_url(c: objc.ObjcClass, path: Obj) -> Obj
+    @objc("panel:validateURL:error:") fn ask_validate(delegate: Obj, panel: Obj, url: Obj, error: u64) -> bool
+    @objc("cancel:") fn cancel_panel(panel: Obj, sender: Option<Obj>)
+    @objc("path") fn url_path(url: Obj) -> Obj
+    @objc("sharedWorkspace") fn workspace(c: objc.ObjcClass) -> Obj
+    @objc("URLWithString:") fn url(c: objc.ObjcClass, text: Obj) -> Option<Obj>
+    @objc("openURL:") fn open_url(workspace: Obj, url: Obj) -> bool
+    @objc("selectFile:inFileViewerRootedAtPath:") fn select_file(workspace: Obj, path: Obj, root: Obj) -> bool
+    @objc("generalPasteboard") fn general_pasteboard(c: objc.ObjcClass) -> Obj
+    @objc("pasteboardWithName:") fn named_pasteboard(c: objc.ObjcClass, name: Obj) -> Obj
+    @objc("releaseGlobally") fn release_pasteboard(board: Obj)
+    @objc("clearContents") fn clear_pasteboard(board: Obj) -> i64
+    @objc("setString:forType:") fn set_pasted(board: Obj, text: Obj, kind: Obj) -> bool
+    @objc("stringForType:") fn pasted(board: Obj, kind: Obj) -> Option<Obj>
+
+    @c_symbol("appkit_act") fn act_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_double") fn double_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_answer") fn answer_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_rows") fn rows_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> i64>
+    @c_symbol("appkit_cell") fn cell_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Option<Obj>, i64) -> Obj>
+    @c_symbol("appkit_group") fn group_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> bool>
+    @c_symbol("appkit_selectable") fn selectable_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, i64) -> bool>
+    @c_symbol("appkit_selected") fn selected_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_sorted") fn sorted_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Option<Obj>) -> ()>
+    @c_symbol("appkit_item") fn item_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, bool) -> Option<Obj>>
+    @c_symbol("appkit_items") fn items_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> Obj>
+    @c_symbol("appkit_should_close") fn close_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>
+    @c_symbol("appkit_sheet_ended") fn ended_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_chose") fn chose_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, u64) -> bool>
+    @c_symbol("appkit_terminate") fn terminate_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>
+    @c_symbol("appkit_reopen") fn reopen_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, bool) -> bool>
+    @c_symbol("appkit_copy") fn copy_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>
+    @c_symbol("appkit_menu") fn menu_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> Option<Obj>>
+    @c_symbol("appkit_flipped") fn flipped_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>
+}
+
+/// What `main` wires: `provide { appkit.Live } { ... }`.
+pub bundle Live = { Cocoa, objc.Runtime, objc.DarwinAutoreleasePool }
+/// What a function touching the window asks for: `needs { appkit.Ui }`.
+pub bundle Ui = { Cocoa, objc.Runtime, objc.AutoreleasePool }
+/// For callbacks and helpers, which run inside somebody else's autorelease pool.
+bundle Raw = { Cocoa, objc.Runtime }
+
+/// A string AppKit can read. Unlike C strings it may hold any byte, so untrusted text is fine.
+fn ns(text: str) -> Obj needs { Raw } {
+    let bytes = std.bytes.of_str(text)
+    auto(Cocoa.init_bytes(Cocoa.alloc(Cocoa.string_class()), bytes, 4))
+}
+
+fn read(o: Obj) -> str needs { Raw } { Cocoa.utf8(o) ?? "" }
+
+fn auto(o: Obj) -> Obj needs { Raw } { Cocoa.autorelease(o) }
+
+fn make(c: objc.ObjcClass) -> Obj needs { Raw } { auto(Cocoa.init(Cocoa.alloc(c))) }
+
+/// For what a handle holds on to: alive until the program ends.
+fn keep(o: Obj) -> Obj needs { Raw } { Cocoa.retain(o) }
+
+fn sel(name: std.ffi.CStr) -> objc.ObjcSel needs { Raw } { objc.Runtime.sel_register(name) }
+
+/// Hangs `value` on `o`, which then owns it.
+fn hang(o: Obj, key: std.ffi.CStr, value: Obj) needs { Raw } { Cocoa.set_assoc(o, sel(key), .Some(value), 1) }
+
+fn unhang(o: Obj, key: std.ffi.CStr) needs { Raw } { Cocoa.set_assoc(o, sel(key), .None, 1) }
+
+fn hung(o: Obj, key: std.ffi.CStr) -> Option<Obj> needs { Raw } { Cocoa.get_assoc(o, sel(key)) }
+
+fn hang_str(o: Obj, key: std.ffi.CStr, value: str) needs { Raw } { hang(o, key, ns(value)) }
+
+fn hung_str(o: Obj, key: std.ffi.CStr) -> str needs { Raw } {
+    if hung(o, key) is .Some(v) { read(v) } else { "" }
+}
+
+fn new_list() -> Obj needs { Raw } { make(Cocoa.array_class()) }
+
+fn new_dict() -> Obj needs { Raw } { make(Cocoa.dict_class()) }
+
+fn text_list(items: [str]) -> Obj needs { Raw } {
+    let list = new_list()
+    for item in items { Cocoa.push(list, ns(item)) }
+    list
+}
+
+fn text_at(list: Obj, i: u64) -> str needs { Raw } { read(Cocoa.at(list, i)) }
+
+fn entry(dict: Obj, key: str) -> str needs { Raw } {
+    if Cocoa.lookup(dict, ns(key)) is .Some(v) { read(v) } else { "" }
+}
+
+/// An SF Symbol; `label` is what a screen reader says, "" for decoration next to text.
+fn symbol(name: str, label: str) -> Option<Obj> needs { Raw } {
+    if name.is_empty() { .None } else { Cocoa.symbol(Cocoa.image_class(), ns(name), ns(label)) }
+}
+
+fn zero_rect() -> objc.CgRect { objc.CgRect.zero() }
+
+fn pin(a: Obj, b: Obj, plus: f64) needs { Raw } { Cocoa.set_active(Cocoa.equal(a, b, plus), true) }
+
+fn pin_size(a: Obj, value: f64) needs { Raw } { Cocoa.set_active(Cocoa.fixed(a, value), true) }
+
+fn manual(v: Obj) needs { Raw } { Cocoa.set_autoresizing(v, false) }
+
+fn plain_view() -> Obj needs { Raw } { make(Cocoa.view_class()) }
+
+/// Takes out every subview, releasing what only the view held.
+fn empty(v: Obj) needs { Raw } {
+    let children = Cocoa.subviews(v)
+    let n = Cocoa.count(children)
+    // `subviews` is a copy, so removing while walking is safe.
+    for i in 0..n { Cocoa.remove_from_superview(Cocoa.at(children, i)) }
+}

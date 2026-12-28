@@ -1,0 +1,234 @@
+/// Questions, small forms and the folder panel, as sheets on the window. None of them waits:
+/// the answer arrives as an `Answered` event.
+namespace appkit
+
+/// One button of a sheet. The first that is neither destructive nor the cancel one answers
+/// Return; the cancel one answers Escape.
+pub struct Choice {
+    title: str,
+    destructive: bool = false,
+    cancel: bool = false,
+}
+
+/// A labelled text field, or a pop-up when there are options. `value` is what it starts with.
+pub struct Field {
+    label: str,
+    value: str = "",
+    placeholder: str = "",
+    options: Vec<str> = [],
+}
+
+fn new_alert(title: str, text: str) -> Obj needs { Raw } {
+    let alert = make(Cocoa.alert_class())
+    Cocoa.set_message(alert, ns(title))
+    Cocoa.set_informative(alert, ns(text))
+    alert
+}
+
+/// Adds the buttons and the accessory view, and puts the sheet on the window.
+fn present(w: Window, sheet: i64, alert: Obj, choices: [Choice], fields: Obj) needs { Raw } {
+    let buttons = new_list()
+    for i in 0..choices.len() {
+        let button = Cocoa.add_alert_button(alert, ns(choices[i].title))
+        Cocoa.push(buttons, button)
+    }
+    // Lay out first: AppKit assigns its own keys then, which the loop below replaces.
+    Cocoa.layout_alert(alert)
+    let returns = false
+    for i in 0..choices.len() {
+        let button = Cocoa.at(buttons, i)
+        let choice = choices[i]
+        Cocoa.set_tag(button, i.to_i64())
+        Cocoa.set_target(button, .Some(w.me))
+        Cocoa.set_action(button, sel(c"answer:"))
+        hang_str(button, c"sheet", "$sheet")
+        hang(button, c"fields", fields)
+        if choice.destructive { Cocoa.set_destructive(button, true) }
+        let key = if choice.cancel && choices.len() > 1 {
+            "\u{1b}"
+        } else if !returns && (!choice.destructive && !choice.cancel || choices.len() == 1) {
+            returns = true
+            "\r"
+        } else {
+            ""
+        }
+        Cocoa.set_key(button, ns(key))
+    }
+    let open = hung(w.win, c"alerts") ?? new_list()
+    Cocoa.push(open, alert)
+    hang(w.win, c"alerts", open)
+    hang(Cocoa.window_of(Cocoa.at(buttons, 0)), c"buttons", buttons)
+    hang(Cocoa.window_of(Cocoa.at(buttons, 0)), c"fields", fields)
+    Cocoa.begin_sheet(alert, w.win, .None)
+}
+
+/// A question with up to three buttons.
+pub fn Window.ask(w: Window, sheet: i64, title: str, text: str, choices: [Choice]) needs { Ui } {
+    objc.with_autorelease_pool() { present(w, sheet, new_alert(title, text), choices, new_list()) }
+}
+
+/// A question with a box of monospaced text that scrolls.
+pub fn Window.ask_text(w: Window, sheet: i64, title: str, text: str, body: str, choices: [Choice]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let alert = new_alert(title, text)
+        let scroll = mono_text()
+        Cocoa.set_frame(scroll, objc.CgRect.new(0.0, 0.0, 440.0, 180.0))
+        Cocoa.set_text(Cocoa.document(scroll), ns(body))
+        style_mono(Cocoa.document(scroll))
+        Cocoa.set_accessory(alert, scroll)
+        present(w, sheet, alert, choices, new_list())
+        // Reading starts at the top; AppKit left the box somewhere in the middle.
+        Cocoa.scroll_to_start(Cocoa.document(scroll), .None)
+    }
+}
+
+/// A question with fields; the answer's texts are theirs, in order.
+pub fn Window.ask_form(w: Window, sheet: i64, title: str, text: str, fields: [Field], choices: [Choice]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let alert = new_alert(title, text)
+        let rows = fields.len().to_f64()
+        let box = plain_view()
+        Cocoa.set_frame(box, objc.CgRect.new(0.0, 0.0, 380.0, rows * 32.0))
+        let inputs = new_list()
+        for i in 0..fields.len() {
+            // Frames count from the bottom.
+            let y = (rows - 1.0 - i.to_f64()) * 32.0 + 4.0
+            let name = Cocoa.label(Cocoa.field_class(), ns(fields[i].label))
+            Cocoa.set_text_alignment(name, 2)
+            Cocoa.set_line_break(name, 4)
+            Cocoa.set_tooltip(name, ns(fields[i].label))
+            Cocoa.set_frame(name, objc.CgRect.new(0.0, y + 3.0, 120.0, 18.0))
+            Cocoa.add_subview(box, name)
+            let frame = objc.CgRect.new(128.0, y, 250.0, 24.0)
+            let input = if fields[i].options.is_empty() {
+                let input = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), frame))
+                Cocoa.set_string_value(input, ns(fields[i].value))
+                Cocoa.set_placeholder(input, ns(fields[i].placeholder))
+                input
+            } else {
+                let input = auto(Cocoa.init_popup(Cocoa.alloc(Cocoa.popup_class()), frame, false))
+                fill_popup(input, fields[i].options.view_of())
+                for o in 0..fields[i].options.len() {
+                    if fields[i].options[o] == fields[i].value { Cocoa.select_item(input, o.to_i64()) }
+                }
+                input
+            }
+            Cocoa.set_accessibility(input, ns(fields[i].label))
+            Cocoa.add_subview(box, input)
+            if i > 0 { Cocoa.set_next_key(Cocoa.at(inputs, i - 1), input) }
+            Cocoa.push(inputs, input)
+        }
+        Cocoa.set_accessory(alert, box)
+        present(w, sheet, alert, choices, inputs)
+        if !fields.is_empty() {
+            let panel = Cocoa.window_of(box)
+            Cocoa.set_first_responder(panel, Cocoa.at(inputs, 0))
+            let _ = Cocoa.make_first_responder(panel, Cocoa.at(inputs, 0))
+        }
+    }
+}
+
+/// The person pressed a button of a sheet.
+fn answered(me: Obj, button: Obj) needs { Raw } {
+    let panel = Cocoa.window_of(button)
+    let .Some(parent) = Cocoa.sheet_parent(panel) else { return }
+    let texts: Vec<str> = []
+    if hung(button, c"fields") is .Some(fields) {
+        for i in 0..Cocoa.count(fields) {
+            let input = Cocoa.at(fields, i)
+            if Cocoa.is_a(input, Cocoa.popup_class()) {
+                texts.push(if Cocoa.selected_title(input) is .Some(t) { read(t) } else { "" })
+            } else {
+                texts.push(read(Cocoa.string_value(input)))
+            }
+        }
+    }
+    let sheet = number(hung_str(button, c"sheet"))
+    // The button stays alive until AppKit is done with this click.
+    let _ = auto(keep(button))
+    Cocoa.end_sheet(parent, panel)
+    Cocoa.order_out(panel, .None)
+    if hung(parent, c"alerts") is .Some(open) {
+        for i in 0..Cocoa.count(open) {
+            if same(Cocoa.window_of_alert(Cocoa.at(open, i)), panel) {
+                let _ = auto(keep(Cocoa.at(open, i)))
+                Cocoa.remove_at(open, i)
+                break
+            }
+        }
+    }
+    emit(me, "answered", sheet, Cocoa.tag(button), texts.view_of())
+}
+
+fn same(a: Obj, b: Obj) -> bool { a.raw == b.raw }
+
+/// Asks for a folder. Answers 0 with its path, or 1 when cancelled.
+pub fn Window.choose_folder(w: Window, sheet: i64, prompt: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let panel = Cocoa.open_panel(Cocoa.open_panel_class())
+        Cocoa.set_directories(panel, true)
+        Cocoa.set_files(panel, false)
+        Cocoa.set_create_directories(panel, true)
+        Cocoa.set_prompt(panel, ns(prompt))
+        Cocoa.set_panel_message(panel, ns(prompt))
+        Cocoa.set_delegate(panel, w.me)
+        hang_str(panel, c"sheet", "$sheet")
+        hang(w.win, c"panel", panel)
+        Cocoa.begin_sheet(panel, w.win, .None)
+    }
+}
+
+/// A sheet ended. Alerts answer from their buttons; only the folder panel is told apart here.
+fn panel_ended(me: Obj, window: Obj) needs { Raw } {
+    let .Some(panel) = hung(window, c"panel") else { return }
+    if Cocoa.is_visible(panel) { return }
+    let _ = auto(keep(panel))
+    unhang(window, c"panel")
+    let sheet = number(hung_str(panel, c"sheet"))
+    if hung(panel, c"chosen") is .Some(path) {
+        emit(me, "answered", sheet, 0, [read(path)])
+    } else {
+        emit(me, "answered", sheet, 1, [])
+    }
+}
+
+pub fn Window.has_sheet(w: Window) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.attached_sheet(w.win) is .Some(_) }
+}
+
+/// The same as pressing the sheet's button (on a folder panel, any button cancels: see `pick_folder`). For tests.
+pub fn Window.answer(w: Window, button: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(sheet) = Cocoa.attached_sheet(w.win) else { return false }
+        if hung(sheet, c"buttons") is .Some(buttons) && button < Cocoa.count(buttons) {
+            Cocoa.perform_click(Cocoa.at(buttons, button), .None)
+        } else if hung(w.win, c"panel") is .Some(panel) {
+            Cocoa.cancel_panel(panel, .None)
+        } else {
+            return false
+        }
+        true
+    }
+}
+
+/// Answers the folder panel as if `path` had been chosen. Its Open button runs in another
+/// process and cannot be pressed from here, so this does what AppKit does on Open: asks the
+/// delegate about the folder, then ends the panel. For tests.
+pub fn Window.pick_folder(w: Window, path: str) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(panel) = hung(w.win, c"panel") else { return false }
+        let _ = Cocoa.ask_validate(w.me, panel, Cocoa.file_url(Cocoa.url_class(), ns(path)), 0)
+        Cocoa.cancel_panel(panel, .None)
+        true
+    }
+}
+
+/// The same as typing into the sheet's field. For tests.
+pub fn Window.type_in(w: Window, field: u64, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(sheet) = Cocoa.attached_sheet(w.win) else { return }
+        if hung(sheet, c"fields") is .Some(fields) && field < Cocoa.count(fields) {
+            Cocoa.set_string_value(Cocoa.at(fields, field), ns(text))
+        }
+    }
+}

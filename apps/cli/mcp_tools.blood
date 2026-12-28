@@ -6,7 +6,7 @@ namespace pulo
 struct Waiting {
     call: mcp.CallId
     socket: str
-    op: Operation
+    op: client.Operation
     workspace: i64
     name: str
     /// What the answer to `create` says when this session got an existing workspace back.
@@ -19,27 +19,26 @@ struct Waiting {
 
 @derive(Copy, std.Json) struct ByAgent { by_agent: bool }
 @derive(std.Json) struct AgentNewOrder { name: str, from: str, reuse_branch: bool, by_agent: bool }
-@derive(std.Json) struct RestartOrder { name: str }
 @derive(Copy, std.Json) struct Reserved { port: i64 }
 
-@derive(std.Json) struct ErrorShown { error: Problem, workspace: str }
-@derive(std.Json) struct InfoShown { workspace: Workspace, env: Vec<str> }
+@derive(std.Json) struct ErrorShown { error: client.Problem, workspace: str }
+@derive(std.Json) struct InfoShown { workspace: client.Workspace, env: Vec<str> }
 @derive(std.Json) struct Listed { name: str, status: str, urls: Vec<str>, agents: i64 }
 @derive(std.Json) struct ListShown { workspaces: Vec<Listed> }
 /// `done` is false when the operation goes on after the answer.
-@derive(std.Json) struct OperationShown { workspace: Workspace, done: bool, joined: bool, steps: Vec<Step> }
+@derive(std.Json) struct OperationShown { workspace: client.Workspace, done: bool, joined: bool, steps: Vec<client.Step> }
 @derive(std.Json) struct PortShown { workspace: str, port: i64 }
 @derive(std.Json) struct LogsShown { workspace: str, name: str, lines: Vec<str> }
-@derive(std.Json) struct ProgramShown { workspace: str, program: Program }
+@derive(std.Json) struct ProgramShown { workspace: str, program: client.Program }
 
 /// The same facts twice: structured, and as lines a person could read.
-fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { Trouble } {
-    let structured = mcp.JsonObject.from_typed<T>(value) catch { mcp.Error { message, .. } => { fail trouble("Couldn't build the answer: $message") } }
+fn answer<T: std.Json>(value: T, move text: str) -> mcp.Tool.Result fails { client.Trouble } {
+    let structured = mcp.JsonObject.from_typed<T>(value) catch { mcp.Error { message, .. } => { fail client.trouble("Couldn't build the answer: $message") } }
     mcp.Tool.Result { content: [.Text(move text)], structured: .Some(move structured) }
 }
 
-fn failure(move problem: Problem, workspace: str) -> mcp.Tool.Result {
-    let text = clean(explain(problem), true)
+fn failure(move problem: client.Problem, workspace: str) -> mcp.Tool.Result {
+    let text = client.clean(client.explain(problem), true)
     if workspace != "" { text = "$workspace: $text" }
     let shown = ErrorShown { error: move problem, workspace: workspace.clone() }
     match try mcp.JsonObject.from_typed<ErrorShown>(shown) {
@@ -49,13 +48,13 @@ fn failure(move problem: Problem, workspace: str) -> mcp.Tool.Result {
 }
 
 /// An agent must not approve commands itself, whatever the daemon's hint says to a person.
-fn for_agent(move problem: Problem, root: str) -> Problem {
+fn for_agent(move problem: client.Problem, root: str) -> client.Problem {
     if problem.code == "name_taken" || problem.code == "branch_exists" {
-        return Problem { code: problem.code.clone(), message: problem.message.clone(), hint: "It belongs to a person or another agent, so leave it alone and pick another name." }
+        return client.Problem { code: problem.code.clone(), message: problem.message.clone(), hint: "It belongs to a person or another agent, so leave it alone and pick another name." }
     }
     if problem.code != "not_trusted" { return move problem }
     let where_to = if root == "" { "the project's folder" } else { root.clone() }
-    Problem {
+    client.Problem {
         code: problem.code.clone()
         message: problem.message.clone()
         hint: "Ask the person to run `pulo trust` in $where_to, then try again. Don't run it yourself: approving commands is their decision."
@@ -63,27 +62,27 @@ fn for_agent(move problem: Problem, root: str) -> Problem {
 }
 
 /// The daemon's own error when it sent one.
-fn problem_of(t: Trouble) -> Problem {
+fn problem_of(t: client.Trouble) -> client.Problem {
     if t.body != "" {
-        match try std.json.decode<Refusal>(t.body) {
+        match try std.json.decode<client.Refusal>(t.body) {
             .Ok(refusal) => { return refusal.error.clone() }
             .Err(_) => {}
         }
     }
-    Problem { code: if t.code == 2 { "invalid_request" } else { "failed" }, message: t.why.clone() }
+    client.Problem { code: if t.code == 2 { "invalid_request" } else { "failed" }, message: t.why.clone() }
 }
 
-fn arguments<T: std.Json>(request: mcp.Tool.Call) -> T fails { Trouble } {
+fn arguments<T: std.Json>(request: mcp.Tool.Call) -> T fails { client.Trouble } {
     request.decode<T>() catch {
-        bad => { fail Trouble { code: 2, why: "Bad arguments: ${bad.format()}" } }
+        bad => { fail client.Trouble { code: 2, why: "Bad arguments: ${bad.format()}" } }
     }
 }
 
 fn find_place(mut s: Server, socket: str) -> (i64, str)
-    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Trouble, std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     if s.place is .Some(p) { return (p.project, p.pinned.clone()) }
-    let body = call(socket, "POST", "/v1/projects/open", std.json.encode(OpenOrder { dir: std.sys.cwd()? }))?
-    let opened = decode<Opened>(body)?
+    let body = client.call(socket, "POST", "/v1/projects/open", std.json.encode(client.OpenOrder { dir: std.sys.cwd()? }))?
+    let opened = client.decode<client.Opened>(body)?
     let project = opened.project.id
     let pinned = opened.workspace.clone()
     let id: i64 = 0
@@ -98,12 +97,12 @@ fn find_place(mut s: Server, socket: str) -> (i64, str)
     (project, move pinned)
 }
 
-fn list_workspaces(socket: str, project: i64) -> Vec<Workspace> needs { std.os.Libc } fails { Trouble } {
-    decode<WorkspaceList>(call(socket, "GET", "/v1/projects/$project/workspaces", "")?)?.workspaces.clone()
+fn list_workspaces(socket: str, project: i64) -> Vec<client.Workspace> needs { std.os.Libc } fails { client.Trouble } {
+    client.decode<client.WorkspaceList>(client.call(socket, "GET", "/v1/projects/$project/workspaces", "")?)?.workspaces.clone()
 }
 
-fn get_workspace(socket: str, id: i64) -> Workspace needs { std.os.Libc } fails { Trouble } {
-    decode<Workspace>(call(socket, "GET", "/v1/workspaces/$id", "")?)?
+fn get_workspace(socket: str, id: i64) -> client.Workspace needs { std.os.Libc } fails { client.Trouble } {
+    client.decode<client.Workspace>(client.call(socket, "GET", "/v1/workspaces/$id", "")?)?
 }
 
 fn held_at(s: Server, id: i64) -> Option<u64> {
@@ -112,15 +111,15 @@ fn held_at(s: Server, id: i64) -> Option<u64> {
 }
 
 /// Takes up presence in a workspace, at once.
-fn hold(mut s: Server, id: i64, name: str) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Trouble, std.sys.IoError } {
+fn hold(mut s: Server, id: i64, name: str) needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     if held_at(s, id) is .Some(_) { return }
-    let presence = new_presence(id, name, "${pulo_home()?}/agents.sock")
+    let presence = new_presence(id, name, "${client.pulo_home()?}/agents.sock")
     register(mut presence)
     s.held.push(move presence)
 }
 
 /// Lets go of workspaces that a person has removed.
-fn forget_removed(mut s: Server, list: Vec<Workspace>) needs { std.os.Libc } {
+fn forget_removed(mut s: Server, list: Vec<client.Workspace>) needs { std.os.Libc } {
     for i in 0..s.held.len() {
         let id = s.held[i].id
         if !(list.any { w => w.id == id }) { drop_presence(mut s.held[i]); s.held[i].id = 0 }
@@ -136,70 +135,70 @@ fn held_names(s: Server) -> str {
 
 /// The workspace a tool acts on: the one we are inside, or one this session made or joined. An
 /// agent never acts on another agent's workspace.
-fn target(mut s: Server, socket: str, wanted: str) -> Workspace
-    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Trouble, std.sys.IoError } {
+fn target(mut s: Server, socket: str, wanted: str) -> client.Workspace
+    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     let (project, pinned) = find_place(mut s, socket)?
     let list = list_workspaces(socket, project)?
     forget_removed(mut s, list)
     if pinned != "" {
         if wanted != "" && wanted != pinned {
-            fail trouble("You are in $pinned's folder, so you act on $pinned only, not on ${clean(wanted, false)}.")
+            fail client.trouble("You are in $pinned's folder, so you act on $pinned only, not on ${client.clean(wanted, false)}.")
         }
         for w in list {
             if s.place is .Some(p) && w.id == p.pinned_id { hold(mut s, w.id, w.name)?; return w.clone() }
         }
-        fail trouble("The workspace $pinned has been removed. Ask the person what to do; its branch is kept.")
+        fail client.trouble("The workspace $pinned has been removed. Ask the person what to do; its branch is kept.")
     }
     if s.held.is_empty() {
-        fail trouble("You have no workspace yet. Call workspace_create with a name; after a restart, use your old name to get it back.")
+        fail client.trouble("You have no workspace yet. Call workspace_create with a name; after a restart, use your old name to get it back.")
     }
     if wanted == "" && s.held.len() > 1 {
-        fail Trouble { code: 2, why: "You have several workspaces: ${held_names(s)}. Say which with `workspace`." }
+        fail client.Trouble { code: 2, why: "You have several workspaces: ${held_names(s)}. Say which with `workspace`." }
     }
     for p in s.held {
         if wanted != "" && p.name != wanted { continue }
         for w in list { if w.id == p.id { return w.clone() } }
     }
-    fail trouble("${clean(wanted, false)} isn't a workspace of this session, and you only act on your own: ${held_names(s)}. Call workspace_create for another one.")
+    fail client.trouble("${client.clean(wanted, false)} isn't a workspace of this session, and you only act on your own: ${held_names(s)}. Call workspace_create for another one.")
 }
 
-fn urls(w: Workspace) -> Vec<str> {
+fn urls(w: client.Workspace) -> Vec<str> {
     let out: Vec<str> = []
     for a in w.apps { out.push(a.url.clone()) }
     out
 }
 
 /// Status, folder, URLs, services and programs, one per line.
-fn summary(w: Workspace) -> str {
-    let out = "${clean(w.name, false)}: ${clean(w.status, false)}\nfolder: ${w.path}\nbranch: ${clean(w.branch, false)}"
-    for a in w.apps { out.push("\napp ${clean(a.name, false)}: ${clean(a.url, false)} (${clean(a.status, false)})") }
-    for x in w.services { out.push("\nservice ${clean(x.name, false)}: ${clean(x.address, false)} (${clean(x.status, false)})") }
-    for p in w.programs { out.push("\nrun-${p.id}: ${clean(p.command, false)}, port ${p.port}, ${clean(p.status, false)}") }
-    if w.error != "" { out.push("\nerror: ${clean(w.error, false)}") }
+fn summary(w: client.Workspace) -> str {
+    let out = "${client.clean(w.name, false)}: ${client.clean(w.status, false)}\nfolder: ${w.path}\nbranch: ${client.clean(w.branch, false)}"
+    for a in w.apps { out.push("\napp ${client.clean(a.name, false)}: ${client.clean(a.url, false)} (${client.clean(a.status, false)})") }
+    for x in w.services { out.push("\nservice ${client.clean(x.name, false)}: ${client.clean(x.address, false)} (${client.clean(x.status, false)})") }
+    for p in w.programs { out.push("\nrun-${p.id}: ${client.clean(p.command, false)}, port ${p.port}, ${client.clean(p.status, false)}") }
+    if w.error != "" { out.push("\nerror: ${client.clean(w.error, false)}") }
     if w.status == "stopped" || w.status == "failed" { out.push("\nIt isn't running. Start it with workspace_start.") }
     out
 }
 
-fn info(socket: str, w: Workspace) -> mcp.Tool.Result needs { std.os.Libc } fails { Trouble } {
+fn info(socket: str, w: client.Workspace) -> mcp.Tool.Result needs { std.os.Libc } fails { client.Trouble } {
     let text = summary(w)
     let env: Vec<str> = []
     // A broken pulo.yaml mustn't hide the rest.
-    match try call(socket, "GET", "/v1/workspaces/${w.id}/env", "") {
-        .Ok(body) => { env = decode<EnvList>(body)?.env.clone() }
-        .Err(e) => { text.push("\nThe environment can't be shown: ${clean(e.why, false)}") }
+    match try client.call(socket, "GET", "/v1/workspaces/${w.id}/env", "") {
+        .Ok(body) => { env = client.decode<client.EnvList>(body)?.env.clone() }
+        .Err(e) => { text.push("\nThe environment can't be shown: ${client.clean(e.why, false)}") }
     }
     if !env.is_empty() { text.push("\nenvironment:") }
-    for line in env { text.push("\n  ${clean(line, false)}") }
+    for line in env { text.push("\n  ${client.clean(line, false)}") }
     answer<InfoShown>(InfoShown { workspace: w.clone(), env: move env }, move text)?
 }
 
-fn list_shown(list: Vec<Workspace>) -> mcp.Tool.Result fails { Trouble } {
+fn list_shown(list: Vec<client.Workspace>) -> mcp.Tool.Result fails { client.Trouble } {
     let shown: Vec<Listed> = []
     let text = ""
     for w in list {
         let found = urls(w)
-        text.push("${clean(w.name, false)}: ${clean(w.status, false)}, ${w.agents} agent(s)")
-        for u in found { text.push(", ${clean(u, false)}") }
+        text.push("${client.clean(w.name, false)}: ${client.clean(w.status, false)}, ${w.agents} agent(s)")
+        for u in found { text.push(", ${client.clean(u, false)}") }
         text.push("\n")
         shown.push(Listed { name: w.name.clone(), status: w.status.clone(), urls: move found, agents: w.agents })
     }
@@ -207,17 +206,17 @@ fn list_shown(list: Vec<Workspace>) -> mcp.Tool.Result fails { Trouble } {
     answer<ListShown>(ListShown { workspaces: move shown }, move text)?
 }
 
-fn ports_shown(socket: str) -> mcp.Tool.Result needs { std.os.Libc } fails { Trouble } {
-    let list = decode<PortList>(call(socket, "GET", "/v1/ports", "")?)?
+fn ports_shown(socket: str) -> mcp.Tool.Result needs { std.os.Libc } fails { client.Trouble } {
+    let list = client.decode<client.PortList>(client.call(socket, "GET", "/v1/ports", "")?)?
     let text = if list.ports.is_empty() { "Nothing is listening." } else { "${list.ports.len()} listening port(s):" }
     for p in list.ports {
-        let owner = if p.workspace == "" { "no workspace" } else { "workspace ${clean(p.project, false)}/${clean(p.workspace, false)}" }
-        text.push("\n${clean(p.address, false)} port ${p.port}: ${clean(p.program, false)} (pid ${p.pid}), $owner${if p.managed { ", held by Pulo" } else { "" }}")
+        let owner = if p.workspace == "" { "no workspace" } else { "workspace ${client.clean(p.project, false)}/${client.clean(p.workspace, false)}" }
+        text.push("\n${client.clean(p.address, false)} port ${p.port}: ${client.clean(p.program, false)} (pid ${p.pid}), $owner${if p.managed { ", held by Pulo" } else { "" }}")
     }
-    answer<PortList>(list, move text)?
+    answer<client.PortList>(list, move text)?
 }
 
-fn wait_for_op(mut s: Server, call_id: mcp.CallId, socket: str, move op: Operation, w: i64, name: str, tool: str, joined: bool) {
+fn wait_for_op(mut s: Server, call_id: mcp.CallId, socket: str, move op: client.Operation, w: i64, name: str, tool: str, joined: bool) {
     s.waiting.push(Waiting {
         call: call_id
         socket: socket.clone()
@@ -231,15 +230,15 @@ fn wait_for_op(mut s: Server, call_id: mcp.CallId, socket: str, move op: Operati
 }
 
 /// Sends a request that starts an operation on a workspace and follows it.
-fn begin(mut s: Server, call_id: mcp.CallId, socket: str, w: Workspace, tool: str, path: str, order: str)
-    needs { std.os.Libc } fails { Trouble } {
-    let op = decode<Operation>(call(socket, "POST", "/v1/workspaces/${w.id}/$path", order)?)?
+fn begin(mut s: Server, call_id: mcp.CallId, socket: str, w: client.Workspace, tool: str, path: str, order: str)
+    needs { std.os.Libc } fails { client.Trouble } {
+    let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/workspaces/${w.id}/$path", order)?)?
     wait_for_op(mut s, call_id, socket, move op, w.id, w.name, tool, false)
 }
 
 /// The end of a create that needed no operation: the workspace is there to be used.
-fn ready_shown(w: Workspace, joined: bool, tool: str, steps: Vec<Step>) -> mcp.Tool.Result fails { Trouble } {
-    let name = clean(w.name, false)
+fn ready_shown(w: client.Workspace, joined: bool, tool: str, steps: Vec<client.Step>) -> mcp.Tool.Result fails { client.Trouble } {
+    let name = client.clean(w.name, false)
     let head = if tool == "workspace_create" {
         if joined { "You have $name back: it already existed with no agent in it." } else { "$name is ready." }
     } else if tool == "workspace_start" { "$name is started." }
@@ -250,25 +249,25 @@ fn ready_shown(w: Workspace, joined: bool, tool: str, steps: Vec<Step>) -> mcp.T
     answer<OperationShown>(OperationShown { workspace: w.clone(), done: true, joined: joined, steps: steps.clone() }, move text)?
 }
 
-fn folder_rule(w: Workspace) -> str {
+fn folder_rule(w: client.Workspace) -> str {
     "Work only inside ${w.path} from now on, and give that folder to any subagent you hand this workspace to. workspace_info has the connection strings."
 }
 
 /// Makes a workspace, or gets back one whose agent is gone (a session that restarted).
 fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Option<mcp.Tool.Result>
-    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Trouble, std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
     let (project, pinned) = find_place(mut s, socket)?
-    if pinned != "" { fail trouble("You are already in the workspace $pinned. New workspaces are made from the main checkout.") }
+    if pinned != "" { fail client.trouble("You are already in the workspace $pinned. New workspaces are made from the main checkout.") }
     let list = list_workspaces(socket, project)?
     forget_removed(mut s, list)
     for w in list {
         if w.name != a.name { continue }
-        if held_at(s, w.id) is .Some(_) { fail trouble("You already have ${a.name}. Use it by passing `workspace` to the other tools.") }
+        if held_at(s, w.id) is .Some(_) { fail client.trouble("You already have ${a.name}. Use it by passing `workspace` to the other tools.") }
         // One that a person made or started is theirs, whether or not anyone is in it.
         if !w.by_agent || w.kept || w.agents != 0 { continue }
         hold(mut s, w.id, w.name)?
         if w.status == "stopped" || w.status == "failed" {
-            let op = decode<Operation>(call(socket, "POST", "/v1/workspaces/${w.id}/start", std.json.encode(ByAgent { by_agent: true }))?)?
+            let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/workspaces/${w.id}/start", std.json.encode(ByAgent { by_agent: true }))?)?
             wait_for_op(mut s, call_id, socket, move op, w.id, w.name, "workspace_create", true)
             return .None
         }
@@ -279,7 +278,7 @@ fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Opt
         return .Some(ready_shown(w, true, "workspace_create", [])?)
     }
     let order = std.json.encode(AgentNewOrder { name: a.name.clone(), from: a.from.clone(), reuse_branch: false, by_agent: true })
-    let op = decode<Operation>(call(socket, "POST", "/v1/projects/$project/workspaces", order)?)?
+    let op = client.decode<client.Operation>(client.call(socket, "POST", "/v1/projects/$project/workspaces", order)?)?
     // There from the moment it is accepted, so it can't be taken for abandoned.
     hold(mut s, op.workspace, a.name)?
     let id = op.workspace
@@ -289,8 +288,8 @@ fn create(mut s: Server, call_id: mcp.CallId, socket: str, a: CreateArgs) -> Opt
 
 /// Carries out one tool. `.None`: the answer comes when the operation it follows ends.
 fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
-    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Trouble, std.sys.IoError } {
-    let socket = reach_daemon(pulo_home()?)?
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let socket = reach_daemon(client.pulo_home()?)?
     let id = request.id
     match request.name {
         "ports" => {
@@ -318,48 +317,48 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let a = arguments<WorkspaceArgs>(request)?
             let w = target(mut s, socket, a.workspace)?
             // Data only: an agent never resets code.
-            begin(mut s, id, socket, w, "workspace_reset", "reset", std.json.encode(ResetOrder { code: false }))?
+            begin(mut s, id, socket, w, "workspace_reset", "reset", std.json.encode(client.ResetOrder { code: false }))?
             .None
         }
         "restart" => {
             let a = arguments<RestartArgs>(request)?
             let w = target(mut s, socket, a.workspace)?
-            begin(mut s, id, socket, w, "restart", "restart", std.json.encode(RestartOrder { name: a.name.clone() }))?
+            begin(mut s, id, socket, w, "restart", "restart", std.json.encode(client.RestartOrder { name: a.name.clone() }))?
             .None
         }
         "port_request" => {
             let a = arguments<WorkspaceArgs>(request)?
             let w = target(mut s, socket, a.workspace)?
-            let got = decode<Reserved>(call(socket, "POST", "/v1/workspaces/${w.id}/ports", "")?)?
-            let text = "Port ${got.port} is kept for ${clean(w.name, false)} until it stops."
+            let got = client.decode<Reserved>(client.call(socket, "POST", "/v1/workspaces/${w.id}/ports", "")?)?
+            let text = "Port ${got.port} is kept for ${client.clean(w.name, false)} until it stops."
             .Some(answer<PortShown>(PortShown { workspace: w.name.clone(), port: got.port }, move text)?)
         }
         "logs" => {
             let a = arguments<LogsArgs>(request)?
-            if a.lines < 1 || a.lines > 500 { fail Trouble { code: 2, why: "Bad arguments: `lines` must be from 1 to 500." } }
+            if a.lines < 1 || a.lines > 500 { fail client.Trouble { code: 2, why: "Bad arguments: `lines` must be from 1 to 500." } }
             // The name goes into the request's path.
-            if a.name == "" || !plain_name(a.name) { fail Trouble { code: 2, why: "Bad arguments: `name` is an app, a service, setup, seed or run-N." } }
+            if a.name == "" || !plain_name(a.name) { fail client.Trouble { code: 2, why: "Bad arguments: `name` is an app, a service, setup, seed or run-N." } }
             let w = target(mut s, socket, a.workspace)?
-            let got = decode<LogLines>(call(socket, "GET", "/v1/workspaces/${w.id}/logs/${a.name}?lines=${a.lines}", "")?)?
+            let got = client.decode<client.LogLines>(client.call(socket, "GET", "/v1/workspaces/${w.id}/logs/${a.name}?lines=${a.lines}", "")?)?
             let lines: Vec<str> = []
-            for line in got.lines { lines.push(clean(line, false)) }
+            for line in got.lines { lines.push(client.clean(line, false)) }
             let text = if lines.is_empty() { "(no output yet)" } else { std.text.join(lines, "\n") }
             .Some(answer<LogsShown>(LogsShown { workspace: w.name.clone(), name: a.name.clone(), lines: move lines }, move text)?)
         }
         "run" => {
             let a = arguments<RunArgs>(request)?
-            if a.command.trim().is_empty() { fail Trouble { code: 2, why: "Bad arguments: `command` must not be empty." } }
+            if a.command.trim().is_empty() { fail client.Trouble { code: 2, why: "Bad arguments: `command` must not be empty." } }
             let w = target(mut s, socket, a.workspace)?
-            let p = decode<Program>(call(socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: a.command.clone() }))?)?
-            let text = "Started run-${p.id} in ${clean(w.name, false)} (pid ${p.pid}) with PORT=${p.port}: ${clean(p.command, false)}\nCheck it with logs (name run-${p.id}); end it with stop (id ${p.id})."
+            let p = client.decode<client.Program>(client.call(socket, "POST", "/v1/workspaces/${w.id}/run", std.json.encode(RunOrder { command: a.command.clone() }))?)?
+            let text = "Started run-${p.id} in ${client.clean(w.name, false)} (pid ${p.pid}) with PORT=${p.port}: ${client.clean(p.command, false)}\nCheck it with logs (name run-${p.id}); end it with stop (id ${p.id})."
             .Some(answer<ProgramShown>(ProgramShown { workspace: w.name.clone(), program: p.clone() }, move text)?)
         }
         // The session only passes on names from the catalog, so this is `stop`.
         _ => {
             let a = arguments<StopArgs>(request)?
             let w = target(mut s, socket, a.workspace)?
-            let p = decode<Program>(call(socket, "POST", "/v1/workspaces/${w.id}/programs/${a.id}/stop", "")?)?
-            let text = "run-${p.id} in ${clean(w.name, false)} is ${clean(p.status, false)}: ${clean(p.command, false)}"
+            let p = client.decode<client.Program>(client.call(socket, "POST", "/v1/workspaces/${w.id}/programs/${a.id}/stop", "")?)?
+            let text = "run-${p.id} in ${client.clean(w.name, false)} is ${client.clean(p.status, false)}: ${client.clean(p.command, false)}"
             .Some(answer<ProgramShown>(ProgramShown { workspace: w.name.clone(), program: p.clone() }, move text)?)
         }
     }
@@ -380,61 +379,61 @@ fn handle_call(mut s: Server, request: mcp.Tool.Call)
     let done: Option<mcp.Tool.Result> = try {
         run_tool(mut s, request)?
     } catch {
-        Trouble { code, why, body } => {
-            let problem = problem_of(Trouble { code: code, why: why.clone(), body: body.clone() })
+        client.Trouble { code, why, body } => {
+            let problem = problem_of(client.Trouble { code: code, why: why.clone(), body: body.clone() })
             .Some(failure(for_agent(move problem, project_root(s)), ""))
         }
-        std.sys.IoError { path, kind } => .Some(failure(Problem { code: "failed", message: "Could not use $path: ${kind.message()}" }, ""))
+        std.sys.IoError { path, kind } => .Some(failure(client.Problem { code: "failed", message: "Could not use $path: ${kind.message()}" }, ""))
     }
     if done is .Some(result) { reply(mut s, id, result.clone()) }
 }
 
-fn step_text(steps: Vec<Step>) -> str {
+fn step_text(steps: Vec<client.Step>) -> str {
     let out = ""
     for step in steps {
-        out.push("\n  ${clean(step.name, false)}: ${clean(step.status, false)}")
-        if step.detail != "" { out.push(" (${clean(step.detail, false)})") }
+        out.push("\n  ${client.clean(step.name, false)}: ${client.clean(step.status, false)}")
+        if step.detail != "" { out.push(" (${client.clean(step.detail, false)})") }
     }
     out
 }
 
 /// The answer for an operation that has ended, or that we stop waiting for.
-fn outcome(s: Server, at: u64) -> mcp.Tool.Result needs { std.os.Libc } fails { Trouble } {
+fn outcome(s: Server, at: u64) -> mcp.Tool.Result needs { std.os.Libc } fails { client.Trouble } {
     let w = s.waiting[at].clone()
     if w.op.status == "failed" {
         let problem = match w.op.error {
             .Some(e) => e.clone()
-            .None => Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
+            .None => client.Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
         }
         return failure(for_agent(move problem, project_root(s)), w.name)
     }
     let now = get_workspace(w.socket, w.workspace)?
     if w.op.status == "done" { return ready_shown(now, w.joined, w.tool, w.op.steps)? }
-    let text = "Still working on ${clean(w.name, false)} (${clean(w.op.kind, false)}); it goes on. Call workspace_info to see when it is done.\nSteps so far:${step_text(w.op.steps)}"
+    let text = "Still working on ${client.clean(w.name, false)} (${client.clean(w.op.kind, false)}); it goes on. Call workspace_info to see when it is done.\nSteps so far:${step_text(w.op.steps)}"
     if w.tool == "workspace_create" { text.push("\nfolder: ${now.path}\n${folder_rule(now)}") }
     answer<OperationShown>(OperationShown { workspace: move now, done: false, joined: w.joined, steps: w.op.steps.clone() }, move text)?
 }
 
 /// Asks how the operation a call waits for is getting on.
-fn refresh(mut s: Server, at: u64) needs { std.os.Libc } fails { Trouble } {
+fn refresh(mut s: Server, at: u64) needs { std.os.Libc } fails { client.Trouble } {
     let now = std.perf.now_ns()
     s.waiting[at].next_ns = now + POLL_MS * 1_000_000
-    let got = exchange(s.waiting[at].socket, "GET", "/v1/operations/${s.waiting[at].op.id}", "") catch {
-        Unreachable { why } => {
+    let got = client.exchange(s.waiting[at].socket, "GET", "/v1/operations/${s.waiting[at].op.id}", "") catch {
+        client.Unreachable { why } => {
             if s.waiting[at].lost_ns == 0 { s.waiting[at].lost_ns = now }
             if now - s.waiting[at].lost_ns > LOST_NS {
-                fail trouble("Lost the daemon while working on ${s.waiting[at].name}: $why. The work may still be going on: check with workspace_info.")
+                fail client.trouble("Lost the daemon while working on ${s.waiting[at].name}: $why. The work may still be going on: check with workspace_info.")
             }
             return
         }
         _ => ?
     }
-    s.waiting[at].op = decode<Operation>(accept(move got)?)?
+    s.waiting[at].op = client.decode<client.Operation>(client.accept(move got)?)?
     s.waiting[at].lost_ns = 0
 }
 
 /// The answer for the call at `at`, once there is one.
-fn settled(mut s: Server, at: u64) -> Option<mcp.Tool.Result> needs { std.os.Libc } fails { Trouble } {
+fn settled(mut s: Server, at: u64) -> Option<mcp.Tool.Result> needs { std.os.Libc } fails { client.Trouble } {
     let now = std.perf.now_ns()
     if s.waiting[at].op.status == "running" && now >= s.waiting[at].next_ns { refresh(mut s, at)? }
     if s.waiting[at].op.status == "running" && now < s.waiting[at].deadline { return .None }
@@ -448,8 +447,8 @@ fn follow_waiting(mut s: Server) needs { std.os.Libc } {
         let result: Option<mcp.Tool.Result> = try {
             settled(mut s, i)?
         } catch {
-            Trouble { code, why, body } => {
-                let problem = problem_of(Trouble { code: code, why: why.clone(), body: body.clone() })
+            client.Trouble { code, why, body } => {
+                let problem = problem_of(client.Trouble { code: code, why: why.clone(), body: body.clone() })
                 .Some(failure(for_agent(move problem, project_root(s)), s.waiting[i].name))
             }
         }
