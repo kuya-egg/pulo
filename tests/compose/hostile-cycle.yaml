@@ -1,0 +1,4 @@
+services: &all
+  a:
+    image: x
+    again: *all

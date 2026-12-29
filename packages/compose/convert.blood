@@ -1,0 +1,1037 @@
+/// A Compose file turned into pulo.yaml, once, with a list of what didn't carry over.
+namespace compose
+
+pub struct Problem { pub line: u64, pub what: str, pub hint: str }
+
+/// An `env_file` inside the project, for the caller to read. `path` is from the project's root.
+pub struct EnvFile { pub path: str, pub required: bool }
+pub struct Read { pub path: str, pub text: str }
+/// `folder` is where the Compose file is, from the project's root; "" is the root itself.
+/// `local` says what there is of the project's .env.local.
+pub struct Input { pub name: str, pub folder: str, pub file: str, pub dotenv: str, pub files: Vec<Read>, pub local: Local }
+/// `Tracked` is one Git doesn't ignore, so it mustn't hold keys.
+@derive(Copy, Eq)
+pub enum Local { Missing, Ignored, Tracked }
+/// `yaml` is "" when nothing could be converted.
+pub struct Converted { pub yaml: str, pub problems: Vec<Problem> }
+
+priv struct Var { key: str, value: str, line: u64 }
+
+priv struct Item {
+    old: str,
+    name: str,
+    line: u64,
+    app: bool,
+    node: Node,
+    env: Vec<Var>,
+    image: str,
+    dir: str,
+    port: u64,
+    data: str,
+    memory: u64,
+    ready: str,
+    health: str,
+    ran: str,
+    needs: Vec<str>,
+}
+
+priv fn problem(mut problems: Vec<Problem>, line: u64, what: str, hint: str) {
+    problems.push(Problem { line: line, what: what.clone(), hint: hint.clone() })
+}
+
+/// The path `rel` names when written in `folder`, both from the project's root; nothing when it
+/// leads outside the project.
+pub fn inside_project(folder: str, rel: str) -> Option<str> {
+    if rel.starts_with("/") || rel.starts_with("~") { return .None }
+    for i in 0..rel.len() { if rel.byte(i) < 32 { return .None } }
+    let parts: Vec<str> = []
+    for part in "$folder/$rel".split("/") {
+        if part == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() ?? ""
+        } else if part != "" && part != "." { parts.push(part.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn dotenv_of(text: str) -> Vars fails { Refused } {
+    let vars = Vars { dotenv: [], held: [], missing: [] }
+    for line in env_lines(text) {
+        if line.bare { continue }
+        let value = if line.filled { fill(line.value, mut vars, 0, 0)? } else { line.value.clone() }
+        // A password filled in from another one stays what it was.
+        vars.dotenv.push(Pair { key: line.key.clone(), value: if has_mark(value) { line.value.clone() } else { value } })
+    }
+    vars.held = []
+    vars.missing = []
+    vars
+}
+
+priv struct Wanted { path: str, line: u64, required: bool }
+
+priv fn env_file_list(service: Node, mut vars: Vars) -> Vec<Wanted> fails { Refused } {
+    let out: Vec<Wanted> = []
+    let .Some(node) = get(service, "env_file") else { return out }
+    let entries: Vec<Node> = match node.value.clone() { .List(items) => items, _ => [node.clone()] }
+    for entry in entries {
+        let required = true
+        let path = ""
+        match entry.value.clone() {
+            .Text(text) => { path = fill(text, mut vars, entry.line, 0)? }
+            .Map(_) => {
+                if get(entry, "path") is .Some(p) && p.value is .Text(text) { path = fill(text, mut vars, p.line, 0)? }
+                if get(entry, "required") is .Some(r) && r.value is .Text(text) { required = text != "false" }
+            }
+            _ => {}
+        }
+        out.push(Wanted { path: move path, line: entry.line, required: required })
+    }
+    out
+}
+
+/// The `env_file`s to read before `convert`.
+pub fn env_files(text: str, folder: str, dotenv: str) -> Vec<EnvFile> fails { Refused } {
+    let root = load(text)?
+    let vars = dotenv_of(dotenv)?
+    let out: Vec<EnvFile> = []
+    let .Some(services) = get(root, "services") else { return out }
+    if services.value is .Map(fields) {
+        for field in fields {
+            for wanted in env_file_list(field.node, mut vars)? {
+                if inside_project(folder, wanted.path) is .Some(path) && path != "" && !(out.any { f => f.path == path }) {
+                    if out.len() == 50 { fail refused(wanted.line, "the Compose file reads more than 50 env files", "Merge them.") }
+                    out.push(EnvFile { path: move path, required: wanted.required })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pulo's names are `[a-z][a-z0-9-]{0,30}`.
+priv fn pulo_name(old: str, fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(std.text.ascii_lower_str(old)) {
+        if out.len() == 31 { break }
+        if std.text.is_ascii_alnum(c) && (!out.is_empty() || !std.text.is_ascii_digit(c)) { out.push_byte(c) }
+        else if !out.is_empty() { out.push_byte(45) }
+    }
+    if out.is_empty() { fallback.clone() } else { out.into_str_lossy() }
+}
+
+priv fn taken_name(name: str) -> bool {
+    name == "console" || name == "engine" || name == "setup" || name == "seed" || (name.starts_with("run-") && digits(name[4..name.len()].clone()))
+}
+
+priv fn unused_name(old: str, items: Vec<Item>) -> str {
+    let base = pulo_name(old, "service")
+    if taken_name(base) { base = "${base}-svc" }
+    let name = base.clone()
+    let n: u64 = 2
+    while (items.any { i => i.name == name }) {
+        name = "${base[0..std.num.min(base.len(), 28)]}-$n"
+        n += 1
+    }
+    name
+}
+
+/// `postgres` for `ghcr.io/x/postgres:18-alpine@sha256:...`.
+priv fn image_kind(image: str) -> str {
+    let parts = image.split("@")[0].split("/")
+    parts[parts.len() - 1].split(":")[0].clone()
+}
+
+priv fn usual_port(image: str) -> u64 {
+    match image_kind(image) {
+        "postgres" | "postgis" | "timescaledb" | "pgvector" => 5432
+        "redis" | "valkey" => 6379
+        "mysql" | "mariadb" => 3306
+        "mongo" => 27017
+        "memcached" => 11211
+        "rabbitmq" => 5672
+        _ => 0
+    }
+}
+
+priv fn data_folder(path: str) -> bool {
+    path == "/var/lib/postgresql" || path.starts_with("/var/lib/postgresql/") || path == "/var/lib/mysql" || path == "/data/db"
+}
+
+/// The text of a scalar with variables filled in.
+priv fn text_of(node: Node, mut vars: Vars) -> Option<str> fails { Refused } {
+    match node.value.clone() {
+        .Text(text) => .Some(fill(text, mut vars, node.line, 0)?)
+        _ => .None
+    }
+}
+
+priv fn missing(mut vars: Vars, where: str, line: u64, mut problems: Vec<Problem>) -> bool {
+    let any = !vars.missing.is_empty()
+    for name in vars.missing { problem(mut problems, line, "$where uses $${$name}, which has no value", "Add $name to .env and import again, or write the value in pulo.yaml.") }
+    vars.missing = []
+    any
+}
+
+priv fn put(mut env: Vec<Var>, key: str, value: str, line: u64) {
+    for var in mut env {
+        if var.key == key {
+            var.value = value.clone()
+            var.line = line
+            return
+        }
+    }
+    env.push(Var { key: key.clone(), value: value.clone(), line: line })
+}
+
+priv fn drop_key(mut env: Vec<Var>, key: str) { env.retain { v => v.key != key } }
+
+/// `env_file`s first, then `environment`, which wins.
+priv fn environment(mut item: Item, input: Input, mut vars: Vars, mut problems: Vec<Problem>) fails { Refused } {
+    let where = "services.${item.old}"
+    for wanted in env_file_list(item.node, mut vars)? {
+        let read: Option<str> = .None
+        if inside_project(input.folder, wanted.path) is .Some(path) {
+            for file in input.files { if file.path == path { read = .Some(file.text.clone()) } }
+            if read is .None && wanted.required {
+                problem(mut problems, wanted.line, "$where.env_file: ${wanted.path} couldn't be read", "Create it and import again, or add its settings to pulo.yaml.")
+            }
+        } else {
+            problem(mut problems, wanted.line, "$where.env_file is outside the project, so it wasn't read", "Move the file into the project and import again.")
+        }
+        let .Some(content) = read else { continue }
+        for line in env_lines(content) {
+            if line.bare {
+                if lookup(vars.dotenv, line.key) is .Some(v) { put(mut item.env, line.key, fill(v, mut vars, wanted.line, 0)?, wanted.line) }
+                continue
+            }
+            let value = if line.filled { fill(line.value, mut vars, wanted.line, 0)? } else { line.value.clone() }
+            if missing(mut vars, "${wanted.path}: ${line.key}", wanted.line, mut problems) { continue }
+            put(mut item.env, line.key, value, wanted.line)
+        }
+    }
+    let .Some(node) = get(item.node, "environment") else { return }
+    let given: Vec<(str, Option<str>, u64)> = []
+    match node.value.clone() {
+        .Map(fields) => {
+            for field in fields {
+                match field.node.value.clone() {
+                    .Text(text) => given.push((field.key.clone(), .Some(text.clone()), field.line))
+                    .Nothing => given.push((field.key.clone(), .None, field.line))
+                    _ => problem(mut problems, field.line, "$where.environment.${field.key} isn't a single value", "Write it as one value in pulo.yaml.")
+                }
+            }
+        }
+        .List(entries) => {
+            for entry in entries {
+                let .Text(text) = entry.value.clone() else {
+                    problem(mut problems, entry.line, "$where.environment has an entry that isn't text", "Write KEY=value.")
+                    continue
+                }
+                let at = find(text, "=")
+                if at == text.len() { given.push((text.clone(), .None, entry.line)) }
+                else { given.push((text[0..at].clone(), .Some(text[at + 1..text.len()].clone()), entry.line)) }
+            }
+        }
+        .Nothing => {}
+        .Text(_) => problem(mut problems, node.line, "$where.environment isn't a map or list", "Write `KEY: value` lines.")
+    }
+    for entry in given {
+        let key = entry.0.clone()
+        let line = entry.2
+        // `- KEY` alone takes the value from `.env`; the shell's variables aren't yours to commit.
+        let raw = match entry.1.clone() {
+            .Some(text) => text
+            .None => {
+                if lookup(vars.dotenv, key) is .Some(v) { v }
+                else if drop_and_say(mut item.env, key, where, line, mut problems) { continue }
+                else { continue }
+            }
+        }
+        let value = fill(raw, mut vars, line, 0)?
+        if missing(mut vars, "$where.environment.$key", line, mut problems) {
+            drop_key(mut item.env, key)
+            continue
+        }
+        put(mut item.env, key, value, line)
+    }
+}
+
+priv fn drop_and_say(mut env: Vec<Var>, key: str, where: str, line: u64, mut problems: Vec<Problem>) -> bool {
+    drop_key(mut env, key)
+    problem(mut problems, line, "$where.environment.$key comes from your shell", "Add it to .env and import again, or write it in pulo.yaml.")
+    true
+}
+
+/// An image that is a server others sign in to.
+priv fn server(image: str) -> bool {
+    let kind = image_kind(image)
+    let others: Vec<str> = ["minio", "meilisearch", "elasticsearch", "opensearch", "clickhouse", "clickhouse-server", "influxdb", "couchdb", "cockroach", "mailpit"]
+    usual_port(image) > 0 || others.contains(kind)
+}
+
+/// Whether this setting is the password of the service it is on, which Pulo can make up.
+priv fn own_password(item: Item, key: str) -> bool {
+    if item.app { return false }
+    let k = std.text.ascii_lower_str(key).replace(".", "_").replace("-", "_")
+    if !(k.contains("pass") || k.contains("pwd") || k.ends_with("master_key")) || !secretive(key) { return false }
+    // Signing in somewhere else is that place's password, not this one's.
+    if k.starts_with("smtp") || k.starts_with("mail_") || k.starts_with("email") || k.starts_with("aws") { return false }
+    server(item.image) || k.starts_with(image_kind(item.image).replace("-", "_")) || k.starts_with(item.name.replace("-", "_"))
+}
+
+/// The variable a value is made of, if it is exactly one secret one; it names the password best.
+priv fn named_after(value: str, vars: Vars, otherwise: str) -> str {
+    for pair in vars.held { if value == mark("var.${pair.key}") { return pair.key.clone() } }
+    otherwise.clone()
+}
+
+/// The host a URL's password is for.
+priv fn host_after(value: str, end: u64) -> str {
+    if end >= value.len() || value.byte(end) != 64 { return "" }
+    value[end + 1..until(value, end + 1, ":/?#, ")].clone()
+}
+
+/// The secret-looking settings Pulo can't make up, to be left out.
+priv struct Left { old: str, app: bool, key: str, line: u64 }
+
+/// Puts `${secret.NAME}` where a service's own password is written or used, and takes every other
+/// secret out. Returns those, and in `seen` every secret value, so no command repeats one.
+priv fn passwords_of(mut items: Vec<Item>, vars: Vars, mut secrets: Secrets, mut seen: Vec<str>) -> Vec<Left> {
+    let services: Vec<str> = []
+    for item in items { if !item.app { services.push(item.old.clone()) } }
+    for item in items {
+        for var in item.env {
+            if secretive(var.key) && !harmless(var.value) && !var.value.contains("://") { seen.push(real(var.value, vars)) }
+            for span in passwords(var.value) { seen.push(real(var.value[span.0..span.1].clone(), vars)) }
+        }
+    }
+    for pair in vars.held { if pair.value != "" { seen.push(pair.value.clone()) } }
+    for item in items {
+        for var in item.env {
+            if own_password(item, var.key) && !harmless(var.value) && !var.value.contains("://") && !var.value.starts_with("$$") {
+                let _ = secret(mut secrets, named_after(var.value, vars, var.key), real(var.value, vars))
+            }
+        }
+    }
+    for item in items {
+        for var in item.env {
+            for span in passwords(var.value) {
+                let found = var.value[span.0..span.1].clone()
+                if found.starts_with("$$") || !services.contains(host_after(var.value, span.1)) { continue }
+                let _ = secret(mut secrets, named_after(found, vars, "${var.key}_password"), real(found, vars))
+            }
+        }
+    }
+    let left: Vec<Left> = []
+    for item in mut items {
+        let kept: Vec<Var> = []
+        let env = item.env.clone()
+        for var in env {
+            if with_secrets(var.key, var.value, vars, secrets) is .Some(value) {
+                kept.push(Var { key: var.key.clone(), value: value, line: var.line })
+            } else {
+                left.push(Left { old: item.old.clone(), app: item.app, key: var.key.clone(), line: var.line })
+            }
+        }
+        item.env = move kept
+    }
+    left
+}
+
+/// The value as pulo.yaml can hold it, or nothing when it has a secret Pulo can't make up.
+priv fn with_secrets(key: str, value: str, vars: Vars, secrets: Secrets) -> Option<str> {
+    let out = ""
+    let from: u64 = 0
+    for span in passwords(value) {
+        let found = value[span.0..span.1].clone()
+        // A variable the container fills in.
+        if found.starts_with("$$") || found == "***" { continue }
+        let .Some(reference) = registered(secrets, real(found, vars)) else { return .None }
+        out.push(value[from..span.0])
+        out.push(reference)
+        from = span.1
+    }
+    out.push(value[from..value.len()])
+    for pair in vars.held {
+        let held = mark("var.${pair.key}")
+        if !out.contains(held) { continue }
+        let .Some(reference) = registered(secrets, real(held, vars)) else { return .None }
+        out = out.replace(held, reference)
+    }
+    if has_mark(out) || out.starts_with("$$") { return .Some(move out) }
+    let written = real(value, vars)
+    if registered(secrets, written) is .Some(reference) {
+        if secretive(key) || written.len() >= 8 && written != "postgres" && written != "password" { return .Some(reference) }
+    }
+    if secretive(key) && !harmless(out) && !out.contains("://") { return .None }
+    .Some(move out)
+}
+
+/// One line for each secret that stayed behind: its name and line, never its value.
+priv fn say_left(left: Vec<Left>, local: Local, mut problems: Vec<Problem>) {
+    let how = match local {
+        .Ignored => "Put it in .env.local, which `repo.copy` brings into each island.",
+        .Tracked => "Put it in .env.local after adding that file to .gitignore (Git doesn't ignore it yet), then list it in `repo.copy`.",
+        .Missing => "Put it in .env.local, add that file to .gitignore and list it in `repo.copy`, which brings it into each island.",
+    }
+    for one in left {
+        let key = if one_line(one.key) { one.key.clone() } else { "a setting" }
+        let hint = if one.app { how.clone() } else { "A container can't read .env.local, and pulo.yaml is committed: if ${one.old} needs it, decide how to give it." }
+        problem(mut problems, one.line, "services.${one.old}.environment.$key was left out: a secret Pulo can't make up", hint)
+    }
+}
+
+priv fn port_number(text: str) -> u64 {
+    let n = std.num.parse_u64(text) catch { _ => 0 }
+    if n > 65535 { 0 } else { n }
+}
+
+/// The container ports of `ports` and `expose`.
+priv fn ports(item: Item, mut vars: Vars, mut problems: Vec<Problem>) -> Vec<u64> fails { Refused } {
+    let out: Vec<u64> = []
+    for key in ["ports", "expose"] {
+        let .Some(node) = get(item.node, key) else { continue }
+        let where = "services.${item.old}.$key"
+        let .List(entries) = node.value.clone() else {
+            problem(mut problems, node.line, "$where isn't a list", "Write the port in pulo.yaml.")
+            continue
+        }
+        for entry in entries {
+            let target = ""
+            let protocol = "tcp"
+            if entry.value is .Map(_) {
+                if get(entry, "target") is .Some(t) { target = text_of(t, mut vars)? ?? "" }
+                if get(entry, "protocol") is .Some(p) { protocol = text_of(p, mut vars)? ?? "tcp" }
+            } else {
+                let text = text_of(entry, mut vars)? ?? ""
+                let slash = find(text, "/")
+                if slash < text.len() { protocol = text[slash + 1..text.len()].clone() }
+                let head = text[0..slash].clone()
+                let parts = head.split(":")
+                target = parts[parts.len() - 1].clone()
+            }
+            let _ = missing(mut vars, where, entry.line, mut problems)
+            let n = port_number(target)
+            if protocol != "tcp" { problem(mut problems, entry.line, "$where has a $protocol port", "Pulo only forwards TCP.") }
+            else if n == 0 { problem(mut problems, entry.line, "$where has a port range or something that isn't one port", "Pulo gives a service one port; set `port:` to the one you use.") }
+            else if !out.contains(n) { out.push(n) }
+        }
+    }
+    out
+}
+
+priv fn memory_of(node: Node, where: str, mut vars: Vars, mut problems: Vec<Problem>) -> u64 fails { Refused } {
+    let text = std.text.ascii_lower_str(text_of(node, mut vars)? ?? "").replace(" ", "")
+    let end = text.len()
+    if end > 0 && text.byte(end - 1) == 98 { end -= 1 }
+    let scale: u64 = 1
+    let unit: u8 = if end > 0 { text.byte(end - 1) } else { 0 }
+    if unit == 107 { scale = 1024 } else if unit == 109 { scale = 1_048_576 } else if unit == 103 { scale = 1_073_741_824 }
+    if scale > 1 { end -= 1 }
+    // `1.5g`: thousandths, so no fraction is lost.
+    let dot = find(text[0..end].clone(), ".")
+    let whole = std.num.parse_u64(text[0..dot]) catch { _ => 0 }
+    let frac = if dot < end { "${text[dot + 1..end]}000" } else { "000" }
+    let thousandths = std.num.parse_u64(frac[0..3]) catch { _ => 0 }
+    if whole > 1_000_000 && scale > 1 || whole > 1_000_000_000_000 { whole = 1_000_000 }
+    let bytes = whole * scale + thousandths * scale / 1000
+    if bytes == 0 {
+        problem(mut problems, node.line, "$where isn't a size Pulo reads", "Write `memory: 512m` or `1g` in pulo.yaml.")
+        return 0
+    }
+    let mb = (bytes + 1_048_575) / 1_048_576
+    if mb < 32 || mb > 65536 {
+        problem(mut problems, node.line, "$where is outside 32m to 64g, so it was changed", "Check `memory:` in pulo.yaml.")
+        return std.num.clamp(mb, 32, 65536)
+    }
+    mb
+}
+
+priv fn shell_word(text: str) -> str {
+    let plain = text != ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        plain = plain && (std.text.is_ascii_alnum(c) || c == 95 || c == 46 || c == 47 || c == 58 || c == 61 || c == 64 || c == 37 || c == 43 || c == 44 || c == 45)
+    }
+    if plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+priv fn one_line(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 && c != 9 || c >= 127 && c < 160 || c >= 0x2028 && c <= 0x202E || c >= 0x2066 && c <= 0x2069 { return false }
+    }
+    true
+}
+
+/// A command as one shell line: a string, or `[CMD, a, b]`, `[CMD-SHELL, line]`, or a plain list.
+priv fn command_line(node: Node, mut vars: Vars) -> str fails { Refused } {
+    match node.value.clone() {
+        .Text(text) => fill(text, mut vars, node.line, 0)?
+        .List(entries) => {
+            let words: Vec<str> = []
+            for entry in entries { words.push(text_of(entry, mut vars)? ?? "") }
+            if words.is_empty() || words[0] == "NONE" { return "" }
+            if words[0] == "CMD-SHELL" {
+                let rest: Vec<str> = []
+                for i in 1..words.len() { rest.push(words[i].clone()) }
+                return std.text.join(rest, " ")
+            }
+            let from: u64 = if words[0] == "CMD" { 1 } else { 0 }
+            let out: Vec<str> = []
+            for i in from..words.len() { out.push(shell_word(words[i])) }
+            std.text.join(out, " ")
+        }
+        _ => ""
+    }
+}
+
+/// The path of a health check that asks the app itself over HTTP.
+priv fn health_path(command: str) -> str {
+    for host in ["http://localhost", "http://127.0.0.1", "http://0.0.0.0"] {
+        let at = find(command, host)
+        if at == command.len() { continue }
+        let slash = until(command, at + host.len(), "/ \"'|;&")
+        if slash == command.len() || command.byte(slash) != 47 { return "/" }
+        return command[slash..until(command, slash, " \"'|;&)")].clone()
+    }
+    ""
+}
+
+priv fn healthcheck(mut item: Item, mut vars: Vars, seen: Vec<str>, mut problems: Vec<Problem>) fails { Refused } {
+    let .Some(node) = get(item.node, "healthcheck") else { return }
+    let where = "services.${item.old}.healthcheck"
+    if get(node, "disable") is .Some(d) && d.value is .Text(text) && text == "true" { return }
+    if node.value is .Map(fields) && (fields.any { f => f.key != "test" && f.key != "disable" }) {
+        problem(mut problems, node.line, "$where timings aren't kept", "Pulo keeps checking until it's ready; nothing to do.")
+    }
+    let .Some(probe) = get(node, "test") else { return }
+    let line = command_line(probe, mut vars)?.trim().clone()
+    if line == "" { return }
+    if missing(mut vars, where, probe.line, mut problems) { return }
+    if item.app {
+        item.health = health_path(line)
+        if item.health == "" || item.health.contains(" ") || !one_line(item.health) {
+            item.health = ""
+            problem(mut problems, probe.line, "$where isn't an HTTP check", "Add `health: /path` to apps.${item.name}; without it an open port counts.")
+        }
+    } else if gives_away(line, seen) {
+        problem(mut problems, probe.line, "$where has a password in its command", "Write `ready:` using the variable inside the container, such as $$POSTGRES_PASSWORD.")
+    } else if !one_line(line) {
+        problem(mut problems, probe.line, "$where has more than one line", "Put it in one line under `ready:`, or leave it out: an open port counts.")
+    } else {
+        item.ready = move line
+    }
+}
+
+priv fn volumes(mut item: Item, mut vars: Vars, mut problems: Vec<Problem>) fails { Refused } {
+    let .Some(node) = get(item.node, "volumes") else { return }
+    let where = "services.${item.old}.volumes"
+    let .List(entries) = node.value.clone() else {
+        problem(mut problems, node.line, "$where isn't a list", "Set `data:` to the folder that holds the service's data.")
+        return
+    }
+    for entry in entries {
+        let kind = ""
+        let source = ""
+        let target = ""
+        if entry.value is .Map(_) {
+            if get(entry, "type") is .Some(t) { kind = text_of(t, mut vars)? ?? "" }
+            if get(entry, "source") is .Some(t) { source = text_of(t, mut vars)? ?? "" }
+            if get(entry, "target") is .Some(t) { target = text_of(t, mut vars)? ?? "" }
+        } else {
+            let parts = (text_of(entry, mut vars)? ?? "").split(":")
+            if parts.len() == 1 { target = parts[0].clone() }
+            else {
+                source = parts[0].clone()
+                target = parts[1].clone()
+            }
+        }
+        let _ = missing(mut vars, where, entry.line, mut problems)
+        if kind == "" { kind = if source.contains("/") || source.starts_with(".") || source.starts_with("~") { "bind" } else { "volume" } }
+        let shown = if one_line(target) { target.clone() } else { "a folder" }
+        if item.app {
+            problem(mut problems, entry.line, "$where: $shown isn't mounted", "Apps run on your Mac and use the island's files directly.")
+        } else if kind == "bind" {
+            let hint = if target.starts_with("/docker-entrypoint-initdb.d") { "Run those scripts with `seed.run` and name them in `seed.inputs`." } else { "Pulo never shares Mac folders with a container. Use an image that has the file, or set it up in `seed.run`." }
+            problem(mut problems, entry.line, "$where: $shown is a folder or file from your Mac", hint)
+        } else if kind != "volume" {
+            problem(mut problems, entry.line, "$where: $shown is a $kind mount", "Pulo has no setting for it.")
+        } else if !target.starts_with("/") || target == "/" || (target.split("/").any { part => part == ".." }) || !one_line(target) {
+            problem(mut problems, entry.line, "$where has a volume without a folder Pulo can use", "Set `data:` to a full path inside the container.")
+        } else if item.data == "" {
+            item.data = move target
+        } else if item.data != target && !target.starts_with("${item.data}/") {
+            problem(mut problems, entry.line, "$where: $shown is a second data folder", "A service has one `data:`; the image's own data folders are kept anyway.")
+        }
+    }
+}
+
+priv fn depends(mut item: Item, items: Vec<str>, mut vars: Vars, mut problems: Vec<Problem>) fails { Refused } {
+    let .Some(node) = get(item.node, "depends_on") else { return }
+    let where = "services.${item.old}.depends_on"
+    let wanted: Vec<(str, str, u64)> = []
+    match node.value.clone() {
+        .List(entries) => { for entry in entries { wanted.push((text_of(entry, mut vars)? ?? "", "", entry.line)) } }
+        .Map(fields) => {
+            for field in fields {
+                let condition = ""
+                if get(field.node, "condition") is .Some(c) { condition = text_of(c, mut vars)? ?? "" }
+                wanted.push((field.key.clone(), move condition, field.line))
+            }
+        }
+        .Nothing => {}
+        .Text(_) => problem(mut problems, node.line, "$where isn't a list or map", "Write `needs: [db]` in pulo.yaml.")
+    }
+    for entry in wanted {
+        if entry.1 == "service_completed_successfully" {
+            problem(mut problems, entry.2, "$where waits for ${entry.0} to finish", "Run one-off jobs such as migrations in `seed.run` or `repo.setup`.")
+        } else if !items.contains(entry.0) {
+            problem(mut problems, entry.2, "$where names ${entry.0}, which wasn't converted", "Add what ${item.name} needs to pulo.yaml by hand.")
+        } else if !item.app {
+            problem(mut problems, entry.2, "$where: services start together", "Containers must retry until ${entry.0} answers; most images do.")
+        } else {
+            item.needs.push(entry.0.clone())
+        }
+    }
+}
+
+priv fn sets_password(node: Node) -> bool {
+    match node.value.clone() {
+        .Text(text) => text.contains("--requirepass")
+        .List(entries) => entries.any { e => sets_password(e) }
+        _ => false
+    }
+}
+
+/// Every setting Pulo has no place for, grouped by what to do about it.
+priv fn leftovers(item: Item, mut problems: Vec<Problem>) {
+    let .Map(fields) = item.node.value.clone() else { return }
+    let groups: Vec<(str, Vec<str>, u64)> = []
+    for field in fields {
+        let key = field.key.clone()
+        if key.starts_with("x-") || !one_line(key) { continue }
+        let hint = match key {
+            "image" | "build" | "ports" | "expose" | "environment" | "env_file" | "depends_on" | "healthcheck" | "volumes" | "profiles" => continue
+            "mem_limit" | "mem_reservation" | "memswap_limit" => if !item.app && key == "mem_limit" { continue } else if item.app { "Apps run on your Mac and aren't limited; nothing to do." } else { "Use `memory:` for the service's limit." }
+            "deploy" => "Only the memory limit of `deploy` is used; Pulo runs one of each."
+            "command" | "entrypoint" | "user" | "working_dir" => if item.app { "Put what it did into apps.${item.name}.run." } else { "Pulo runs the image's own command, user and folder. Use an image setting, or an image that has this built in." }
+            "restart" | "container_name" | "hostname" | "logging" | "init" | "stop_grace_period" | "stop_signal" | "security_opt" | "cap_drop" | "read_only" | "tmpfs" | "pids_limit" | "labels" | "pull_policy" | "ulimits" | "stdin_open" | "tty" => "Pulo takes care of this itself; nothing to do."
+            "networks" | "network_mode" | "links" | "external_links" | "extra_hosts" | "dns" => "An island has one network, where containers reach each other by service name."
+            "privileged" | "cap_add" | "devices" | "sysctls" | "pid" | "ipc" | "group_add" | "cgroup_parent" => "Pulo containers never get extra privileges."
+            "cpus" | "cpu_shares" | "cpu_quota" | "cpuset" => "Use `vm.cpus` for the whole island."
+            "extends" => "Pulo doesn't follow `extends`: copy those settings into this service and import again."
+            "secrets" | "configs" => "Give the value as an env setting with $${secret.NAME}, or make the file in `seed.run`."
+            "platform" => "Pulo runs arm64 Linux images only."
+            _ => "Pulo has no setting for this."
+        }
+        if groups.find_index({ g => g.0 == hint }) is .Some(i) { groups[i].1.push(move key) }
+        else { groups.push((hint.clone(), [move key], field.line)) }
+    }
+    if !item.app && get(item.node, "command") is .Some(c) && sets_password(c) {
+        problem(mut problems, c.line, "services.${item.old} had a password from its command, and has none now", "Take the password out of the addresses that use it, such as REDIS_URL, or use an image setting for it.")
+    }
+    for group in groups {
+        problem(mut problems, group.2, "services.${item.old}: ${std.text.join(group.1.clone(), ", ")} ${if group.1.len() == 1 { "isn't" } else { "aren't" }} kept", group.0)
+    }
+}
+
+/// What the other services are called and where they listen, for rewriting addresses.
+priv struct Peer { old: str, name: str, app: bool, port: u64 }
+
+priv fn host_key(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    k.contains("host") || k.contains("server") || k.contains("addr") || k.contains("endpoint")
+}
+
+priv fn name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 45 || c == 95 || c == 46 }
+
+priv fn scheme_start(value: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && std.text.is_ascii_alnum(value.byte(i - 1)) { i -= 1 }
+    i
+}
+
+/// An app on the Mac can't use a container's name, so each address of one becomes a reference. A
+/// service keeps names, but follows a rename. `bad` collects the names of those that couldn't be.
+priv fn addresses(var: Var, app: bool, peers: Vec<Peer>, mut bad: Vec<str>) -> str {
+    let value = var.value.clone()
+    for i in 0..peers.len() {
+        let peer = peers[i].clone()
+        if !app && peer.old == peer.name { continue }
+        let from: u64 = 0
+        while from < value.len() {
+            let at = value.find_from(peer.old, from) catch { NotFound { .. } => { break } }
+            let end = at + peer.old.len()
+            from = end
+            let whole = at == 0 && end == value.len()
+            let after_scheme = at >= 3 && value[at - 3..at] == "://"
+            let after_at = at > 0 && value.byte(at - 1) == 64
+            let after_comma = at > 0 && value.byte(at - 1) == 44
+            if !(at == 0 || after_scheme || after_at || after_comma) { continue }
+            if end < value.len() && name_byte(value.byte(end)) { continue }
+            let port_end = end
+            if end < value.len() && value.byte(end) == 58 {
+                port_end = end + 1
+                while port_end < value.len() && std.text.is_ascii_digit(value.byte(port_end)) { port_end += 1 }
+            }
+            let port = if port_end > end + 1 { port_number(value[end + 1..port_end].clone()) } else { 0 }
+            let tail = if port > 0 { port_end } else { end }
+            if tail < value.len() && !(value.byte(tail) == 47 || value.byte(tail) == 63 || value.byte(tail) == 44) { continue }
+            let in_url = after_scheme || after_at
+            if !(whole && host_key(var.key) || port > 0 || in_url) { continue }
+            let start = at
+            let with = ""
+            if !app {
+                with = peer.name.clone()
+                tail = end
+            } else if peer.app {
+                if after_scheme && value[0..at - 3].ends_with("http") {
+                    start = scheme_start(value, at - 3)
+                    with = mark("apps.${peer.name}.url")
+                } else if port > 0 {
+                    with = "127.0.0.1:${mark("apps.${peer.name}.port")}"
+                } else if whole {
+                    with = "127.0.0.1"
+                } else {
+                    bad.push(var.key.clone())
+                    continue
+                }
+            } else if whole {
+                with = mark("services.${peer.name}.host")
+            } else if peer.port == 0 || port > 0 && port != peer.port {
+                bad.push(var.key.clone())
+                continue
+            } else {
+                with = mark("services.${peer.name}.address")
+            }
+            let next = "${value[0..start]}$with"
+            from = next.len()
+            next.push(value[tail..value.len()])
+            value = move next
+        }
+    }
+    value
+}
+
+/// `DB_PORT` next to `DB_HOST` follows the service to the port Pulo picks.
+priv fn port_settings(mut item: Item, original: Vec<Var>, peers: Vec<Peer>) {
+    for var in mut item.env {
+        let key = std.text.ascii_lower_str(var.key)
+        if !key.ends_with("port") { continue }
+        for peer in peers {
+            if peer.app || peer.port == 0 || var.value != "${peer.port}" { continue }
+            let used = original.any { other => other.value == peer.old && host_key(other.key) }
+            if used { var.value = mark("services.${peer.name}.port") }
+        }
+    }
+}
+
+/// The port apps use to reach the service called `name`, for one the file gives no port.
+priv fn port_used(items: Vec<Item>, name: str) -> u64 {
+    for item in items {
+        if !item.app { continue }
+        for var in item.env {
+            for before in ["//", "@", ""] {
+                let what = "$before$name:"
+                let at = find(var.value, what)
+                if at == var.value.len() || before == "" && at != 0 { continue }
+                let start = at + what.len()
+                let end = start
+                while end < var.value.len() && std.text.is_ascii_digit(var.value.byte(end)) { end += 1 }
+                let port = port_number(var.value[start..end].clone())
+                if port > 0 { return port }
+            }
+        }
+    }
+    0
+}
+
+/// Removes the `needs` that would make apps wait for each other.
+priv fn untangle(mut items: Vec<Item>, mut problems: Vec<Problem>) {
+    for i in 0..items.len() {
+        let j: u64 = 0
+        while j < items[i].needs.len() {
+            let need = items[i].needs[j].clone()
+            if reaches(items, need, items[i].old) {
+                problem(mut problems, items[i].line, "services.${items[i].old} and $need wait for each other", "Apps start one after another; that `needs` was left out.")
+                let _ = items[i].needs.remove(j) ?? ""
+            } else {
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn reaches(items: Vec<Item>, from: str, to: str) -> bool {
+    let seen: Vec<str> = [from.clone()]
+    let at: u64 = 0
+    while at < seen.len() {
+        if seen[at] == to { return true }
+        for item in items {
+            if item.old != seen[at] { continue }
+            for need in item.needs { if !seen.contains(need) { seen.push(need.clone()) } }
+        }
+        at += 1
+    }
+    false
+}
+
+/// One service of the file as an app or a container, or nothing with the reason listed.
+priv fn classify(field: Field, input: Input, items: Vec<Item>, mut vars: Vars, mut problems: Vec<Problem>) -> Option<Item> fails { Refused } {
+    let where = "services.${field.key}"
+    let node = field.node.clone()
+    if !one_line(field.key) || field.key == "" {
+        problem(mut problems, field.line, "a service's name has characters Pulo can't read", "Rename it.")
+        return .None
+    }
+    let .Map(_) = node.value.clone() else {
+        problem(mut problems, field.line, "$where has no settings", "Give it an `image:` or `build:`.")
+        return .None
+    }
+    if get(node, "profiles") is .Some(p) {
+        problem(mut problems, p.line, "$where only starts with a profile, so it was left out", "Add it to pulo.yaml by hand if every island needs it.")
+        return .None
+    }
+    let image = ""
+    if get(node, "image") is .Some(n) { image = text_of(n, mut vars)? ?? "" }
+    let dir = ""
+    let app = false
+    if get(node, "build") is .Some(build) {
+        app = true
+        let context = "."
+        if build.value is .Text(_) { context = text_of(build, mut vars)? ?? "." }
+        else if get(build, "context") is .Some(c) { context = text_of(c, mut vars)? ?? "." }
+        let data = false
+        if get(node, "volumes") is .Some(v) && v.value is .List(entries) {
+            for entry in entries {
+                let text = text_of(entry, mut vars)? ?? ""
+                data = data || (text.split(":").any { part => data_folder(part) })
+            }
+        }
+        if data || usual_port(image) > 0 {
+            problem(mut problems, field.line, "$where builds its own database image", "Pulo doesn't build images: push it to a registry, or use a public image, and add it under `services`.")
+            return .None
+        }
+        let inside: Option<str> = if context.contains("://") || context.starts_with("git@") { .None } else { inside_project(input.folder, context) }
+        let .Some(folder) = inside else {
+            problem(mut problems, build.line, "$where builds from outside the project, so it was left out", "Add it under `apps` with the command that starts it on your Mac.")
+            return .None
+        }
+        dir = folder.clone()
+    }
+    if missing(mut vars, "$where", field.line, mut problems) {
+        if !app { return .None }
+    }
+    if !app && (image == "" || image.starts_with("-") || image.contains(" ") || !one_line(image) || has_mark(image)) {
+        problem(mut problems, field.line, "$where has no image Pulo can use", "Set `image:` to a public image, such as postgres:18, and import again.")
+        return .None
+    }
+    let name = unused_name(field.key, items)
+    if name != field.key { problem(mut problems, field.line, "$where is now called $name", "Pulo names are lower-case letters, digits and `-`. Addresses in env settings were updated.") }
+    .Some(Item {
+        old: field.key.clone(), name: move name, line: field.line, app: app, node: move node, env: [], image: move image, dir: move dir,
+        port: 0, data: "", memory: 0, ready: "", health: "", ran: "", needs: [],
+    })
+}
+
+priv fn details(mut item: Item, names: Vec<str>, mut vars: Vars, seen: Vec<str>, mut problems: Vec<Problem>) fails { Refused } {
+    let found = ports(item, mut vars, mut problems)?
+    healthcheck(mut item, mut vars, seen, mut problems)?
+    volumes(mut item, mut vars, mut problems)?
+    depends(mut item, names, mut vars, mut problems)?
+    if item.app {
+        if get(item.node, "command") is .Some(c) {
+            let ran = command_line(c, mut vars)?
+            vars.missing = []
+            if one_line(ran) && !gives_away(ran, seen) && !ran.contains("$${") { item.ran = move ran }
+        }
+        return
+    }
+    let usual = usual_port(item.image)
+    item.port = if found.contains(usual) || found.is_empty() { usual } else { found[0] }
+    for port in found {
+        if port != item.port { problem(mut problems, item.line, "services.${item.old} also uses port $port", "A service has one `port:`; containers can still reach the others by name.") }
+    }
+    let limit = get(item.node, "mem_limit")
+    if limit is .None && get(item.node, "deploy") is .Some(d) && get(d, "resources") is .Some(r) && get(r, "limits") is .Some(l) {
+        limit = get(l, "memory")
+    }
+    if limit is .Some(node) { item.memory = memory_of(node, "services.${item.old}'s memory limit", mut vars, mut problems)? }
+}
+
+/// Settings Pulo can take, with references in place. The rest are listed.
+priv fn settle(mut item: Item, peers: Vec<Peer>, mut problems: Vec<Problem>) {
+    let original = item.env.clone()
+    let bad: Vec<str> = []
+    for var in mut item.env { var.value = addresses(var.clone(), item.app, peers, mut bad) }
+    if item.app { port_settings(mut item, original, peers) }
+    let kept: Vec<Var> = []
+    for var in item.env {
+        let where = "services.${item.old}.environment"
+        let ok = var.key != "" && one_line(var.key) && !var.key.contains("=") && !var.key.contains(" ")
+        if ok && item.app {
+            for i in 0..var.key.len() { ok = ok && is_name_byte(var.key.byte(i), i == 0) }
+        }
+        if !ok { problem(mut problems, var.line, "$where has a name that can't be a variable", "Use letters, digits and `_`.") }
+        else if var.value.contains("$${") { problem(mut problems, var.line, "$where.${var.key} holds a literal $${...}", "Pulo would read it as its own reference; set it in your code or an image setting.") }
+        else if !item.app && (var.value.contains("\x01apps.") || var.value.contains("\x01services.")) { problem(mut problems, var.line, "$where.${var.key} points outside its container", "Containers reach each other by service name, and can't reach apps.") }
+        else { kept.push(var.clone()) }
+    }
+    for key in bad {
+        problem(mut problems, item.line, "services.${item.old}.environment.$key points at another service's port Pulo doesn't open", "A service is reachable from apps on its `port:` only; check this value in pulo.yaml.")
+    }
+    item.env = move kept
+}
+
+/// What every app is given alike goes under the top `env:`, which setup and seed commands get too:
+/// migrations need the database's address as much as the apps do.
+priv fn shared_env(items: Vec<Item>) -> Vec<Var> {
+    let shared: Vec<Var> = []
+    let started = false
+    for item in items {
+        if !item.app { continue }
+        if !started {
+            shared = item.env.clone()
+            started = true
+        } else {
+            shared.retain { s => item.env.any { v => v.key == s.key && v.value == s.value } }
+        }
+    }
+    shared
+}
+
+priv fn emit_env(mut out: str, indent: str, env: Vec<Var>) {
+    if env.is_empty() { return }
+    out.push("${indent}env:\n")
+    for var in env {
+        let plain = var.key != "" && var.key != "null" && var.key != "Null" && var.key != "NULL"
+        for i in 0..var.key.len() {
+            let c = var.key.byte(i)
+            plain = plain && (is_name_byte(c, i == 0) || i > 0 && (c == 46 || c == 45))
+        }
+        out.push("$indent  ${if plain { var.key.clone() } else { quote(var.key) }}: ${quote(unmark(var.value))}\n")
+    }
+}
+
+priv fn emit(name: str, file: str, copies: bool, items: Vec<Item>) -> str {
+    let out = "# Made from $file by `pulo import`. Check it, then run `pulo trust`.\nversion: 1\nname: $name\n"
+    if copies { out.push("\nrepo:\n  copy: [.env.local]\n") }
+    if (items.any { i => !i.app }) {
+        out.push("\nservices:\n")
+        for item in items {
+            if item.app { continue }
+            out.push("  ${item.name}:\n    image: ${quote(item.image)}\n")
+            if item.port > 0 { out.push("    port: ${item.port}\n") }
+            if item.data != "" { out.push("    data: ${quote(item.data)}\n") }
+            if item.memory > 0 { out.push("    memory: ${item.memory}m\n") }
+            emit_env(mut out, "    ", item.env)
+            if item.ready != "" { out.push("    ready: ${quote(item.ready)}\n") }
+        }
+    }
+    let shared = shared_env(items)
+    if !shared.is_empty() {
+        out.push("\n# Given to setup, seed and every app.\n")
+        emit_env(mut out, "", shared)
+    }
+    if (items.any { i => i.app }) {
+        out.push("\napps:\n")
+        for item in items {
+            if !item.app { continue }
+            out.push("  ${item.name}:\n")
+            out.push("    # FILL IN: Pulo doesn't build images. Write the command that starts this app on your Mac;\n    # it must stay in the foreground and listen on $$PORT.\n")
+            if item.ran != "" { out.push("    # The container ran: ${item.ran}\n") }
+            if item.dir != "" { out.push("    dir: ${quote(item.dir)}\n") }
+            out.push("    run: ${quote("echo 'FILL IN: the command that starts ${item.name}, listening on $$PORT' >&2; exit 1")}\n")
+            if item.health != "" { out.push("    health: ${quote(item.health)}\n") }
+            if !item.needs.is_empty() {
+                let needs: Vec<str> = []
+                for need in item.needs { for other in items { if other.old == need { needs.push(other.name.clone()) } } }
+                out.push("    needs: [${std.text.join(needs, ", ")}]\n")
+            }
+            let own = item.env.clone()
+            own.retain { v => !(shared.any { s => s.key == v.key }) }
+            emit_env(mut out, "    ", own)
+        }
+    }
+    out
+}
+
+priv fn top_level(root: Node, mut problems: Vec<Problem>) {
+    let .Map(fields) = root.value.clone() else { return }
+    for field in fields {
+        match field.key {
+            "services" | "version" | "name" => {}
+            "volumes" => {
+                if field.node.value is .Map(volumes) && (volumes.any { v => !(v.node.value is .Nothing) && !(v.node.value is .Map(f) && f.is_empty()) }) {
+                    problem(mut problems, field.line, "volume settings (drivers, external volumes) aren't kept", "Each island has its own disk; `data:` says what to keep in the seed.")
+                }
+            }
+            "networks" => problem(mut problems, field.line, "networks aren't kept", "An island has one network, where containers reach each other by service name; nothing to do.")
+            "include" => problem(mut problems, field.line, "`include` isn't followed", "Import the other files' services by putting them in this one.")
+            "secrets" | "configs" => problem(mut problems, field.line, "top-level ${field.key} aren't kept", "Give values as env settings with $${secret.NAME}, or make files in `seed.run`.")
+            _ => {
+                if !field.key.starts_with("x-") && one_line(field.key) { problem(mut problems, field.line, "${field.key} isn't kept", "Pulo has no setting for this.") }
+            }
+        }
+    }
+}
+
+pub fn convert(text: str, input: Input) -> Converted fails { Refused } {
+    let root = load(text)?
+    let vars = dotenv_of(input.dotenv)?
+    let problems: Vec<Problem> = []
+    let .Some(services) = get(root, "services") else {
+        fail refused(1, "there are no services in this file", "Give `pulo import` a Compose file with a `services:` map.")
+    }
+    let .Map(fields) = services.value.clone() else { fail refused(services.line, "`services` isn't a map", "Write each service's name with its settings under it.") }
+    if fields.len() > 100 { fail refused(services.line, "the file has more than 100 services", "Import a smaller file.") }
+    let name = input.name.clone()
+    if get(root, "name") is .Some(n) { name = text_of(n, mut vars)? ?? name }
+    vars.missing = []
+    top_level(root, mut problems)
+
+    let items: Vec<Item> = []
+    for field in fields {
+        if classify(field, input, items, mut vars, mut problems)? is .Some(item) { items.push(move item) }
+    }
+    let names: Vec<str> = []
+    for item in items { names.push(item.old.clone()) }
+    for item in mut items { environment(mut item, input, mut vars, mut problems)? }
+    let secrets = no_secrets()
+    let seen: Vec<str> = []
+    let left = passwords_of(mut items, vars, mut secrets, mut seen)
+    say_left(left, input.local, mut problems)
+    for item in mut items { details(mut item, names, mut vars, seen, mut problems)? }
+    for i in 0..items.len() {
+        if !items[i].app && items[i].port == 0 { items[i].port = port_used(items, items[i].old) }
+    }
+    let peers: Vec<Peer> = []
+    for item in items { peers.push(Peer { old: item.old.clone(), name: item.name.clone(), app: item.app, port: item.port }) }
+    for item in mut items { settle(mut item, peers, mut problems) }
+    untangle(mut items, mut problems)
+    for item in items { leftovers(item, mut problems) }
+
+    if (items.any { i => get(i.node, "ports") is .Some(_) }) {
+        problem(mut problems, 0, "published Mac ports aren't kept", "Pulo picks every Mac port; an app listens on the one it gets in $$PORT.")
+    }
+    if !secrets.names.is_empty() {
+        problem(mut problems, 0, "new passwords for the file's own services: ${std.text.join(secrets.names, ", ")}", "Pulo makes each one and puts it where the file had it, as $${secret.NAME}; the old ones weren't copied.")
+    }
+    let copies = input.local == .Ignored && (left.any { l => l.app })
+    if input.local == .Tracked && (left.any { l => l.app }) {
+        problem(mut problems, 0, "Git doesn't ignore .env.local, so it wasn't added to repo.copy", "Add .env.local to .gitignore, then list it in `repo.copy`.")
+    }
+    // By line, and what is about the whole file last.
+    problems.sort_by({ a, b => (if a.line == 0 { 1_000_000u64 } else { a.line }).cmp(if b.line == 0 { 1_000_000u64 } else { b.line }) })
+    if items.is_empty() { return Converted { yaml: "", problems: move problems } }
+    let yaml = emit(pulo_name(name, "app"), pulo_file(input.file), copies, items)
+    try { let _ = manifest.parse(yaml)? } catch {
+        manifest.Invalid { why, hint, .. } => { fail refused(0, "the result isn't a valid pulo.yaml: $why", hint) }
+    }
+    Converted { yaml: move yaml, problems: move problems }
+}
+
+/// The file's name as it goes into a comment.
+priv fn pulo_file(file: str) -> str {
+    if one_line(file) { file.clone() } else { "a Compose file" }
+}

@@ -1,0 +1,18 @@
+# Text that must stay text.
+name: "x\nversion: 2"
+services:
+  "../../etc":
+    image: "postgres:18\n    ready: touch /tmp/pwned"
+  ok:
+    image: redis:7
+    healthcheck:
+      test: "true\ntouch /tmp/pwned"
+    environment:
+      "A: B\nC": d
+      INJECT: "\"\n    ready: touch /tmp/pwned\n#"
+  build:
+    build: .
+    command: "node x\n    run: touch /tmp/pwned"
+    environment:
+      LITERAL: $${secret.stolen}
+      "BAD KEY": 1

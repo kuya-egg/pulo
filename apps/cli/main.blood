@@ -110,6 +110,7 @@ pub fn main() -> u8 {
         // Output into `head` must not kill us.
         std.sys.Process.ignore_sigpipe()
         // Island commands come first: they own the short names.
+        if parse_compose(std.os.args()) is .Some(command) { return run_compose(command) }
         if parse_island(std.os.args()) is .Some(command) { return run_island(command) }
         let command = parse(std.os.args()) catch {
             Usage { why } => {

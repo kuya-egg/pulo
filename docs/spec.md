@@ -109,7 +109,7 @@ The person sets how much memory all islands' VMs may use together (half the Mac'
 
 ### Images
 
-- Pull by tag or digest. A tag is resolved to a digest once and saved in `pulo.lock`, so every agent gets the same image.
+- Pull by tag or digest. On one Mac a tag is resolved to a digest once, so every agent gets the same image. `pulo export compose` saves the digests in `pulo.lock`; with that file in the main checkout, new islands use exactly those images on every Mac. An island made earlier keeps the image it has.
 - Always choose the image's Linux arm64 version, whatever the computer doing the download.
 - Check the SHA-256 of every manifest and layer before using it, both compressed and unpacked.
 - Apply the "delete this file" markers in layers, so files an image removed don't come back.
@@ -190,7 +190,7 @@ Every command accepts `--json`.
 | Command | What it does |
 | --- | --- |
 | `pulo init` | Writes `pulo.yaml` and connects your agents to Pulo |
-| `pulo import <compose-file>` | Converts a Compose file and lists anything it couldn't convert |
+| `pulo import <compose-file> [--yes]` | Converts a Compose file and lists anything it couldn't convert; see [Importing](#importing-a-compose-file) |
 | `pulo trust` | Shows the project's commands and approves them |
 | `pulo new <name> [--from <ref>] [--reuse-branch]` | Creates an island |
 | `pulo ls` | Lists islands |
@@ -210,7 +210,7 @@ Every command accepts `--json`.
 | `pulo ci [name] [--job <job>] [--workflow <file>]` | Runs the GitHub workflows on an island's code, or the project's folder, in throwaway Linux and macOS VMs |
 | `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--mac] [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, makes (`--mac`) or removes (`--mac --clear`) the macOS base, or removes the warm disks |
 | `pulo seed` | Rebuilds the seed disk |
-| `pulo export compose` | Writes a Compose file for deployment, with a test |
+| `pulo export compose [--ci github] [--yes]` | Writes a Compose file for deployment, with a test; see [Deploying](#deploying-with-compose) |
 | `pulo tools` | Lists the Mac's developer tools, databases and containers |
 | `pulo doctor [--fix]` | Says what the project here lacks and the command for each; `--fix` asks before running each. Exits 1 when something is missing |
 | `pulo mcp` | Runs the MCP server for the current folder |
@@ -301,6 +301,28 @@ apps:
 - Containers in the same island reach each other by service name, such as `db:5432`.
 - Pulo chooses all Mac ports. The file can't set one, so two islands can't clash.
 
+## Importing a Compose file
+
+`pulo import compose.yaml` writes `pulo.yaml` once, at the project's root, and lists by line everything it didn't carry over, with what to do instead. `pulo init` offers it when it finds a Compose file.
+
+| In the Compose file | In pulo.yaml |
+| --- | --- |
+| A service with `image` | A service. `ports` and `expose` give its `port`, a named volume its `data`, `healthcheck` its `ready`, and the memory limit its `memory` |
+| A service with `build` | An app, with a `run` command marked `FILL IN` for you to write. A database built that way, or a build from outside the project, is listed instead |
+| `environment` and `env_file` | `env`, with `${VAR}` and `${VAR:-default}` filled in from `.env`. Your shell's variables are never used |
+| `depends_on` | `needs`, for apps |
+| Addresses such as `db:5432` in an app's `env` | `${services.db.address}` |
+| The password of one of the file's own services, wherever it is used | `${secret.NAME}`, the same name in every place |
+| Any other secret | Left out, and listed by name and line |
+
+Values that every app gets alike go under the top `env`, so that setup and seed commands have them too.
+
+`${secret.NAME}` is a password Pulo makes up. That is right for a database Pulo starts and wrong for a key from an outside service, or for anything Pulo can't tell apart from one, such as `SESSION_SECRET`. Those stay out of `pulo.yaml`: put them in `.env.local`, which `repo.copy` brings into each island. Import adds it to `repo.copy` only when the file exists and Git ignores it. No secret is ever printed.
+
+A secret is found by the name of its setting, or where it stands in a URL or a command. Read the result before you commit it: one that is hidden elsewhere can't be told apart from other text.
+
+The Compose file is untrusted input. Importing runs no command, reads only files inside the project, and refuses a file that is huge or whose anchors go round in circles. An existing `pulo.yaml` is replaced only after you've seen the difference and said yes, or with `--yes`.
+
 ## Deploying with Compose
 
 `pulo export compose` writes three files to `deploy/`. It never overwrites a file you've changed without showing the difference and asking.
@@ -318,10 +340,11 @@ apps:
 - Containers drop all Linux capabilities, get back only what they need, and can't gain new privileges.
 - Every service has a memory limit, a process limit and rotated logs, and restarts after a crash.
 - Databases and caches have health checks, and apps wait for them.
-- Images are pinned to the digests in `pulo.lock`.
-- Passwords are never exported. The file refuses to start until you set them.
+- Images are pinned to the digests in `pulo.lock`. Export looks up the ones it doesn't have at their registry and adds them.
+- Passwords are never exported, those written out in `pulo.yaml` included. The file refuses to start until you set them.
+- A Redis or Valkey without `data:` is a cache, and saves nothing.
 
-Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` for you to fill in. Seed commands are left out, because development data doesn't belong on a server. Backups, HTTPS and database migrations stay your job, and the file says so at the top.
+An app must listen on `0.0.0.0:$PORT` inside its container. Pulo doesn't build images in v0.1, so each app appears as `image: ${WEB_IMAGE}` for you to fill in. Seed commands are left out, because development data doesn't belong on a server. Backups, HTTPS and database migrations stay your job, and the file says so at the top.
 
 `test.sh` needs Docker with Compose, because it tests the tool the server will use. Without Docker on your Mac, `pulo export compose --ci github` also writes a GitHub Actions workflow that runs the test on every change.
 

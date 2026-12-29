@@ -1,0 +1,9 @@
+/// Compose files: reads one into a pulo.yaml. No I/O.
+Package {
+    name: "compose"
+    caps: []
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "manifest" }
+    ]
+}

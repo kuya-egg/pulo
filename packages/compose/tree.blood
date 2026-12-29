@@ -1,0 +1,174 @@
+/// A Compose file as a plain tree with line numbers. It is untrusted input: anchors are written
+/// out, `<<` merges are applied, and anything huge, deep or going round in circles is refused.
+namespace compose
+
+priv const MAX_BYTES: u64 = 524_288u64
+priv const MAX_NODES: u64 = 50_000u64
+priv const MAX_SCALAR_BYTES: u64 = 4_194_304u64
+priv const MAX_DEPTH: u64 = 32u64
+
+/// `line` is 0 when the problem isn't on one line.
+pub struct Refused { pub line: u64, pub why: str, pub hint: str }
+
+priv enum Value {
+    Nothing,
+    Text(str),
+    List(Vec<Node>),
+    Map(Vec<Field>),
+}
+
+priv struct Node { line: u64, value: Value }
+priv struct Field { key: str, line: u64, node: Node }
+
+priv fn refused(line: u64, why: str, hint: str) -> Refused {
+    Refused { line: line, why: why.clone(), hint: hint.clone() }
+}
+
+priv struct Reader {
+    doc: yaml.Doc,
+    text: str,
+    // Each byte's line number and a marker no UTF-8 text has; see packages/manifest/yaml.blood.
+    low: Vec<u8>,
+    mid: Vec<u8>,
+    high: Vec<u8>,
+    marks: Vec<u8>,
+    /// The containers being written out, so an alias to one of them is a circle.
+    open: Vec<yaml.NodeId>,
+    nodes: u64,
+    bytes: u64,
+}
+
+priv fn load(text: str) -> Node fails { Refused } {
+    if text.len() > MAX_BYTES { fail refused(0, "the Compose file is larger than 512 KB", "Import a smaller file; long scripts belong in files of their own.") }
+    let options = yaml.Options { max_depth: MAX_DEPTH, max_nodes: MAX_NODES, max_input_bytes: MAX_BYTES, allow_duplicate_keys: false }
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    try {
+        yaml.Doc.parse_view_into_with(text, options, mut scratch, mut doc)?
+    } catch {
+        yaml.Error { kind, line, .. } => { fail refused(line, "the Compose file isn't valid YAML", yaml_hint(kind)) },
+    }
+    let low = Vec.with_capacity<u8>(text.len())
+    let mid = Vec.with_capacity<u8>(text.len())
+    let high = Vec.with_capacity<u8>(text.len())
+    let line: u64 = 1
+    for i in 0..text.len() {
+        low.push((line % 256).to_u8())
+        mid.push((line / 256 % 256).to_u8())
+        high.push((line / 65536).to_u8())
+        if text.byte(i) == 10 { line += 1 }
+    }
+    let r = Reader {
+        doc: move doc, text: text.clone(), low: move low, mid: move mid, high: move high,
+        marks: Vec.filled<u8>(text.len(), 255u8), open: [], nodes: 0, bytes: 0,
+    }
+    let .Some(root) = r.doc.root_id() else { return Node { line: 1, value: .Nothing } }
+    expand(mut r, root, 1, 0)?
+}
+
+priv fn yaml_hint(kind: yaml.ErrorKind) -> str {
+    match kind {
+        .DuplicateKey => "Each key can appear once; remove or rename the second one.",
+        .InvalidTab => "Indent with spaces, not tabs.",
+        .MultipleDocuments => "Keep one document: remove the --- line.",
+        .UndefinedAlias => "Define the anchor (&name) before using it (*name).",
+        .DepthLimit | .NodeLimit | .InputTooLarge | .AliasLimit | .DecodedLimit => "Make the file smaller and flatter.",
+        _ => "Check the indentation, quotes and colons on that line.",
+    }
+}
+
+priv fn line_at(r: Reader, id: yaml.NodeId) -> Option<u64> {
+    let mark = r.doc.as_bytes_with(r.marks, id)
+    if mark.len() == 0 || mark[0] != 255 { return .None }
+    let low = r.doc.as_bytes_with(r.low, id)
+    let mid = r.doc.as_bytes_with(r.mid, id)
+    let high = r.doc.as_bytes_with(r.high, id)
+    if low.len() == 0 || mid.len() == 0 || high.len() == 0 { return .None }
+    .Some(low[0].to_u64() + mid[0].to_u64() * 256 + high[0].to_u64() * 65536)
+}
+
+priv fn expand(mut r: Reader, id: yaml.NodeId, line: u64, depth: u64) -> Node fails { Refused } {
+    r.nodes += 1
+    if r.nodes > MAX_NODES || depth > MAX_DEPTH {
+        fail refused(line, "the Compose file expands into too much", "Use fewer anchors (*name) and a flatter file.")
+    }
+    let kind = r.doc.kind(id)
+    if kind == .Alias {
+        let .Some(target) = r.doc.resolve(id) else { fail refused(line, "an alias points to nothing", "Define the anchor (&name) before using it.") }
+        if (r.open.any { o => o.idx == target.idx }) {
+            fail refused(line, "an alias refers to itself", "Remove the *name that points at the block it is in.")
+        }
+        return expand(mut r, target, line, depth + 1)?
+    }
+    let at = line_at(r, id) ?? line
+    if kind == .Scalar {
+        let text = r.doc.as_str_with(r.text, id) ?? ""
+        if r.doc.scalar_style(id) == .Plain && (text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL") {
+            return Node { line: at, value: .Nothing }
+        }
+        r.bytes += text.len()
+        if r.bytes > MAX_SCALAR_BYTES { fail refused(at, "the Compose file expands into too much", "Use fewer anchors (*name).") }
+        return Node { line: at, value: .Text(move text) }
+    }
+    r.open.push(id)
+    let out = if kind == .Seq {
+        let items: Vec<Node> = []
+        let next = r.doc.first_child(id)
+        let here = at
+        while next is .Some(child) {
+            let item = expand(mut r, child, here, depth + 1)?
+            here = item.line
+            items.push(move item)
+            next = r.doc.next_child(id, child)
+        }
+        Node { line: at, value: .List(move items) }
+    } else {
+        let fields: Vec<Field> = []
+        let merged: Vec<Field> = []
+        let next = r.doc.first_child(id)
+        let here = at
+        while next is .Some(key) {
+            here = line_at(r, key) ?? here
+            let name = expand(mut r, key, here, depth + 1)?
+            let .Text(text) = move name.value else { fail refused(here, "a key isn't plain text", "Write `name: value`.") }
+            let .Some(value) = r.doc.next_child(id, key) else { fail refused(here, "a key has no value", "Write a value after the colon.") }
+            let node = expand(mut r, value, here, depth + 1)?
+            if text == "<<" {
+                merge(move node, here, mut merged)?
+            } else {
+                fields.push(Field { key: move text, line: here, node: move node })
+            }
+            next = r.doc.next_child(id, value)
+        }
+        // What the map says itself wins over what it merges in.
+        for field in move merged {
+            if !(fields.any { f => f.key == field.key }) { fields.push(move field) }
+        }
+        Node { line: at, value: .Map(move fields) }
+    }
+    let _ = r.open.pop() ?? id
+    out
+}
+
+/// `<<: *name` or `<<: [*a, *b]`; the first one to name a key wins.
+priv fn merge(move node: Node, line: u64, mut into: Vec<Field>) fails { Refused } {
+    match move node.value {
+        .Map(fields) => {
+            for field in move fields {
+                if !(into.any { f => f.key == field.key }) { into.push(move field) }
+            }
+        }
+        .List(items) => {
+            for item in move items { merge(move item, line, mut into)? }
+        }
+        _ => { fail refused(line, "`<<` needs a map to merge", "Write `<<: *name`, where &name is on a map.") }
+    }
+}
+
+/// The value of `key` in a map.
+priv fn get(node: Node, key: str) -> Option<Node> {
+    if node.value is .Map(fields) {
+        for field in fields { if field.key == key { return .Some(field.node.clone()) } }
+    }
+    .None
+}

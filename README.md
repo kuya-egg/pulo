@@ -140,6 +140,17 @@ Then ask for something like *"make an island called fix-login and fix the login 
 
 It can see which programs are missing, but not install them. It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
+## Bring a Compose file, and take one to a server
+
+```sh
+pulo import compose.yaml              # writes pulo.yaml, once
+pulo export compose --ci github       # writes deploy/compose.yaml, .env.example and test.sh
+```
+
+Import lists what it couldn't convert, by line. Services with an image stay containers. Ones with `build:` become apps with a `run` command for you to fill in. A database's password becomes `${secret.NAME}`. Other secrets, such as keys of outside services, stay out of `pulo.yaml`; keep them in `.env.local`. It never replaces your `pulo.yaml` without showing the difference first.
+
+Export writes a hardened Compose file with pinned images and no passwords, and a script that starts it and checks it. Building your apps' images, HTTPS, backups and migrations stay your job. See [the spec](docs/spec.md#deploying-with-compose).
+
 ## Try it
 
 [Build Pulo](#development), then follow the [demo app](examples/demo-app/README.md): a small Node app with Postgres, Valkey and 100 MB of data.
@@ -167,7 +178,6 @@ Run `pulo` to see every command.
 ## Still to come for v0.1
 
 - A signed download
-- Importing a Compose file, and exporting one for deployment
 
 Pulo is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. Pulo's container engine is new and unaudited, so it isn't suitable for untrusted images, real customer data or production.
 
@@ -195,6 +205,7 @@ tests/workspaces.py      # the demo: three agents, one wrecked database, one res
 tests/agents.py          # agents that crash, come back and leave (--claude uses Claude Code)
 tests/app.py             # the app, worked through its own buttons, from first launch to a crash
 tests/commands.py        # what the commands say, with a pretend daemon
+tests/compose.py         # Compose import and export, hostile files included
 tests/ci.py              # `pulo ci` and the daemon's runs, with real VMs
 packages/ci/test.py      # a CI job's VM, its setup and the sample workflows
 tests/mcp.py             # the agents' tools, with a pretend daemon

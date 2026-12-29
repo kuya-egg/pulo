@@ -1,0 +1,33 @@
+# The long forms of everything.
+name: Long Forms
+services:
+  store:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${ROOT_PW-rootpw-secret-9}
+      MYSQL_DATABASE: app
+    ports:
+      - {target: 3306, published: 13306, protocol: tcp}
+    volumes:
+      - {type: volume, source: store-data, target: /var/lib/mysql}
+      - {type: bind, source: ./schema, target: /docker-entrypoint-initdb.d}
+      - {type: tmpfs, target: /run/mysqld}
+    healthcheck:
+      test: [CMD, mysqladmin, ping, -h, 127.0.0.1]
+      retries: 10
+    deploy:
+      replicas: 2
+      resources: {limits: {cpus: "0.5", memory: 1G}}
+  web:
+    build: {context: web, dockerfile: Dockerfile.prod}
+    env_file:
+      - {path: web.env, required: false}
+      - missing.env
+    environment:
+      DB_HOST: store
+      DB_PORT: "3306"
+      DB_PASSWORD: ${ROOT_PW-rootpw-secret-9}
+    depends_on:
+      store: {condition: service_healthy, restart: true}
+    healthcheck:
+      test: wget -qO- http://127.0.0.1:8000/ready || exit 1

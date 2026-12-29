@@ -595,6 +595,7 @@ fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
     let path = "$root/pulo.yaml"
     let changed: Vec<str> = []
     let skipped: Vec<Skipped> = []
+    let first_step = "Edit pulo.yaml: name the services and apps your project needs."
     // Anything already there, even a broken link, is left alone.
     let there = match try std.sys.Fs.lstat(path) {
         .Ok(_) => true
@@ -605,9 +606,19 @@ fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
         if !json { tell("$path is already there, so it was left as it is.\n")? }
     } else {
         let parts = root.split("/")
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(STARTER.replace("name: NAME\n", "name: ${project_name(parts[parts.len() - 1])}\n")))?
+        let found = compose_file(root)
+        let imported = if found is .Some(name) && !json && !yes && std.sys.Stdio.is_tty(0) { offer_import(root, name)? } else { false }
+        if imported {
+            first_step = "Read pulo.yaml, and fill in what it marks."
+        } else {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(STARTER.replace("name: NAME\n", "name: ${project_name(parts[parts.len() - 1])}\n")))?
+        }
         changed.push("pulo.yaml")
         if !json { tell("Wrote $path\n")? }
+        if found is .Some(name) && !imported {
+            skipped.push(Skipped { file: name.clone(), why: "not converted: run 'pulo import $name' to make pulo.yaml from it" })
+            if !json { tell("$name is here too. To make pulo.yaml from it: pulo import $name\n")? }
+        }
     }
     let pending: Vec<Planned> = []
     let connected = false
@@ -668,7 +679,7 @@ fn init(yes: bool, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
         let problem = path_problem()
         if problem != "" { tell("\n$problem")? }
     }
-    tell("\nNext:\n  1. Edit pulo.yaml: name the services and apps your project needs.\n  2. Commit these files. A new island only holds what is committed.\n  3. Run 'pulo trust' to approve the commands in pulo.yaml.\n  4. Run 'pulo new NAME', or let your agent make one.\n")?
+    tell("\nNext:\n  1. $first_step\n  2. Commit these files. A new island only holds what is committed.\n  3. Run 'pulo trust' to approve the commands in pulo.yaml.\n  4. Run 'pulo new NAME', or let your agent make one.\n")?
 }
 
 fn daemon_command(home: str, what: str, json: bool)

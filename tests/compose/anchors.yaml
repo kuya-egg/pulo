@@ -1,0 +1,26 @@
+# Extension fields, anchors and merges.
+x-logging: &logging
+  logging: {driver: json-file}
+  restart: always
+x-node: &node
+  <<: *logging
+  build: .
+  environment: &shared
+    NODE_ENV: production
+    SEARCH_URL: http://search:7700
+services:
+  search:
+    <<: *logging
+    image: getmeili/meilisearch:v1.11
+    environment:
+      MEILI_MASTER_KEY: master-key-0123456789
+    mem_limit: 300000000
+  api:
+    <<: *node
+  worker:
+    <<: *node
+    command: ["node", "worker.js"]
+    environment:
+      <<: *shared
+      QUEUE: jobs
+      MEILI_KEY: master-key-0123456789

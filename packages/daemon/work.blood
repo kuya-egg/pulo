@@ -164,7 +164,8 @@ fn reserve(home: str, lib: str, mut op: Op, p: Project, w: Ws, m: manifest.Manif
         remove_box(home, id)?
         let secrets = secrets_of(home, p.name, manifest.secrets(m))?
         let wants = wants_of(m, secrets)?
-        let _ = boxes.create(home, lib, id, wants, [], m.cpus, m.memory_mb, m.apps.len(), "") catch {
+        let pins = locked_images(p.root, m)?
+        let _ = boxes.create(home, lib, id, wants, pins, m.cpus, m.memory_mb, m.apps.len(), "") catch {
             boxes.Failed { code, why } => { fail oops(500, if code == 3 { "dependency_missing" } else { "image_failed" }, why, "Fix that, then run 'pulo start ${w.name}'.") }
         }
         // A new box has an empty disk. Saved before the key, or a crash here would leave it so.

@@ -1,0 +1,23 @@
+# Several servers, a profile, a range, and names Pulo can't use.
+services:
+  Mongo_DB:
+    image: mongo:8
+    environment: {MONGO_INITDB_ROOT_USERNAME: root, MONGO_INITDB_ROOT_PASSWORD: mongo-pass-1234}
+    volumes: ["m:/data/db", "cfg:/data/configdb"]
+  rabbit.mq:
+    image: rabbitmq:4-management
+    ports: ["5672:5672", "15672:15672"]
+  console:
+    image: adminer
+    ports: ["8000-8010:8000-8010", "53:53/udp"]
+    privileged: true
+    network_mode: host
+  debug:
+    image: alpine
+    profiles: [debug]
+  job:
+    build: ./job
+    depends_on: [Mongo_DB, rabbit.mq, debug]
+    environment:
+      - MONGO_URL=mongodb://root:mongo-pass-1234@Mongo_DB:27017
+      - AMQP_URL=amqp://rabbit.mq

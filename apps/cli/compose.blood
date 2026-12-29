@@ -1,0 +1,365 @@
+/// `pulo import` turns a Compose file into pulo.yaml, and `pulo export compose` writes one for a
+/// server. Both work on the project's own files; the daemon isn't needed, and nothing is run.
+namespace pulo
+
+const COMPOSE_NAMES: [str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+const COMPOSE_BYTES: u64 = 524_288
+const ENV_BYTES: u64 = 262_144
+
+struct ComposeCommand { export: bool, file: str, ci: bool, yes: bool, json: bool, wrong: str }
+
+@derive(std.Json) struct FileShown { path: str, written: bool, diff: Vec<str> }
+@derive(std.Json) struct ExportShown { files: Vec<FileShown>, notes: Vec<str> }
+struct Wanted { path: str, content: str, old: Option<str> }
+
+@derive(std.Json) struct ProblemShown { line: u64, what: str, hint: str }
+@derive(std.Json) struct ImportShown { path: str, written: bool, problems: Vec<ProblemShown>, diff: Vec<str> }
+
+/// `.None` when this is neither `pulo import` nor `pulo export`.
+fn parse_compose(a: [str]) -> Option<ComposeCommand> {
+    if a.is_empty() || a[0] != "import" && a[0] != "export" { return .None }
+    let out = ComposeCommand { export: a[0] == "export", file: "", ci: false, yes: false, json: false, wrong: "" }
+    let usage = if out.export { "pulo export compose [--ci github]" } else { "pulo import COMPOSE-FILE" }
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i].clone()
+        if w == "--yes" { out.yes = true }
+        else if w == "--json" { out.json = true }
+        else if w == "--ci" && out.export {
+            i += 1
+            if i < a.len() && a[i] == "github" { out.ci = true } else { out.wrong = "--ci knows only github" }
+        } else if w.starts_with("-") { out.wrong = "${a[0]} doesn't take $w" }
+        else if out.file != "" { out.wrong = usage.clone() }
+        else { out.file = move w }
+        i += 1
+    }
+    if out.wrong == "" && (out.file == "" || out.export && out.file != "compose") { out.wrong = usage.clone() }
+    .Some(move out)
+}
+
+fn run_compose(command: ComposeCommand) -> u8
+    needs { image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    perform_compose(command) catch {
+        client.Trouble { code, why, .. } => {
+            std.sys.Stdio.eprintln("error: ${client.clean(why, true)}")
+            code
+        }
+        std.sys.IoError { path, kind } => {
+            // Whoever we were writing to has stopped listening.
+            if kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln("error: could not use ${client.clean(path, false)}: ${kind.message()}")
+            1
+        }
+    }
+}
+
+fn perform_compose(command: ComposeCommand) -> u8
+    needs { image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { client.Trouble, std.sys.IoError } {
+    if command.wrong != "" { fail client.Trouble { code: 2, why: "${command.wrong}. Run 'pulo' for help." } }
+    if command.export { export_command(command)? } else { import_command(command)? }
+}
+
+/// The text of a file of the project, or nothing when there is no such file. A link that leads out
+/// of the project, a pipe or a huge file is refused rather than read.
+fn project_text(real_root: str, path: str, limit: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let .Some(real) = real_path(path) else { return .None }
+    if !inside(real_root, real) { fail client.trouble("$path leads outside the project, so it wasn't read. Move the file into the project.") }
+    let st = std.sys.Fs.lstat(real)?
+    if !(st.kind is .File) { fail client.trouble("$path isn't a file, so it wasn't read.") }
+    if st.len > limit { fail client.trouble("$path is larger than ${limit / 1024} KB, so it wasn't read.") }
+    let text = std.sys.Fs.read_text(real) catch {
+        std.Malformed { .. } => { fail client.trouble("$path isn't a text file.") }
+        _ => ?
+    }
+    .Some(move text)
+}
+
+fn unconverted(line: u64, why: str, hint: str) -> client.Trouble {
+    client.trouble("${if line > 0 { "line $line: " } else { "" }}$why. $hint")
+}
+
+/// Whether there is a .env.local, and whether Git keeps it out of the repo.
+fn local_env(root: str) -> compose.Local needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists("$root/.env.local") ?? false) { return .Missing }
+    let cmd = std.sys.command("git")
+    for a in ["-C", "PLACE", "check-ignore", "-q", ".env.local"] { cmd.args.push(if a == "PLACE" { root.clone() } else { a.clone() }) }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return .Tracked }
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind } }
+    }
+    .Ignored
+}
+
+/// Converts `file`, which is inside the project at `root`, reading only files of that project.
+fn convert_file(root: str, file: str) -> compose.Converted
+    needs { std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let real_root = real_path(root) ?? root
+    let .Some(real) = real_path(file) else { fail client.trouble("There is no file at $file.") }
+    if !inside(real_root, real) { fail client.trouble("$file is outside this project. Copy it into the project and import that.") }
+    let .Some(text) = project_text(real_root, real, COMPOSE_BYTES)? else { fail client.trouble("There is no file at $file.") }
+    let folder = std.path.parent(real) ?? real_root
+    let under = if folder == real_root { "" } else { folder[real_root.len() + 1..folder.len()].clone() }
+    let parts = real.split("/")
+    let dotenv = project_text(real_root, "$folder/.env", ENV_BYTES)? ?? ""
+    let wanted = compose.env_files(text, under, dotenv) catch { compose.Refused { line, why, hint } => { fail unconverted(line, why, hint) } }
+    let files: Vec<compose.Read> = []
+    for w in wanted {
+        if project_text(real_root, "$real_root/${w.path}", ENV_BYTES)? is .Some(content) {
+            files.push(compose.Read { path: w.path.clone(), text: content.clone() })
+        }
+    }
+    let name_parts = real_root.split("/")
+    let input = compose.Input {
+        name: name_parts[name_parts.len() - 1].clone(), folder: under, file: parts[parts.len() - 1].clone(),
+        dotenv: move dotenv, files: move files, local: local_env(real_root)?,
+    }
+    compose.convert(text, input) catch { compose.Refused { line, why, hint } => { fail unconverted(line, why, hint) } }
+}
+
+fn show_problems(file: str, problems: Vec<compose.Problem>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if problems.is_empty() { return }
+    tell("Not converted, or changed:\n")?
+    for p in problems {
+        let at = if p.line > 0 { "$file:${p.line}" } else { file.clone() }
+        tell("  ${client.clean(at, false)}  ${client.clean(p.what, false)}\n      ${client.clean(p.hint, false)}\n")?
+    }
+}
+
+fn import_command(command: ComposeCommand) -> u8
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let root = repo_root()?
+    let file = if command.file.starts_with("/") { command.file.clone() } else { "${std.sys.cwd()?}/${command.file}" }
+    let got = convert_file(root, file)?
+    let path = "$root/pulo.yaml"
+    let shown: Vec<ProblemShown> = []
+    for p in got.problems { shown.push(ProblemShown { line: p.line, what: p.what.clone(), hint: p.hint.clone() }) }
+    if !command.json { show_problems(command.file, got.problems)? }
+    if got.yaml == "" {
+        if command.json { tell_json(std.json.encode(ImportShown { path: path.clone(), written: false, problems: shown, diff: [] }))? }
+        fail client.trouble("Nothing in ${command.file} could be converted, so pulo.yaml wasn't written. Write it by hand; 'pulo init' makes a starting one.")
+    }
+    let old: Option<str> = .None
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if !(st.kind is .File) || st.len > ENV_BYTES { fail client.trouble("$path is there already and isn't a plain file Pulo can compare. Move it away and import again.") }
+            old = .Some(std.sys.Fs.read_text(path) catch {
+                std.Malformed { .. } => { fail client.trouble("$path is there already and isn't text. Move it away and import again.") }
+                _ => ?
+            })
+        }
+        .Err(e) => { if !(e.kind is .NotFound) { fail e } }
+    }
+    let diff: Vec<str> = []
+    if old is .Some(text) {
+        if text == got.yaml {
+            if command.json { tell_json(std.json.encode(ImportShown { path: path.clone(), written: false, problems: shown, diff: [] }))? }
+            else { tell("$path already says this.\n")? }
+            return 0
+        }
+        diff = compose.diff(text, got.yaml)
+        let go = command.yes
+        if !command.json {
+            tell("\n$path is there already. Importing would change it like this:\n")?
+            for line in diff { tell("  $line\n")? }
+            if !go && std.sys.Stdio.is_tty(0) {
+                go = answer_yes("Replace pulo.yaml?")?
+                if !go {
+                    tell("pulo.yaml was left as it is.\n")?
+                    return 4
+                }
+            }
+        }
+        if !go {
+            if command.json { tell_json(std.json.encode(ImportShown { path: path.clone(), written: false, problems: shown, diff: diff }))? }
+            fail client.Trouble { code: 4, why: "$path is there already, so it was left as it is. Read the difference, then add --yes to replace it." }
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(got.yaml))?
+    if command.json {
+        tell_json(std.json.encode(ImportShown { path: path, written: true, problems: shown, diff: diff }))?
+    } else {
+        tell("\nWrote $path\nNext:\n${next_steps(got.yaml)}")?
+    }
+    0
+}
+
+fn next_steps(yaml: str) -> str {
+    let fill = if yaml.contains("FILL IN") { "Fill in the `run:` command of each app in pulo.yaml." } else { "Read pulo.yaml." }
+    "  1. $fill\n  2. Commit it, then run 'pulo trust' to approve its commands.\n  3. Run 'pulo new NAME'.\n"
+}
+
+/// The digest of every service's image: from pulo.lock, or else asked from its registry. Also gives
+/// the new pulo.lock, "" when the one there already has them all.
+fn pins_of(root: str, m: manifest.Manifest, quiet: bool) -> (Vec<compose.Pin>, str)
+    needs { image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { client.Trouble, std.sys.IoError } {
+    let lock = manifest.Lock { images: [] }
+    if project_text(real_path(root) ?? root, "$root/pulo.lock", ENV_BYTES)? is .Some(text) {
+        lock = manifest.parse_lock(text) catch { manifest.Invalid { why, hint, .. } => { fail client.trouble("$root/$why $hint") } }
+    }
+    let pins: Vec<compose.Pin> = []
+    let added = false
+    for service in m.services {
+        if (pins.any { p => p.image == service.image }) { continue }
+        let digest = lock.digest(service.image)
+        if digest == "" {
+            if !quiet { tell("Looking up ${service.image}...\n")? }
+            let store = "${client.pulo_home()?}/images"
+            digest = image.pin(service.image, store) catch {
+                image.Failed { why } => { fail client.trouble("Could not look up ${service.image}: $why. Check the name and the network, then export again.") }
+            }
+            lock.images.push(manifest.LockedImage { image: service.image.clone(), digest: digest.clone() })
+            added = true
+        }
+        pins.push(compose.Pin { image: service.image.clone(), digest: move digest })
+    }
+    (move pins, if added { "${std.json.encode(lock)}\n" } else { "" })
+}
+
+/// What a file of the export would replace. Nothing outside the project is read or written.
+fn wanted(root: str, real_root: str, path: str, content: str) -> Wanted
+    needs { std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let folder = std.path.parent("$root/$path") ?? root
+    std.sys.Fs.make_dir_all(folder)?
+    let real = real_path(folder) ?? ""
+    if !inside(real_root, real) { fail client.trouble("$folder leads outside the project, so nothing was written there.") }
+    let old: Option<str> = .None
+    match try std.sys.Fs.lstat("$root/$path") {
+        .Ok(st) => {
+            if !(st.kind is .File) { fail client.trouble("$root/$path isn't a plain file. Move it away and export again.") }
+            old = project_text(real_root, "$root/$path", ENV_BYTES)?
+        }
+        .Err(e) => { if !(e.kind is .NotFound) { fail e } }
+    }
+    Wanted { path: path.clone(), content: content.clone(), old: old }
+}
+
+fn export_command(command: ComposeCommand) -> u8
+    needs { image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    fails { client.Trouble, std.sys.IoError } {
+    let root = repo_root()?
+    let real_root = real_path(root) ?? root
+    let .Some(text) = project_text(real_root, "$root/pulo.yaml", ENV_BYTES)? else {
+        fail client.trouble("There is no $root/pulo.yaml. Run 'pulo init' or 'pulo import' first.")
+    }
+    let m = manifest.parse(text) catch {
+        manifest.Invalid { line, why, hint } => { fail client.trouble("pulo.yaml${if line > 0 { " line $line" } else { "" }}: $why. $hint") }
+    }
+    let (pins, lock) = pins_of(root, m, command.json)?
+    let got = compose.export(m, pins) catch { compose.Refused { line, why, hint } => { fail unconverted(line, why, hint) } }
+    let files: Vec<Wanted> = [
+        wanted(root, real_root, "deploy/compose.yaml", got.compose)?,
+        wanted(root, real_root, "deploy/.env.example", got.env)?,
+        wanted(root, real_root, "deploy/test.sh", got.script)?,
+    ]
+    if command.ci { files.push(wanted(root, real_root, ".github/workflows/pulo-compose.yml", got.workflow)?) }
+
+    // Everything that would change is shown before anything is written.
+    let shown: Vec<FileShown> = []
+    let changed = false
+    for f in files {
+        let diff: Vec<str> = []
+        if f.old is .Some(old) && old != f.content {
+            diff = compose.diff(old, f.content)
+            changed = true
+            if !command.json {
+                tell("${f.path} is there already. Exporting would change it like this:\n")?
+                for line in diff { tell("  $line\n")? }
+                tell("\n")?
+            }
+        }
+        shown.push(FileShown { path: f.path.clone(), written: false, diff: diff })
+    }
+    let go = command.yes || !changed
+    if !go && !command.json && std.sys.Stdio.is_tty(0) {
+        go = answer_yes("Replace the changed files?")?
+        if !go {
+            tell("Nothing was written.\n")?
+            return 4
+        }
+    }
+    if !go {
+        if command.json { tell_json(std.json.encode(ExportShown { files: shown, notes: [] }))? }
+        fail client.Trouble { code: 4, why: "Some files differ from what would be written, so nothing was written. Read the difference, then add --yes to replace them." }
+    }
+    for i in 0..files.len() {
+        if files[i].old is .Some(old) && old == files[i].content { continue }
+        let path = "$root/${files[i].path}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(files[i].content))?
+        if files[i].path.ends_with(".sh") {
+            let cmd = std.sys.command("/bin/chmod")
+            cmd.args = ["755", path.clone()]
+            let _ = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { .. } => { fail client.trouble("Could not make $path executable.") }
+                std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind } }
+            }
+        }
+        shown[i].written = true
+    }
+    if lock != "" { std.sys.Fs.write_atomic("$root/pulo.lock", std.bytes.of_str(lock))? }
+    let notes = yours(m, command.ci, lock != "")
+    if command.json {
+        tell_json(std.json.encode(ExportShown { files: shown, notes: notes }))?
+    } else {
+        for f in shown { tell("${if f.written { "Wrote" } else { "Unchanged" }} ${f.path}\n")? }
+        tell("\nStill yours to do:\n")?
+        for note in notes { tell("  - $note\n")? }
+    }
+    0
+}
+
+fn yours(m: manifest.Manifest, ci: bool, locked: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("Fill in deploy/.env on the server (copy .env.example). The file won't start without the passwords.")
+    if !m.apps.is_empty() {
+        out.push("Build and push an image for each app; it must listen on 0.0.0.0:$$PORT.")
+        out.push("Put a reverse proxy with HTTPS in front of the apps; they listen on 127.0.0.1 only.")
+        out.push("Add the settings your apps read from .env.local and the like, such as keys of outside services.")
+    }
+    if !m.services.is_empty() { out.push("Back up the databases, and run their migrations. Seed commands aren't exported.") }
+    out.push(if ci { "Commit deploy/ and the workflow; it runs deploy/test.sh on every change." } else { "Run deploy/test.sh where there's Docker with Compose, or add --ci github to have GitHub run it." })
+    if locked { out.push("Commit pulo.lock, so new islands and the next export use the same images.") }
+    out
+}
+
+/// The Compose file a project has, if any.
+fn compose_file(root: str) -> Option<str> needs { std.sys.Fs } {
+    for name in COMPOSE_NAMES {
+        if std.sys.Fs.exists("$root/$name") ?? false { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// What `pulo init` offers in a project with a Compose file: pulo.yaml made from it. Says whether
+/// it was written; a file Pulo can't read leaves the usual starting one.
+fn offer_import(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !answer_yes("Found $name. Write pulo.yaml from it?")? { return false }
+    let got = convert_file(root, "$root/$name") catch {
+        client.Trouble { why, .. } => {
+            tell("$name couldn't be converted: $why\n")?
+            return false
+        }
+        _ => ?
+    }
+    show_problems(name, got.problems)?
+    if got.yaml == "" { return false }
+    std.sys.Fs.write_atomic("$root/pulo.yaml", std.bytes.of_str(got.yaml))?
+    true
+}
+
+test "export takes compose and an optional workflow" {
+    assert parse_compose(["export", "compose", "--ci", "github"]) is .Some(c) && c.export && c.ci && c.wrong == ""
+    for bad in ["export", "export kube", "export compose --ci", "export compose --ci gitlab", "export compose x"] {
+        assert parse_compose(bad.split(" ")) is .Some(c) && c.wrong != ""
+    }
+}
+
+test "import takes one file" {
+    assert parse_compose(["ls"]) is .None
+    assert parse_compose(["import", "a.yaml", "--yes"]) is .Some(c) && c.file == "a.yaml" && c.yes && c.wrong == ""
+    for bad in ["import", "import a b", "import a --force"] {
+        assert parse_compose(bad.split(" ")) is .Some(c) && c.wrong != ""
+    }
+}

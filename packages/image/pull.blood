@@ -702,3 +702,22 @@ test "a second pull in one process can set up its connection" {
         assert Ns.find_class(c"PuloNoRedirect").is_some()
     }
 }
+
+/// The digest `reference` stands for at its registry: of the list of platforms when the image has
+/// one, so that a server of another kind gets its own. For writing into files other tools read.
+pub fn pin(reference: str, store: str) -> str
+    needs { Ns, Posix, Cc, std.sys.Fs, std.os.Libc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool }
+    fails { Failed } {
+    let want = parse_ref(reference)?
+    if want.digest.len() > 0 { return want.digest.clone() }
+    let base: str = "https://${want.api_host()}/v2/${want.repo}/"
+    let origin = objc.with_autorelease_pool() { origin_of(https_url(base)?) }
+    std.sys.Fs.make_dir_all(store_dir(store, "blobs")) catch { e => { fail io_error("create", e) } }
+    let net = objc.with_autorelease_pool() { open_net()? }
+    defer close_net(net)
+    let reg = Registry { net, origin, base, auth: "", store: store.clone() }
+    let (body, digest) = manifest(mut reg, want.tag.clone(), "", .None)?
+    // Refuses an image no island could run either.
+    let _ = parse_document(body.view_of())?
+    digest
+}

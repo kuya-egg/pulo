@@ -37,6 +37,10 @@ pub fn ensure(reference: str, store: str, fresh: bool) -> Ready
     let want = parse_ref(reference)?
     let name = want.canonical()
     if !fresh {
+        // A digest names the content itself, whatever name it came under.
+        if want.digest != "" {
+            if find_bundle(store, want.digest)? is .Some(header) { return ready(store, name, move header) }
+        }
         if read_refs(store)?.lookup(name) is .Some(digest) {
             if find_bundle(store, digest)? is .Some(header) { return ready(store, name, move header) }
         }

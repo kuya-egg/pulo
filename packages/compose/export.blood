@@ -1,0 +1,408 @@
+/// pulo.yaml turned into a Compose file for a server, with the file that lists what to fill in and a
+/// script that tests it. examples/deploy is the template; the rules are in docs/spec.md.
+namespace compose
+
+/// An image as pulo.yaml names it, and the digest it is pinned to.
+pub struct Pin { pub image: str, pub digest: str }
+
+pub struct Exported { pub compose: str, pub env: str, pub script: str, pub workflow: str }
+
+priv const APP_PORT: u64 = 8080
+priv const TEST_PORT: u64 = 41980
+priv const PLACEHOLDER: str = "nginxinc/nginx-unprivileged:stable-alpine"
+priv const SERVICE_CAPS: str = "[CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]"
+
+/// The variables `.env` must hold. `literals` are passwords pulo.yaml spelled out.
+priv struct Settings { names: Vec<str>, secrets: Vec<Pair>, literals: Vec<Pair> }
+
+/// `WEB` for `web-1`.
+priv fn upper(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) {
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) }
+        else if std.text.is_ascii_alnum(b) { out.push_byte(b) }
+        else { out.push_byte(95) }
+    }
+    out.into_str_lossy()
+}
+
+/// The variable for one password, the same for every place it is used.
+priv fn variable_for(mut settings: Settings, key: str, base: str) -> str {
+    if lookup(settings.secrets, key) is .Some(found) { return found }
+    let name = upper(base)
+    let ends = ["PASSWORD", "PASS", "PWD", "KEY", "SECRET", "TOKEN", "SALT"]
+    if !(ends.any { end => name.ends_with(end) }) { name = "${name}_PASSWORD" }
+    if std.text.is_ascii_digit(name.byte(0)) { name = "P_$name" }
+    if settings.names.contains(name) {
+        let n: u64 = 2
+        while settings.names.contains("${name}_$n") { n += 1 }
+        name = "${name}_$n"
+    }
+    settings.names.push(name.clone())
+    settings.secrets.push(Pair { key: key.clone(), value: name.clone() })
+    name
+}
+
+priv fn literal(mut settings: Settings, value: str, base: str) -> str {
+    let name = variable_for(mut settings, "literal:$value", base)
+    if lookup(settings.literals, name) is .None { settings.literals.push(Pair { key: name.clone(), value: value.clone() }) }
+    mark("var:$name")
+}
+
+/// Passwords written out in pulo.yaml never reach the exported files.
+priv fn without_passwords(entry: str, mut settings: Settings) -> str {
+    let at = find(entry, "=")
+    let key = entry[0..at].clone()
+    let value = entry[std.num.min(at + 1, entry.len())..entry.len()].clone()
+    if value.contains("://") || !secretive(key) {
+        let out = ""
+        let from: u64 = 0
+        for span in passwords(value) {
+            let found = value[span.0..span.1].clone()
+            if found.contains("$$") { continue }
+            out.push(value[from..span.0])
+            out.push(literal(mut settings, found, key))
+            from = span.1
+        }
+        out.push(value[from..value.len()])
+        value = move out
+    } else if !harmless(value) && !value.contains("$${") {
+        value = literal(mut settings, value, key)
+    }
+    "$key=$value"
+}
+
+/// What each `${...}` of pulo.yaml is inside the Compose network.
+priv fn inside_network(m: manifest.Manifest, name: str, mut settings: Settings) -> Option<str> {
+    let parts = name.split(".")
+    if parts.len() == 2 && parts[0] == "secret" {
+        return .Some(mark("var:${variable_for(mut settings, name, parts[1])}"))
+    }
+    if parts.len() != 3 { return .None }
+    if parts[0] == "apps" {
+        if parts[2] == "url" { return .Some("http://${parts[1]}:$APP_PORT") }
+        return .Some("$APP_PORT")
+    }
+    if parts[2] == "host" { return .Some(parts[1].clone()) }
+    let port: u64 = 0
+    for s in m.services {
+        if s.name == parts[1] { port = if s.port > 0 { s.port.to_u64() } else { usual_port(s.image) } }
+    }
+    if port == 0 { return .None }
+    if parts[2] == "port" { .Some("$port") } else { .Some("${parts[1]}:$port") }
+}
+
+/// A value as the Compose file holds it: `$` doubled, so Compose leaves it alone, and each
+/// password as a variable it refuses to start without.
+priv fn composed(marked: str) -> str {
+    let text = quote(marked.replace("$$", "$$$$"))
+    let out = ""
+    let from: u64 = 0
+    let open = std.bytes.Bytes.new()
+    open.push_str("\\x01var:")
+    let start = open.into_str_lossy()
+    while from < text.len() {
+        let at = text.find_from(start, from) catch { NotFound { .. } => { break } }
+        let end = text.find_from("\\x02", at) catch { NotFound { .. } => { break } }
+        let name = text[at + start.len()..end].clone()
+        out.push(text[from..at])
+        out.push("$${$name:?set $name in .env}")
+        from = end + 4
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn yaml_key(key: str) -> str {
+    let plain = key != "" && key != "null" && key != "Null" && key != "NULL"
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        plain = plain && (is_name_byte(c, i == 0) || i > 0 && (c == 46 || c == 45))
+    }
+    if plain { key.clone() } else { quote(key) }
+}
+
+/// `KEY=value` entries of pulo.yaml as lines of an `environment:` map.
+priv fn environment_lines(m: manifest.Manifest, entries: Vec<str>, mut settings: Settings) -> str fails { Refused } {
+    let hidden: Vec<str> = []
+    for entry in entries { hidden.push(without_passwords(entry, mut settings)) }
+    let out = ""
+    for entry in hidden {
+        let names: Vec<str> = []
+        let value = entry[find(entry, "=") + 1..entry.len()].clone()
+        let done = ""
+        let from: u64 = 0
+        while from < value.len() {
+            let at = value.find_from("$${", from) catch { NotFound { .. } => { break } }
+            let end = value.find_from("}", at) catch { NotFound { .. } => { break } }
+            let name = value[at + 2..end].clone()
+            let .Some(found) = inside_network(m, name, mut settings) else {
+                fail refused(0, "Pulo doesn't know what $${$name} is on a server", "Give that service a `port:` in pulo.yaml.")
+            }
+            done.push(value[from..at])
+            done.push(found)
+            from = end + 1
+        }
+        done.push(value[from..value.len()])
+        out.push("      ${yaml_key(entry[0..find(entry, "=")].clone())}: ${composed(done)}\n")
+    }
+    out
+}
+
+/// The major version of a `postgres` image, or 0.
+priv fn postgres_major(image: str) -> u64 {
+    let last = image.split("@")[0].split("/")
+    let parts = last[last.len() - 1].split(":")
+    if parts.len() < 2 { return 0 }
+    let tag = parts[1]
+    let end: u64 = 0
+    while end < tag.len() && std.text.is_ascii_digit(tag.byte(end)) { end += 1 }
+    std.num.parse_u64(tag[0..end]) catch { _ => 0 }
+}
+
+/// Where the service keeps its data, "" when nothing says.
+priv fn data_of(service: manifest.Service) -> str {
+    let kind = image_kind(service.image)
+    let postgres = kind == "postgres" || kind == "postgis" || kind == "pgvector" || kind == "timescaledb"
+    // Before 18 the image declares the folder below, which would hide a volume mounted here.
+    let major = postgres_major(service.image)
+    let old = postgres && major > 0 && major < 18
+    if service.data != "" {
+        return if old && service.data == "/var/lib/postgresql" { "/var/lib/postgresql/data" } else { service.data.clone() }
+    }
+    if postgres { return if old { "/var/lib/postgresql/data" } else { "/var/lib/postgresql" } }
+    match kind {
+        "mysql" | "mariadb" => "/var/lib/mysql"
+        "mongo" => "/data/db"
+        _ => ""
+    }
+}
+
+/// Redis or Valkey without `data:` is a cache, as in the template: nothing is saved.
+priv fn cache_only(service: manifest.Service) -> bool {
+    let kind = image_kind(service.image)
+    (kind == "redis" || kind == "valkey") && service.data == ""
+}
+
+/// The command that says the service is ready, "" when only an open port would.
+priv fn check_of(service: manifest.Service, settings: Settings) -> str {
+    let spelled: Vec<str> = []
+    for pair in settings.literals { spelled.push(pair.value.clone()) }
+    if service.ready != "" && !gives_away(service.ready, spelled) {
+        // Without a host, pg_isready answers for the temporary server of the first start.
+        if service.ready.starts_with("pg_isready") && !service.ready.contains(" -h") { return "pg_isready -h 127.0.0.1${service.ready[10..service.ready.len()]}" }
+        return service.ready.clone()
+    }
+    match image_kind(service.image) {
+        "postgres" | "postgis" | "pgvector" | "timescaledb" => "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER:-postgres}\""
+        "redis" => "redis-cli ping"
+        "valkey" => "valkey-cli ping"
+        "mysql" => "mysqladmin ping -h 127.0.0.1"
+        "mariadb" => "healthcheck.sh --connect --innodb_initialized"
+        "mongo" => "mongosh --quiet --eval \"db.adminCommand('ping')\""
+        _ => ""
+    }
+}
+
+/// The services and apps `app` waits for.
+priv fn waits(m: manifest.Manifest, app: manifest.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for need in app.needs { if !out.contains(need) { out.push(need.clone()) } }
+    for used in manifest.uses(m, []) {
+        // Apps that only point at each other would wait for each other forever.
+        if used.from == app.name && !out.contains(used.to) && (m.services.any { s => s.name == used.to }) { out.push(used.to.clone()) }
+    }
+    out
+}
+
+priv fn compose_file(m: manifest.Manifest, pins: Vec<Pin>, mut settings: Settings) -> str fails { Refused } {
+    // Services first, so a password is named after the setting of the server it belongs to.
+    let backing: Vec<str> = []
+    for service in m.services { backing.push(environment_lines(m, service.env, mut settings)?) }
+    let services = ""
+    for i in 0..m.apps.len() {
+        let app = m.apps[i].clone()
+        let prefix = upper(app.name)
+        // Its own env wins over the one every app is given; Pulo sets PORT itself.
+        let env: Vec<str> = []
+        for entry in app.env { env.push(entry.clone()) }
+        for entry in m.env {
+            if !(app.env.any { own => own.split("=")[0] == entry.split("=")[0] }) { env.push(entry.clone()) }
+        }
+        env.retain { e => !e.starts_with("PORT=") }
+        services.push("\n  ${app.name}:\n    <<: *defaults\n")
+        services.push("    # Build and push your image, then name it by digest (name@sha256:...) in .env.\n")
+        services.push("    # It must listen on 0.0.0.0:$$PORT inside the container, not only on 127.0.0.1.\n")
+        services.push("    image: $${${prefix}_IMAGE:?set ${prefix}_IMAGE in .env}\n")
+        services.push("    environment:\n      PORT: \"$APP_PORT\"\n${environment_lines(m, env, mut settings)?}")
+        services.push("    # Loopback only: your reverse proxy is the public way in.\n")
+        services.push("    ports: [\"127.0.0.1:$${${prefix}_PORT:-${APP_PORT + i}}:$APP_PORT\"]\n")
+        services.push("    networks: [public, private]\n")
+        let needs = waits(m, app)
+        if !needs.is_empty() {
+            services.push("    depends_on:\n")
+            for need in needs {
+                let checked = m.services.any { s => s.name == need && check_of(s, settings) != "" }
+                services.push("      $need: { condition: ${if checked { "service_healthy" } else { "service_started" }} }\n")
+            }
+        }
+        services.push("    # Remove read_only if the app has to write outside /tmp.\n    read_only: true\n    tmpfs: [/tmp]\n")
+        services.push("    mem_limit: 512m\n    pids_limit: 200\n")
+        if app.health != "" { services.push("    # Add a healthcheck that asks ${app.health.replace("$$", "")} with a tool your image has.\n") }
+    }
+    let volumes: Vec<str> = []
+    for i in 0..m.services.len() {
+        let service = m.services[i].clone()
+        let kind = image_kind(service.image)
+        let .Some(pin) = pins.find({ p => p.image == service.image }) else {
+            fail refused(0, "there is no digest for ${service.image}", "Run the export again with a network connection.")
+        }
+        let image = if service.image.contains("@") { service.image.clone() } else { "${service.image}@${pin.digest}" }
+        services.push("\n  ${service.name}:\n    <<: *defaults\n    image: ${quote(image)}\n")
+        if !service.env.is_empty() { services.push("    environment:\n${backing[i]}") }
+        if cache_only(service) {
+            services.push("    # A cache only: nothing is saved, and old keys are dropped when it's full. Give it\n    # `data: /data` in pulo.yaml to keep what's in it.\n")
+            services.push("    command: [$kind-server, --save, \"\", --appendonly, \"no\", --maxmemory, ${service.memory_mb * 3 / 4}mb, --maxmemory-policy, allkeys-lru]\n")
+            services.push("    user: \"999:1000\"\n    read_only: true\n    tmpfs: [/data]\n")
+        } else {
+            services.push("    # For images that prepare their folder as root, then switch user.\n    cap_add: $SERVICE_CAPS\n")
+            // Without this a Redis or Valkey with a data folder still loses what it holds.
+            if kind == "redis" || kind == "valkey" { services.push("    command: [$kind-server, --appendonly, \"yes\"]\n") }
+        }
+        let data = data_of(service)
+        if data != "" {
+            services.push("    volumes: [${quote("${service.name}-data:$data")}]\n")
+            volumes.push("${service.name}-data")
+        }
+        services.push("    networks: [private]\n")
+        let check = check_of(service, settings)
+        if check != "" {
+            services.push("    healthcheck:\n      test: [\"CMD-SHELL\", ${quote(check.replace("$$", "$$$$"))}]\n")
+            services.push("      interval: 10s\n      timeout: 5s\n      retries: 5\n      start_period: 60s\n      start_interval: 1s\n")
+        } else {
+            services.push("    # No health check: add one, and apps will wait until it passes.\n")
+        }
+        if kind == "postgres" || kind == "postgis" || kind == "pgvector" || kind == "timescaledb" { services.push("    shm_size: 128m\n") }
+        services.push("    stop_grace_period: 1m\n    mem_limit: ${service.memory_mb}m\n    pids_limit: 500\n")
+    }
+    let out = "# Made from pulo.yaml by `pulo export compose`. Run it again after pulo.yaml changes.\n#\n# Before the first deploy, and yours to look after from then on:\n"
+    out.push("#   1. cp .env.example .env && chmod 600 .env, then fill in every value.\n")
+    if !m.apps.is_empty() {
+        out.push("#   2. Build and push an image for each app. Pulo doesn't build images.\n")
+        out.push("#   3. Put a reverse proxy with HTTPS in front of the apps' ports on 127.0.0.1.\n")
+    }
+    out.push("#   - Back up the databases. This file makes no backups.\n")
+    out.push("#   - Run database migrations. Pulo's seed commands are development data and are left out.\n")
+    out.push("#   - Add settings your apps read from files such as .env.local, like keys of outside services.\n")
+    out.push("#   - Addresses between apps use their names here; give a browser your public one instead.\n")
+    out.push("#\n# Start:  docker compose up -d --wait\n\nname: $${PROJECT_NAME:-${m.name}}\n")
+    out.push("\nx-defaults: &defaults\n  restart: unless-stopped\n  init: true\n  security_opt: [\"no-new-privileges:true\"]\n  cap_drop: [ALL]\n")
+    out.push("  logging:\n    driver: json-file\n    options: { max-size: 10m, max-file: \"3\" }\n")
+    out.push("\nservices:$services")
+    out.push("\nnetworks:\n")
+    if !m.apps.is_empty() { out.push("  public: {}\n") }
+    out.push("  private:\n    internal: true # no route to the internet; add `public` to a service that must reach it\n")
+    if !volumes.is_empty() {
+        out.push("\nvolumes:\n")
+        for v in volumes { out.push("  $v: {}\n") }
+    }
+    out
+}
+
+priv fn env_example(m: manifest.Manifest, settings: Settings) -> str {
+    let out = "# Copy to .env, fill in every value, then: chmod 600 .env\n# Never commit .env.\n\nPROJECT_NAME=${m.name}\n"
+    for i in 0..m.apps.len() {
+        let prefix = upper(m.apps[i].name)
+        out.push("\n# The image you built for ${m.apps[i].name}, as name@sha256:...\n${prefix}_IMAGE=\n# Its port on 127.0.0.1, for your reverse proxy.\n${prefix}_PORT=${APP_PORT + i}\n")
+    }
+    if !settings.names.is_empty() {
+        out.push("\n# Passwords: make each with `openssl rand -hex 32` (some go into URLs, so letters and digits only).\n")
+        for name in settings.names { out.push("$name=\n") }
+    }
+    out
+}
+
+/// `~` stands for `$` below, to keep the script readable.
+priv fn shell(text: str) -> str { text.replace("~", "$$") }
+
+priv fn test_script(m: manifest.Manifest, settings: Settings) -> str {
+    let all: Vec<str> = []
+    for app in m.apps { all.push(app.name.clone()) }
+    for service in m.services { all.push(service.name.clone()) }
+    let out = shell("#!/bin/sh\n# Starts compose.yaml under a throwaway name, checks it, and removes it again.\n# Needs Docker with Compose. Set the *_IMAGE variables to test your own apps.\nset -eu\ncd \"~(dirname \"~0\")\"\n\nexport PROJECT_NAME=\"pulo-test-~~\"\n")
+    for i in 0..m.apps.len() {
+        let prefix = upper(m.apps[i].name)
+        out.push(shell("own_$prefix=\"~{${prefix}_IMAGE:-}\"\nexport ${prefix}_IMAGE=\"~{${prefix}_IMAGE:-$PLACEHOLDER}\"\nexport ${prefix}_PORT=\"~{${prefix}_PORT:-${TEST_PORT + i}}\"\n"))
+    }
+    for name in settings.names { out.push(shell("$name=\"~(openssl rand -hex 32)\"\nexport $name\n")) }
+    out.push(shell("\ndc() { docker compose --env-file /dev/null \"~@\"; }\ncleanup() { dc down --volumes --timeout 5 >/dev/null 2>&1 || true; }\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM\nfailed=0\ncheck() { # check NAME COMMAND...\n  name=~1; shift\n  if \"~@\" >/dev/null 2>&1; then echo \"ok    ~name\"; else echo \"FAIL  ~name\"; failed=1; fi\n}\ninspect() { docker inspect --format \"~2\" \"~(dc ps -q \"~1\")\"; }\n\n"))
+    for name in settings.names {
+        out.push(shell("without_$name() { ! (unset $name; dc config -q); }\ncheck \"refuses to start without $name\" without_$name\n"))
+    }
+    out.push("check \"file is valid\" dc config -q\n")
+    out.push("if ! dc up -d --wait --wait-timeout 180; then\n  dc ps -a; dc logs --tail 20; echo \"FAIL  start\"; exit 1\nfi\necho \"ok    everything starts and is healthy\"\n\n")
+
+    out.push("only_apps_published() {\n")
+    for service in m.services { out.push(shell("  [ -z \"~(docker port \"~(dc ps -q ${service.name})\")\" ] || return 1\n")) }
+    for app in m.apps { out.push(shell("  [ \"~(docker port \"~(dc ps -q ${app.name})\")\" = \"$APP_PORT/tcp -> 127.0.0.1:~${upper(app.name)}_PORT\" ] || return 1\n")) }
+    out.push("}\ncheck \"only apps are published, on loopback\" only_apps_published\n")
+
+    out.push(shell("hardened() {\n  for s in ${std.text.join(all, " ")}; do\n    [ \"~(inspect \"~s\" '{{.HostConfig.CapDrop}}')\" = \"[ALL]\" ] || return 1\n    inspect \"~s\" '{{.HostConfig.SecurityOpt}}' | grep -q no-new-privileges || return 1\n    [ \"~(inspect \"~s\" '{{.HostConfig.Memory}}')\" -gt 0 ] || return 1\n    [ \"~(inspect \"~s\" '{{.HostConfig.PidsLimit}}')\" -gt 0 ] || return 1\n    inspect \"~s\" '{{.HostConfig.LogConfig.Config}}' | grep -q max-size || return 1\n  done\n}\ncheck \"all containers are hardened, limited and rotate their logs\" hardened\n"))
+
+    if !m.services.is_empty() {
+        let names: Vec<str> = []
+        for service in m.services { names.push(service.name.clone()) }
+        out.push(shell("services_are_private() {\n  [ \"~(docker network inspect --format '{{.Internal}}' \"~{PROJECT_NAME}_private\")\" = true ] || return 1\n  for s in ${std.text.join(names, " ")}; do\n    [ \"~(inspect \"~s\" '{{range ~k, ~v := .NetworkSettings.Networks}}{{~k}} {{end}}')\" = \"~{PROJECT_NAME}_private \" ] || return 1\n  done\n}\ncheck \"databases are on a network without internet\" services_are_private\n"))
+    }
+    for i in 0..m.apps.len() {
+        let app = m.apps[i].clone()
+        let prefix = upper(app.name)
+        for need in waits(m, app) {
+            for service in m.services {
+                if service.name != need { continue }
+                let port = if service.port > 0 { service.port.to_u64() } else { usual_port(service.image) }
+                if port == 0 { continue }
+                out.push(shell("if dc exec -T ${app.name} sh -c 'command -v nc' >/dev/null 2>&1; then\n  check \"${app.name} can reach ${service.name}\" dc exec -T ${app.name} nc -z -w 3 ${service.name} $port\nelse\n  echo \"skip  ${app.name} has no nc to try ${service.name} with\"\nfi\n"))
+            }
+        }
+        // What a health path may hold is checked in pulo.yaml; quotes are left out of the script.
+        let health = if app.health == "" { "/" } else { app.health.replace("'", "").replace("\"", "").replace("$$", "").replace("`", "").replace("\\", "") }
+        let ident = upper(app.name)
+        out.push(shell("read_only_$ident() { ! dc exec -T ${app.name} touch /etc/pulo-test; }\ncheck \"${app.name}'s filesystem is read-only\" read_only_$ident\n"))
+        out.push(shell("path=/\n[ -z \"~own_$prefix\" ] || path='$health'\ncheck \"${app.name} answers\" curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 \"http://127.0.0.1:~${prefix}_PORT~path\"\n"))
+    }
+    for service in m.services {
+        let kind = image_kind(service.image)
+        let name = service.name.clone()
+        let ident = upper(name)
+        let recreate = "dc up -d --wait --wait-timeout 120 --force-recreate $name"
+        if (kind == "postgres" || kind == "postgis" || kind == "pgvector" || kind == "timescaledb") {
+            out.push(shell("sql_$ident() { dc exec -T $name sh -c 'psql -h 127.0.0.1 -U \"~{POSTGRES_USER:-postgres}\" -d \"~{POSTGRES_DB:-~{POSTGRES_USER:-postgres}}\" -v ON_ERROR_STOP=1 -Atc \"~1\"' sh \"~1\"; }\ndata_$ident() { sql_$ident 'create table pulo_test as select 42 as n' && $recreate && [ \"~(sql_$ident 'select n from pulo_test')\" = 42 ]; }\ncheck \"${name}'s data survives replacing its container\" data_$ident\n"))
+        } else if (kind == "redis" || kind == "valkey") && !cache_only(service) {
+            out.push(shell("data_$ident() { dc exec -T $name ${kind}-cli set pulo_test 42 && $recreate && [ \"~(dc exec -T $name ${kind}-cli get pulo_test)\" = 42 ]; }\ncheck \"${name}'s data survives replacing its container\" data_$ident\n"))
+        }
+    }
+    out.push(shell("exit \"~failed\"\n"))
+    out
+}
+
+priv const WORKFLOW: str = "# Made by `pulo export compose --ci github`: tests deploy/compose.yaml on every change.\nname: compose\non: [push, pull_request, workflow_dispatch]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n      - uses: actions/checkout@v4\n      - run: sh deploy/test.sh\n"
+
+/// The files of `deploy/`. `pins` has the digest of every service's image.
+pub fn export(m: manifest.Manifest, pins: Vec<Pin>) -> Exported fails { Refused } {
+    if m.services.is_empty() && m.apps.is_empty() {
+        fail refused(0, "pulo.yaml has no services or apps to deploy", "Add them to pulo.yaml first.")
+    }
+    let settings = Settings { names: ["PROJECT_NAME"], secrets: [], literals: [] }
+    for app in m.apps {
+        let prefix = upper(app.name)
+        settings.names.push("${prefix}_IMAGE")
+        settings.names.push("${prefix}_PORT")
+    }
+    let reserved = settings.names.len()
+    let compose = compose_file(m, pins, mut settings)?
+    let passwords: Vec<str> = []
+    for i in reserved..settings.names.len() { passwords.push(settings.names[i].clone()) }
+    settings.names = passwords
+    Exported { compose: compose, env: env_example(m, settings), script: test_script(m, settings), workflow: WORKFLOW.clone() }
+}

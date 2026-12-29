@@ -1,0 +1,79 @@
+namespace compose
+
+priv fn input(folder: str, dotenv: str) -> Input {
+    Input { name: "My Shop", folder: folder.clone(), file: "compose.yaml", dotenv: dotenv.clone(), files: [], local: .Ignored }
+}
+
+priv fn converted(text: str, dotenv: str) -> Converted { convert(text, input("", dotenv)) catch { Refused { why, .. } => { Converted { yaml: "refused: $why", problems: [] } } } }
+
+priv fn says(c: Converted, what: str) -> bool { c.problems.any { p => p.what.contains(what) } }
+
+priv fn refusal(text: str) -> str {
+    match try convert(text, input("", "")) {
+        .Ok(_) => ""
+        .Err(e) => e.why.clone()
+    }
+}
+
+test "a password gets one name wherever it is written, and never shows" {
+    let c = converted("services:\n  db:\n    image: postgres:18\n    environment: {POSTGRES_PASSWORD: \"$${PW}\"}\n    healthcheck: {test: \"mysql -phunter2hunter2\"}\n  api:\n    build: .\n    environment:\n      A: postgres://app:hunter2hunter2@db:5432/x\n      B: redis://:other-pass-1@db:5432\n      API_TOKEN: tok-123456\n", "PW=hunter2hunter2")
+    assert c.yaml.contains("POSTGRES_PASSWORD: \"$${secret.postgres_password}\"")
+    assert c.yaml.contains("A: \"postgres://app:$${secret.postgres_password}@$${services.db.address}/x\"")
+    assert c.yaml.contains("$${secret.b_password}")
+    // A key from outside can't be made up, so it stays out.
+    assert !c.yaml.contains("API_TOKEN") && says(c, "environment.API_TOKEN was left out")
+    assert !c.yaml.contains("hunter2") && !c.yaml.contains("other-pass-1") && !c.yaml.contains("tok-123456")
+    assert !(c.problems.any { p => p.what.contains("hunter2") || p.hint.contains("hunter2") || p.what.contains("tok-123456") })
+    assert says(c, "healthcheck has a password") && says(c, "new passwords")
+}
+
+test "defaults, .env and a missing variable" {
+    let c = converted("services:\n  db:\n    image: \"postgres:$${TAG:-17}\"\n    environment:\n      A: $${A-x}\n      B: $${B:-$${A}}\n      C: $${NOPE}\n      D: a$$$$b\n", "A=from-env")
+    assert c.yaml.contains("image: \"postgres:17\"")
+    assert c.yaml.contains("A: \"from-env\"") && c.yaml.contains("B: \"from-env\"") && c.yaml.contains("D: \"a$$b\"")
+    assert !c.yaml.contains("C:") && says(c, "$${NOPE}")
+}
+
+test "addresses on the Compose network become references for apps and follow renames" {
+    let c = converted("services:\n  My_DB:\n    image: postgres:18\n  worker:\n    image: x/worker\n    environment: {URL: \"postgres://My_DB:5432/a\", NAME: My_DB}\n  api:\n    build: ./api\n  web:\n    build: web\n    environment:\n      API: http://api:3000/v1\n      DB_HOST: My_DB\n      DB_PORT: 5432\n      USER: api\n", "")
+    assert c.yaml.contains("URL: \"postgres://my-db:5432/a\"") && c.yaml.contains("NAME: \"My_DB\"")
+    assert c.yaml.contains("API: \"$${apps.api.url}/v1\"")
+    assert c.yaml.contains("DB_HOST: \"$${services.my-db.host}\"") && c.yaml.contains("DB_PORT: \"$${services.my-db.port}\"")
+    assert c.yaml.contains("USER: \"api\"")
+}
+
+test "ports, volumes, memory and ready checks in their usual shapes" {
+    let c = converted("services:\n  a:\n    image: x/y\n    ports: [\"127.0.0.1:8080:80\", \"53:53/udp\", \"3000-3005:3000-3005\", {target: 81, published: 9000}]\n    volumes: [\"data:/srv/data\", \"./code:/code\", {type: volume, source: more, target: /more}]\n    deploy: {resources: {limits: {memory: 1.5g}}}\n    healthcheck: {test: [CMD, curl, -f, \"http://localhost/a b\"]}\n", "")
+    assert c.yaml.contains("port: 80\n") && c.yaml.contains("data: \"/srv/data\"") && c.yaml.contains("memory: 1536m")
+    assert c.yaml.contains("ready: \"curl -f 'http://localhost/a b'\"")
+    assert says(c, "udp") && says(c, "port range") && says(c, "also uses port 81") && says(c, "/code") && says(c, "second data folder")
+}
+
+test "anchors and merges, with what the service says winning" {
+    let c = converted("x-a: &a {image: one, restart: always}\nx-b: &b {image: two, mem_limit: 64m}\nservices:\n  s:\n    <<: [*a, *b]\n    mem_limit: 128m\n", "")
+    assert c.yaml.contains("image: \"one\"") && c.yaml.contains("memory: 128m")
+}
+
+test "circles, bombs and nonsense are refused" {
+    assert refusal("services: &s\n  a:\n    image: x\n    loop: *s\n").contains("itself")
+    let bomb = "a0: &a0 [x,x,x,x,x,x,x,x,x]\n"
+    for i in 1..8 { bomb.push("a$i: &a$i [*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1},*a${i - 1}]\n") }
+    bomb.push("services: {a: {image: x, labels: *a7}}\n")
+    assert refusal(bomb).contains("too much")
+    assert refusal("name: x\n").contains("no services")
+    assert refusal("services:\n  a: [\n").contains("YAML")
+}
+
+test "paths stay in the project" {
+    assert inside_project("deploy", "..") is .Some(p) && p == ""
+    assert inside_project("deploy", "../api/./x") is .Some(q) && q == "api/x"
+    for bad in ["..", "a/../..", "/etc/passwd", "~/x"] { assert inside_project("", bad) is .None }
+    let c = converted("services:\n  a: {build: ../other}\n  b: {image: x, env_file: ../../.env}\n", "")
+    assert says(c, "outside the project, so it was left out") && says(c, "outside the project, so it wasn't read")
+}
+
+test "a difference never shows a password" {
+    let lines = diff("a: 1\n  PASSWORD: hunter2\n  URL: redis://:pw99@h\n", "a: 1\n  PASSWORD: \"$${secret.db}\"\n")
+    assert lines.contains("-   PASSWORD: ***") && lines.contains("-   URL: redis://:***@h")
+    assert !(lines.any { l => l.contains("hunter2") || l.contains("pw99") })
+}

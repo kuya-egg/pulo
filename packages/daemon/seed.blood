@@ -13,6 +13,21 @@ fn wants_of(m: manifest.Manifest, secrets: Map<str, str>) -> Vec<boxes.Want> fai
     out
 }
 
+/// The digest pulo.lock gives each service's image, "" for those it doesn't name. Like pulo.yaml, it
+/// is read from the main checkout only. It counts when a box is made and isn't part of what makes one
+/// out of date: an island there already keeps its images, as another box would mean an empty disk.
+fn locked_images(root: str, m: manifest.Manifest) -> Vec<str> needs { std.sys.Fs } fails { Oops } {
+    let path = "$root/pulo.lock"
+    if !exists(path) { return [] }
+    let text = read_text(path)?
+    let lock = manifest.parse_lock(text) catch { manifest.Invalid { why, hint, .. } => { fail invalid_lock(why, hint) } }
+    let out: Vec<str> = []
+    for s in m.services { out.push(lock.digest(s.image)) }
+    out
+}
+
+fn invalid_lock(why: str, hint: str) -> Oops { oops(422, "invalid_manifest", why, hint) }
+
 /// A hash of every service's settings: what a box is made of.
 fn feed_services(mut h: std.crypto.Sha256, m: manifest.Manifest) {
     for s in m.services {

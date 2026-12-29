@@ -905,6 +905,31 @@ def case_work_is_safe():
     p.nothing_left()
 
 
+def case_locked_images():
+    p = Pulo("locked", 49900)
+    p.open()
+    refs = json.load(open(f"{p.home}/images/refs.json"))
+    usual, other = refs["docker.io/library/postgres:18-alpine"], refs["docker.io/valkey/valkey:8-alpine"]
+    runs = lambda w: json.load(open(f"{p.home}/boxes/w.{w['id']}/box.json"))["services"][0]["digest"]
+    a = p.new("a")
+    assert runs(a) == usual, runs(a)
+    p.put(a, "mine")
+
+    # A lock that comes later is for new islands: one there already keeps its image, and its data.
+    lock = lambda digest: write(f"{p.repo}/pulo.lock", json.dumps({"images": [{"image": "postgres:18-alpine", "digest": digest}]}))
+    lock(other)
+    p.act(a["id"], "stop")
+    p.act(a["id"], "start")
+    assert runs(a) == usual and "mine" in p.db(a), (runs(a), p.db(a))
+    b = p.new("b")
+    assert runs(b) == other and p.db(b) == ["one"], (runs(b), p.db(b))
+
+    # A damaged lock is said before anything is made.
+    lock("sha256:nonsense")
+    e = p.refused("invalid_manifest", "POST", f"{p.p}/workspaces", {"name": "c"})
+    assert not os.path.exists(f"{p.home}/worktrees/demo/c"), e
+
+
 def case_careful():
     failing = MANIFEST.replace("      PASSWORD: ${secret.db}\n", "      PASSWORD: ${secret.db}\n      FAIL: \"1\"\n")
     p = Pulo("careful", 49150, manifest=failing)

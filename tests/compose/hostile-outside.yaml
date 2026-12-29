@@ -1,0 +1,12 @@
+# Everything that points out of the project.
+services:
+  a:
+    image: nginx
+    env_file: [/etc/passwd, ../../../etc/hosts, link.env, "~/secrets.env"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    extends: {file: /etc/passwd, service: a}
+  b:
+    build: ../../..
+  c:
+    build: https://example.com/repo.git
+include: [/etc/passwd]

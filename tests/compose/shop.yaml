@@ -1,0 +1,23 @@
+# Short forms, a .env file and a build.
+services:
+  db:
+    image: postgres:${PG_TAG:-17-alpine}
+    environment:
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=shop
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+  cache:
+    image: valkey/valkey:8-alpine
+  api:
+    build: ./api
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      DATABASE_URL: postgres://postgres:${DB_PASSWORD}@db:5432/shop
+      REDIS_URL: redis://cache:6379/0
+    depends_on: [db, cache]
+volumes:
+  pgdata:

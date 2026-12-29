@@ -5,6 +5,10 @@ const HELP: str = "pulo gives each coding agent its own copy of a project.
 
 In your project:
   pulo init [--yes]          write pulo.yaml, and connect agents to Pulo
+  pulo import COMPOSE-FILE [--yes]
+                             convert a Compose file into pulo.yaml and list what didn't carry over
+  pulo export compose [--ci github] [--yes]
+                             write deploy/compose.yaml for a server, with a script that tests it
   pulo trust [--yes]         approve the commands in pulo.yaml
   pulo new NAME [--from REF] [--reuse-branch]
   pulo ls

@@ -363,6 +363,7 @@ fn create_island(home: str, lib: str, p: Project, b: CreateBody) -> http.Respons
     }
     let m = load_manifest(p.root)?
     require_trust(p, m)?
+    let _ = locked_images(p.root, m)?
     if commit_of(p.root, "HEAD")? is .None { fail oops(422, "invalid_request", "This repo has no commits yet.", "Make a first commit, then try again.") }
     let from = if !b.from.is_empty() { b.from.clone() } else if !m.base.is_empty() { m.base.clone() } else { current_branch(p.root)? }
     let branch = "pulo/${b.name}"

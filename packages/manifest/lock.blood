@@ -1,0 +1,41 @@
+/// pulo.lock: the digest each image of pulo.yaml stands for, so everyone who has the file runs the same.
+namespace manifest
+
+@derive(std.Json) pub struct LockedImage { pub image: str, pub digest: str }
+@derive(std.Json) pub struct Lock { pub images: Vec<LockedImage> }
+
+priv fn good_digest(digest: str) -> bool {
+    if digest.len() != 71 || !digest.starts_with("sha256:") { return false }
+    for i in 7..71 {
+        let c = digest.byte(i)
+        if !(std.text.is_ascii_digit(c) || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+/// Reads pulo.lock's text. No I/O.
+pub fn parse_lock(text: str) -> Lock fails { Invalid } {
+    let lock = std.json.decode<Lock>(text) catch {
+        _ => { fail Invalid { line: 0, why: "pulo.lock is damaged.", hint: "Get it back from Git, or delete it and run 'pulo export compose' again." } }
+    }
+    for entry in lock.images {
+        if !good_digest(entry.digest) {
+            fail Invalid { line: 0, why: "pulo.lock has a digest that isn't one, for ${entry.image}.", hint: "Remove that entry and run 'pulo export compose' again." }
+        }
+    }
+    lock
+}
+
+/// The digest `image` is locked to, or "".
+pub fn Lock.digest(lock: Lock, image: str) -> str {
+    for entry in lock.images { if entry.image == image { return entry.digest.clone() } }
+    ""
+}
+
+test "a lock gives an image's digest and refuses what isn't one" {
+    let good = "sha256:${"ab".repeat(32)}"
+    let lock = parse_lock("{\"images\":[{\"image\":\"postgres:18\",\"digest\":\"$good\"}]}")?
+    assert lock.digest("postgres:18") == good && lock.digest("postgres:17") == ""
+    assert (try parse_lock("nonsense")) is .Err(_)
+    assert (try parse_lock("{\"images\":[{\"image\":\"a\",\"digest\":\"sha256:AB\"}]}")) is .Err(_)
+}

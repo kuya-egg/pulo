@@ -1,0 +1,22 @@
+# Keys from outside, random app secrets, and a database's own password.
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: pg-password-777
+  mailer:
+    image: ghcr.io/example/mailer:1
+    environment:
+      SMTP_PASSWORD: smtp-password-888
+      PROVIDER_API_KEY: provider-key-999
+  app:
+    build: .
+    env_file: keys.env
+    environment:
+      DATABASE_URL: postgres://postgres:pg-password-777@db/app
+      SAME_AGAIN: postgres://postgres:${PGPW}@db:5432/app
+      STRIPE_SECRET_KEY: sk_live_abcdef123456
+      SESSION_SECRET: session-secret-555
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
+      LEGACY_DB: postgres://admin:elsewhere-pw-444@db.example.com:5432/prod
+      AUTH_TOKEN_TTL: "3600"

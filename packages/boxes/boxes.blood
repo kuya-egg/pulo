@@ -338,13 +338,6 @@ fn replace_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Fa
 fn fetch(reference: str, digest: str, store: str) -> image.Ready
     needs { image.Ns, image.Posix, image.Cc, std.os.Libc, std.sys.Fs, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool }
     fails { Failed } {
-    if digest != "" {
-        // The tag may still be what was pinned, and then nothing is asked over the network.
-        match try image.ensure(reference, store, false) {
-            .Ok(got) => { if got.meta.digest == digest { return move got } }
-            .Err(_) => {}
-        }
-    }
     let wanted = if digest == "" { reference.clone() } else { "${reference.split("@")[0]}@$digest" }
     image.ensure(wanted, store, false) catch { image.Failed { why } => { fail failed(why) } }
 }
