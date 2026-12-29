@@ -7,6 +7,11 @@ pub enum Event {
     Command { id: i64 },
     /// `row` is the index in the rows given to the table, whatever order it shows them in.
     Selected { table: i64, row: u64 },
+    /// A cell of a grid: `how` 0 the arrows went to it, 1 it was clicked or asked for, 2 it was
+    /// put away (`row` and `column` -1).
+    Cell { grid: i64, row: i64, column: i64, how: i64 },
+    /// A grid's header was pressed.
+    Sorted { grid: i64, column: i64, down: bool },
     DoubleClicked { table: i64, row: u64 },
     /// A slider moved; `done` once it is let go of, or moved with a key.
     Slid { id: i64, value: i64, done: bool },
@@ -132,6 +137,8 @@ fn take(a: App) -> Option<Event> needs { Raw } {
         "command" => .Some(.Command { id: first }),
         "slid" => .Some(.Slid { id: first, value: second_signed, done: !texts.is_empty() && texts[0] == "done" }),
         "entered" => .Some(.Entered { id: first, text: if texts.is_empty() { "" } else { texts[0].clone() } }),
+        "cell" => .Some(.Cell { grid: first, row: second_signed, column: if texts.len() < 2 { -1 } else { number(texts[0]) }, how: if texts.len() < 2 { 2 } else { number(texts[1]) } }),
+        "sorted" => .Some(.Sorted { grid: first, column: second_signed, down: !texts.is_empty() && texts[0] == "down" }),
         "selected" => .Some(.Selected { table: first, row: second }),
         "double" => .Some(.DoubleClicked { table: first, row: second }),
         "chosen" => .Some(.Chosen { popup: first, index: second }),

@@ -154,6 +154,8 @@ fn describe(e: appkit.Event) -> str {
     match e {
         .Command { id } => "command $id",
         .Selected { table, row } => "selected $table $row",
+        .Cell { grid, row, column, how } => "cell $grid $row $column $how",
+        .Sorted { grid, column, down } => "sorted $grid $column $down",
         .DoubleClicked { table, row } => "double $table $row",
         .Chosen { popup, index } => "chosen $popup $index",
         .Answered { sheet, button, texts } => "answered $sheet $button [${std.text.join(texts, "|")}]",

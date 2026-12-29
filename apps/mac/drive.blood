@@ -77,7 +77,47 @@ fn obey(ui: Ui, line: str) needs { appkit.Ui, std.sys.Stdio } fails { std.sys.Io
         // The buttons that frame the page: the header's, and the sidebar's top ones.
         "toolbar" => ui.header.press(number(rest)) || ui.brand.press(number(rest))
         "menu" => ui.app.choose_menu(number(rest))
-        "press" => ui.form.press(number(rest))
+        "press" => ui.form.press(number(rest)) || ui.db_form.press(number(rest)) || ui.browser.press(number(rest)) || ui.db_query.press(number(rest))
+        // The Databases page: its lists and fields, the grid as it is held, and the pointer on a
+        // cell or a header.
+        "dbclick" => ui.db_list.click(number(rest).to_u64())
+        "tableclick" => ui.db_tables.click(number(rest).to_u64())
+        "narrow" => { ui.browser.type_field(false, rest); true }
+        "where" => { ui.browser.type_field(true, rest); true }
+        // A cell or a header of a grid: the rows', unless `in N` names another.
+        "cell" => { let w = rest.split(" "); ui.db_grids[0].click(number(w[0]).to_u64(), number(w[1]).to_u64()) }
+        "cellin" => { let w = rest.split(" "); ui.db_grids[number(w[0]).to_u64()].click(number(w[1]).to_u64(), number(w[2]).to_u64()) }
+        "header" => ui.db_grids[0].click_header(number(rest).to_u64())
+        "wherefocus" => { ui.window.focus_filter(ui.browser, true); true }
+        // So many steps across and down the rows' grid and back, each drawn: how many, what one
+        // takes on average and at worst, in ms.
+        "scrollbench" => {
+            let steps = number(rest)
+            let total: u64 = 0
+            let worst: u64 = 0
+            for i in 0..std.num.max(steps, 1).to_u64() {
+                let k = if i < steps.to_u64() / 2 { i } else { steps.to_u64() - i }
+                let began = std.perf.now_ns()
+                ui.db_grids[0].scroll_to((k * 90).to_f64(), (k * 43).to_f64())
+                let took = std.perf.now_ns() - began
+                total += took
+                worst = std.num.max(worst, took)
+            }
+            let n = std.num.max(steps, 1).to_u64()
+            say("$steps ${total / n / 1_000_000}.${total / n / 100_000 % 10} ${worst / 1_000_000}\n")?
+            true
+        }
+        "sqlfocus" => { ui.window.focus_editor(ui.db_sql); true }
+        "gridfocus" => { ui.window.focus_grid(ui.db_grids[0]); true }
+        "grid" => { say(ui.db_grids[if rest == "" { 0 } else { number(rest).to_u64() }].read_out())?; true }
+        "gridscroll" => { let (x, y) = ui.db_grids[0].scrolled(); say("$x $y\n")?; true }
+        "scrollgrid" => { let w = rest.split(" "); ui.db_grids[0].scroll_to(number(w[0]).to_f64(), number(w[1]).to_f64()); true }
+        // Typing in the query's editor or the value's; `\n` is a new line.
+        "sql" => { ui.db_sql.type_text(rest.replace("\\n", "\n")); true }
+        "draft" => { ui.db_value.type_text(rest.replace("\\n", "\n")); true }
+        "editor" => { say("${ui.db_sql.text()}\n")?; true }
+        "shownvalue" => { say("${ui.db_value.text()}\n")?; true }
+        "history" => { ui.db_history.choose(number(rest).to_u64()); true }
         "tab" => ui.tabs.press(number(rest)) || ui.mac_tabs.press(number(rest))
         "find" => { ui.pane.type_search(rest); true }
         "found" => { let (at, all) = ui.log.found(); say("$at of $all\n")?; true }

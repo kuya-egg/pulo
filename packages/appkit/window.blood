@@ -320,7 +320,7 @@ pub fn Window.snapshot(w: Window, path: str) -> bool needs { Ui } {
 }
 
 /// The same as pressing a key: "return", "escape", "up", "down", "command-l", "command-k",
-/// "command-1" or "command-,". For tests.
+/// "command-1", "command-5", "command-c" or "command-,". For tests.
 pub fn Window.press_key(w: Window, name: str) needs { Ui } {
     objc.with_autorelease_pool() {
         let (text, code, held): (str, u16, u64) = match name {
@@ -328,6 +328,9 @@ pub fn Window.press_key(w: Window, name: str) needs { Ui } {
             "command-l" => ("l", 37, 1048576)
             "command-k" => ("k", 40, 1048576)
             "command-1" => ("1", 18, 1048576)
+            "command-return" => ("\r", 36, 1048576)
+            "command-5" => ("5", 23, 1048576)
+            "command-c" => ("c", 8, 1048576)
             "command-," => (",", 43, 1048576)
             "up" => ("\u{f700}", 126, 0)
             "down" => ("\u{f701}", 125, 0)

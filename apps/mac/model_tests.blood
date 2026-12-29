@@ -73,7 +73,7 @@ test "rows are by name, Home is first and shown, This Mac and Settings are last"
     let _ = look(mut m, [project(2, "zoo"), project(1, "notes")], three(), S)
     let titles: Vec<str> = []
     for r in screen(m, S).rows { titles.push(r.title.clone()) }
-    assert titles == ["Home", "Map", "CI", "Kubernetes", "notes", "ant", "bee", "cat", "zoo", "This Mac", "Settings"]
+    assert titles == ["Home", "Map", "CI", "Kubernetes", "Databases", "notes", "ant", "bee", "cat", "zoo", "This Mac", "Settings"]
     assert selected(m) == "Home"
 }
 
@@ -359,7 +359,7 @@ test "a daemon that goes away keeps the rows, says so and is started again, not 
     assert todo.len() == 1
     assert todo[0] is .StartDaemon
     let s = screen(m, 0)
-    assert s.link is .Down { .. } && s.rows.len() == 10 && s.message.contains("can't be reached") && !s.can.stop && !s.can.create
+    assert s.link is .Down { .. } && s.rows.len() == 11 && s.message.contains("can't be reached") && !s.can.stop && !s.can.create
     let lost = the(tick(mut m, 3 * S), "/v1/overview")
     assert answered(mut m, lost, 0, "connection refused", 3 * S).is_empty()
     let lost = the(tick(mut m, 13 * S), "/v1/overview")
@@ -391,7 +391,7 @@ test "a daemon without the overview is not taken for a working one" {
 test "with no project the first thing to do is to add one, which is then selected" {
     let m = new()
     let _ = look(mut m, [], [], S)
-    assert screen(m, 0).message == "No projects yet." && screen(m, 0).rows.len() == 6
+    assert screen(m, 0).message == "No projects yet." && screen(m, 0).rows.len() == 7
     let add = the(asked(mut m, .AddProject { dir: "/src/notes" }, 2 * S), "/v1/projects/open")
     let _ = answered(mut m, add, 200, std.json.encode(client.Opened { project: project(1, "notes"), workspace: "" }), 2 * S)
     assert selected(m) == "notes"

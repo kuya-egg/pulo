@@ -1,0 +1,1468 @@
+/// The Databases page: which database is looked at and how (rows, structure, a query, keys), what
+/// is pending on its rows, and the jobs that ask the daemon for all of it. No AppKit.
+namespace pulo_mac
+
+/// How often the list of databases is asked for, and a job that runs.
+const DB_LIST_NS: u64 = 2_000_000_000
+const DB_JOB_NS: u64 = 100_000_000
+const DB_PAGE_ROWS: i64 = 200
+/// The queries kept of this session.
+const DB_HISTORY: u64 = 20
+
+/// For Redis, `Rows` are its keys and `Query` its command box.
+@derive(Copy, Eq) pub enum DbTab { Rows, Structure, Query }
+
+/// The grids a cell can be looked at in.
+pub const GRID_ROWS: i64 = 0
+pub const GRID_RESULT: i64 = 1
+pub const GRID_KEYS: i64 = 2
+pub const GRID_VALUE: i64 = 3
+
+/// What can be asked of a database, by its place in `loads`.
+const SCHEMA: i64 = 0
+const PAGE: i64 = 1
+const QUERY: i64 = 2
+const SAVE: i64 = 3
+const KEYS: i64 = 4
+const KEY: i64 = 5
+const LOADS: i64 = 6
+
+@derive(Copy, Eq) enum LoadState { Idle, Wanted, Sent, Running, Done, Failed }
+
+/// One thing asked of a database. `tag` tells an answer to an earlier asking from one to this.
+struct Load {
+    state: LoadState = .Idle
+    tag: u64 = 0
+    job: i64 = 0
+    asked: Option<u64> = .None
+    error: str = ""
+    hint: str = ""
+}
+
+/// A row that is to change. `added` rows have no key yet.
+struct Edit {
+    added: bool
+    key: Vec<client.DbCell>
+    delete: bool = false
+    set: Vec<client.DbCell> = []
+}
+
+/// Where the person was going when asked about what is pending.
+enum Leave {
+    Db { workspace: i64, service: str, browse: bool }
+    Table { name: str }
+    ReadOnly
+}
+
+pub struct Dbs {
+    known: bool = false
+    list: Vec<client.Db> = []
+    asked: Option<u64> = .None
+    /// Why the list can't be had.
+    list_failed: str = ""
+    /// The database looked at: none while `service` is "".
+    ws: i64 = 0
+    service: str = ""
+    /// A saved connection to look at once the list has it.
+    want: str = ""
+    tab: DbTab = .Rows
+    /// What narrows the tables.
+    tables_filter: str = ""
+    /// `schema.name`, "" for none.
+    table: str = ""
+    tables: Vec<client.DbTable> = []
+    loads: Vec<Load> = []
+    /// The rows shown, and the table they are of.
+    data: Option<client.DbJob> = .None
+    data_of: str = ""
+    /// What the field over them holds, and what of it they were asked with.
+    typed: str = ""
+    filter: str = ""
+    sort: str = ""
+    down: bool = false
+    offset: i64 = 0
+    /// The cell looked at: its grid, row and column, -1 for none.
+    grid: i64 = 0
+    row: i64 = -1
+    column: i64 = -1
+    copied: bool = false
+    /// What the value's editor holds.
+    draft: str = ""
+    /// Whether changes are let through.
+    write: bool = false
+    edits: Vec<Edit> = []
+    leaving: Option<Leave> = .None
+    /// How often something was clicked that didn't happen yet, so that the switch and the lists
+    /// are put back.
+    asks: u64 = 0
+    saved_note: str = ""
+    /// The editor's text, what was run of this session, newest first, and the last answer.
+    sql: str = ""
+    history: Vec<str> = []
+    result: Option<client.DbJob> = .None
+    began_ns: u64 = 0
+    stopped: bool = false
+    /// Redis: the keys found so far, where to go on from, and the one looked at.
+    keys: Vec<Vec<client.DbValue>> = []
+    keys_next: str = ""
+    key: str = ""
+    key_offset: i64 = 0
+    value: Option<client.DbJob> = .None
+    /// Change whenever a grid's rows or columns do, and `marks` when only what is pending does.
+    gen: u64 = 1
+    marks: u64 = 1
+    result_gen: u64 = 1
+    keys_gen: u64 = 1
+    value_gen: u64 = 1
+}
+
+fn loads() -> Vec<Load> {
+    let out: Vec<Load> = []
+    for _ in 0..LOADS.to_u64() { out.push(Load {}) }
+    out
+}
+
+pub fn new_dbs() -> Dbs { Dbs { loads: loads() } }
+
+// What is on the screen.
+
+/// A database in the list, or with `header` the island its followers belong to.
+@derive(Eq) pub struct DbEntry { pub title: str, pub detail: str, pub header: bool, pub workspace: i64, pub service: str, pub running: bool, pub hue: u64 }
+/// A table in the list, or with `header` a schema's name.
+@derive(Eq) pub struct DbTableEntry { pub title: str, pub detail: str, pub header: bool, pub name: str, pub view: bool }
+/// What can be done about what stands in a grid's place.
+@derive(Copy, Eq) pub enum DbFix { None, Start, Retry, Clear }
+/// What stands in a grid's place. `look` is "busy", "error", "stopped" or "".
+@derive(Eq) pub struct DbNote { pub look: str, pub title: str, pub detail: str, pub fix: DbFix }
+/// A column or an index of the Structure view.
+@derive(Eq) pub struct DbLineView { pub name: str, pub detail: str, pub key: bool, pub refers: bool }
+/// The whole value of the cell that is looked at; `editable` while it can be changed.
+@derive(Eq) pub struct DbValueView { pub title: str, pub text: str, pub note: str, pub editable: bool }
+/// What takes the place beside the lists.
+@derive(Copy, Eq) pub enum DbBody { Page, Grid, Query, Keys }
+@derive(Eq) pub struct DbScreen {
+    pub dbs: Vec<DbEntry>
+    /// Places in `dbs` and `tables`, -1 for none.
+    pub picked: i64
+    pub tables: Vec<DbTableEntry>
+    pub table: i64
+    pub tables_filter: str
+    pub redis: bool
+    pub saved: bool
+    pub tab: DbTab
+    pub body: DbBody
+    /// Which ways of looking there are.
+    pub structure: bool
+    pub query: bool
+    pub open: bool
+    /// The bar that narrows and pages, with what its field holds and says.
+    pub paging: bool
+    pub narrow: bool
+    pub typed: str
+    pub placeholder: str
+    pub count: str
+    pub prev: bool
+    pub next: bool
+    pub more_keys: bool
+    /// The switch, its words, and the buttons beside it.
+    pub switch: bool
+    pub write: bool
+    pub asks: u64
+    pub mode: str
+    pub editable: bool
+    pub can_delete: bool
+    pub delete_word: str
+    pub remark: str
+    pub note: Option<DbNote>
+    pub columns: Vec<DbLineView>
+    pub indexes: Vec<str>
+    /// What the grids show changes with these; `db_grid` gives it.
+    pub gen: u64
+    pub marks: u64
+    pub result_gen: u64
+    pub keys_gen: u64
+    pub value_gen: u64
+    pub sort: i64
+    pub down: bool
+    pub grid: i64
+    pub row: i64
+    pub column: i64
+    pub value: Option<DbValueView>
+    /// The query pane.
+    pub sql: str
+    pub history: Vec<str>
+    pub running: bool
+    pub status: str
+    pub bad: bool
+    /// Words in the place of the result, "" when its grid shows.
+    pub result_words: str
+    /// The keys' lower half.
+    pub key_title: str
+    pub key_shown: bool
+    /// What is pending, one change a line.
+    pub pending: Vec<str>
+    pub saving: bool
+    pub save_error: str
+}
+
+/// A value of a grid: `look` 0 as it is, 1 NULL, 2 an empty text, 3 cut off, 4 the default;
+/// `pending` 0 nothing, 1 changed, 2 deleted; `lead` words in front of it.
+@derive(Eq) pub struct DbGridCell { pub text: str, pub look: i64, pub pending: i64 = 0, pub lead: str = "" }
+pub struct DbGrid { pub names: Vec<str>, pub widths: Vec<i64>, pub rows: Vec<Vec<DbGridCell>> }
+
+// Looking things up.
+
+fn db_of(m: Model) -> Option<u64> {
+    if m.dbs.service == "" { return .None }
+    m.dbs.list.find_index { d => d.workspace == m.dbs.ws && d.service == m.dbs.service }
+}
+
+fn db_is(m: Model, kind: str) -> bool { if db_of(m) is .Some(i) { m.dbs.list[i].kind == kind } else { false } }
+
+/// Whether the database can be asked anything.
+fn db_up(m: Model) -> bool {
+    if db_of(m) is .Some(i) { m.dbs.list[i].running && m.dbs.list[i].kind != "other" } else { false }
+}
+
+fn db_kind(kind: str) -> str {
+    match kind { "postgres" => "Postgres", "redis" => "Redis", _ => "Database" }
+}
+
+fn table_key(t: client.DbTable) -> str { "${t.schema}.${t.name}" }
+
+fn shown_table(name: str) -> str { if name.starts_with("public.") { client.clean(name[7..name.len()], false) } else { client.clean(name, false) } }
+
+fn table_at(m: Model) -> Option<u64> { m.dbs.tables.find_index { t => table_key(t) == m.dbs.table } }
+
+fn loading(m: Model, kind: i64) -> bool {
+    let s = m.dbs.loads[kind.to_u64()].state
+    s == .Wanted || s == .Sent || s == .Running
+}
+
+// Jobs.
+
+fn job_body(m: Model, kind: i64) -> str {
+    let o = client.DbOrder { workspace: m.dbs.ws, service: m.dbs.service.clone(), kind: "schema", table: "", sql: "", filter: "", sort: "", down: false, offset: 0, limit: DB_PAGE_ROWS, write: false, changes: [] }
+    match kind {
+        PAGE => {
+            o.kind = "rows"
+            o.table = m.dbs.table.clone()
+            o.filter = m.dbs.filter.clone()
+            o.sort = m.dbs.sort.clone()
+            o.down = m.dbs.down
+            o.offset = m.dbs.offset
+        }
+        QUERY => {
+            o.kind = "query"
+            o.sql = m.dbs.sql.trim().clone()
+            o.write = m.dbs.write
+        }
+        SAVE => {
+            o.kind = "change"
+            o.write = true
+            o.changes = changes(m)
+        }
+        KEYS => {
+            o.kind = "keys"
+            o.filter = m.dbs.filter.clone()
+            o.table = m.dbs.keys_next.clone()
+        }
+        KEY => {
+            o.kind = "key"
+            o.table = m.dbs.key.clone()
+            o.offset = m.dbs.key_offset
+        }
+        _ => {}
+    }
+    std.json.encode(o)
+}
+
+/// Gives up on a job, so that the database stops working at it.
+fn give_up(mut m: Model, mut out: Vec<Do>, job: i64) {
+    if job <= 0 { return }
+    let _ = send(mut m, mut out, post(.DbStop, "/v1/dbs/jobs/$job/stop", "{}"))
+}
+
+/// Forgets what a load had and asks again, or with `again` false only forgets. What still runs is
+/// stopped.
+fn renew(mut m: Model, mut out: Vec<Do>, kind: i64, again: bool) {
+    let i = kind.to_u64()
+    if m.dbs.loads[i].state == .Running { let job = m.dbs.loads[i].job; give_up(mut m, mut out, job) }
+    m.dbs.loads[i].tag += 1
+    m.dbs.loads[i].job = 0
+    m.dbs.loads[i].asked = .None
+    m.dbs.loads[i].error = ""
+    m.dbs.loads[i].hint = ""
+    m.dbs.loads[i].state = if again { .Wanted } else { .Idle }
+}
+
+fn no_cursor(mut m: Model) {
+    m.dbs.row = -1
+    m.dbs.column = -1
+    m.dbs.copied = false
+    m.dbs.draft = ""
+}
+
+/// The rows again, after another table, order or page.
+fn ask_rows(mut m: Model, mut out: Vec<Do>) {
+    let again = m.dbs.table != ""
+    renew(mut m, mut out, PAGE, again)
+    if m.dbs.grid == GRID_ROWS { no_cursor(mut m) }
+}
+
+fn drop_rows(mut m: Model) {
+    m.dbs.data = .None
+    m.dbs.data_of = ""
+    no_cursor(mut m)
+    m.dbs.gen += 1
+}
+
+/// The keys that fit the pattern, from the start.
+fn ask_keys(mut m: Model, mut out: Vec<Do>) {
+    m.dbs.keys = []
+    m.dbs.keys_next = ""
+    m.dbs.keys_gen += 1
+    open_key(mut m, mut out, "")
+    renew(mut m, mut out, KEYS, true)
+}
+
+fn open_key(mut m: Model, mut out: Vec<Do>, key: str) {
+    m.dbs.key = key.clone()
+    m.dbs.key_offset = 0
+    m.dbs.value = .None
+    m.dbs.value_gen += 1
+    if m.dbs.grid == GRID_VALUE { no_cursor(mut m) }
+    renew(mut m, mut out, KEY, key != "")
+}
+
+/// Another table: from its start, in its own order.
+fn open_table(mut m: Model, mut out: Vec<Do>, name: str) {
+    if m.dbs.table == name { return }
+    m.dbs.table = name.clone()
+    m.dbs.edits = []
+    m.dbs.saved_note = ""
+    renew(mut m, mut out, SAVE, false)
+    m.dbs.typed = ""
+    m.dbs.filter = ""
+    m.dbs.sort = ""
+    m.dbs.down = false
+    m.dbs.offset = 0
+    drop_rows(mut m)
+    ask_rows(mut m, mut out)
+}
+
+/// Another database: nothing of the last one stays, and it is only read.
+fn open_db(mut m: Model, mut out: Vec<Do>, ws: i64, service: str) {
+    if m.dbs.ws == ws && m.dbs.service == service { return }
+    m.dbs.ws = ws
+    m.dbs.service = service.clone()
+    forget_db(mut m, mut out)
+}
+
+fn forget_db(mut m: Model, mut out: Vec<Do>) {
+    for kind in 0..LOADS { renew(mut m, mut out, kind, false) }
+    m.dbs.tab = .Rows
+    m.dbs.write = false
+    m.dbs.edits = []
+    m.dbs.leaving = .None
+    m.dbs.saved_note = ""
+    m.dbs.result = .None
+    m.dbs.result_gen += 1
+    m.dbs.stopped = false
+    m.dbs.tables = []
+    m.dbs.table = ""
+    m.dbs.tables_filter = ""
+    m.dbs.typed = ""
+    m.dbs.filter = ""
+    m.dbs.sort = ""
+    m.dbs.down = false
+    m.dbs.offset = 0
+    m.dbs.keys = []
+    m.dbs.keys_next = ""
+    m.dbs.keys_gen += 1
+    m.dbs.key = ""
+    m.dbs.value = .None
+    m.dbs.value_gen += 1
+    m.dbs.grid = GRID_ROWS
+    drop_rows(mut m)
+}
+
+/// Keeps what is looked at in step with the list: something is picked when there is something, and a
+/// database that runs is read.
+fn settle_db(mut m: Model, mut out: Vec<Do>) {
+    if !m.dbs.known { return }
+    if m.dbs.want != "" {
+        let want = m.dbs.want.clone()
+        if (m.dbs.list.any { d => d.workspace == 0 && d.service == want }) {
+            m.dbs.want = ""
+            open_db(mut m, mut out, 0, want)
+        }
+    }
+    if db_of(m) is .None {
+        // The first that can be browsed, so that a newcomer sees rows at once.
+        let first = m.dbs.list.find_index { d => d.running && d.kind == "postgres" }
+            ?? m.dbs.list.find_index { d => d.running } ?? 0
+        if first < m.dbs.list.len() {
+            let d = m.dbs.list[first].clone()
+            open_db(mut m, mut out, d.workspace, d.service)
+        } else {
+            m.dbs.ws = 0
+            m.dbs.service = ""
+            forget_db(mut m, mut out)
+        }
+    }
+    let .Some(i) = db_of(m) else { return }
+    let idle = m.dbs.loads[SCHEMA.to_u64()].state == .Idle
+    if !m.dbs.list[i].running {
+        if !idle || m.dbs.loads[KEYS.to_u64()].state != .Idle { forget_db(mut m, mut out) }
+    } else if m.dbs.list[i].kind == "postgres" {
+        if idle { renew(mut m, mut out, SCHEMA, true) }
+    } else if m.dbs.list[i].kind == "redis" && m.dbs.loads[KEYS.to_u64()].state == .Idle {
+        ask_keys(mut m, mut out)
+    }
+}
+
+/// Sends what is wanted, and looks at what runs.
+fn db_step(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    if !(m.link is .Up) { return }
+    for kind in 0..LOADS { step_load(mut m, mut out, kind, now_ns) }
+}
+
+fn step_load(mut m: Model, mut out: Vec<Do>, kind: i64, now_ns: u64) {
+    let i = kind.to_u64()
+    let (state, tag, job, asked) = (m.dbs.loads[i].state, m.dbs.loads[i].tag, m.dbs.loads[i].job, m.dbs.loads[i].asked)
+    let f = match state {
+        .Wanted => post(.DbJob, "/v1/dbs/jobs", job_body(m, kind))
+        .Running if due(asked, DB_JOB_NS, now_ns) => get(.DbJob, "/v1/dbs/jobs/$job")
+        _ => { return }
+    }
+    f.from = "$tag"
+    f.project = kind
+    let posts = state == .Wanted
+    if !send(mut m, mut out, move f) { return }
+    m.dbs.loads[i].state = if posts { .Sent } else { .Running }
+    m.dbs.loads[i].asked = .Some(now_ns)
+}
+
+fn db_tick(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    let looks = m.selected is .Databases || (m.selected is .Workspace && m.tab == .Overview)
+    if looks && due(m.dbs.asked, DB_LIST_NS, now_ns) && send(mut m, mut out, get(.DbList, "/v1/dbs")) { m.dbs.asked = .Some(now_ns) }
+    db_step(mut m, mut out, now_ns)
+}
+
+fn take_list(mut m: Model, mut out: Vec<Do>, body: str) {
+    let .Ok(got) = try std.json.decode<client.DbList>(body) else { m.dbs.list_failed = "The daemon's list wasn't understood."; return }
+    m.dbs.list = got.dbs.clone()
+    // The islands in the sidebar's order, then the saved connections.
+    let order: Vec<i64> = []
+    for r in rows(m) { if r.page is .Workspace { id } { order.push(id) } }
+    m.dbs.list.sort_by_key { d => (order.find_index { id => id == d.workspace } ?? order.len(), counted(d.service)) }
+    m.dbs.known = true
+    m.dbs.list_failed = ""
+    if m.selected is .Databases { settle_db(mut m, mut out) }
+}
+
+fn db_list_answer(mut m: Model, mut out: Vec<Do>, status: u64, body: str) {
+    if status == 404 {
+        m.dbs.list_failed = "The daemon that runs is an older Pulo. Run 'pulo daemon stop' in Terminal, then press Try Again."
+        return
+    }
+    if status == 200 { take_list(mut m, mut out, body) }
+}
+
+fn failed_job(error: str, hint: str) -> client.DbJob {
+    client.DbJob { id: 0, status: "failed", columns: [], rows: [], more: false, next: "", affected: 0, ms: 0, tables: [], error: error.clone(), hint: hint.clone(), note: "" }
+}
+
+/// What an answer about a job says, whether or not it is one.
+fn job_of(f: Flight, status: u64, body: str) -> client.DbJob {
+    if status == 0 { return failed_job("Pulo's daemon didn't answer.", "Press Try Again.") }
+    if status == 404 && f.method == "GET" { return failed_job("The daemon forgot this query.", "It may have restarted. Press Try Again.") }
+    if status < 200 || status >= 300 {
+        return match refusal(body) {
+            .Some(p) => failed_job(p.message, app_words(p.hint))
+            .None => failed_job("The daemon answered with HTTP $status.", "See daemon.log in Pulo's folder.")
+        }
+    }
+    match try std.json.decode<client.DbJob>(body) {
+        .Ok(j) => j.clone()
+        .Err(_) => failed_job("The daemon's answer wasn't understood.", "Press Try Again.")
+    }
+}
+
+/// The answer to asking for something of the database, or to looking at the job since.
+fn db_job_answer(mut m: Model, mut out: Vec<Do>, f: Flight, status: u64, body: str) {
+    let kind = f.project
+    let i = kind.to_u64()
+    let job = job_of(f, status, body)
+    if f.from != "${m.dbs.loads[i].tag}" {
+        // Asked for and already not wanted: stop it.
+        if job.status == "running" { give_up(mut m, mut out, job.id) }
+        return
+    }
+    let state: LoadState = match job.status { "running" => .Running, "done" => .Done, _ => .Failed }
+    let stopped = job.status == "stopped"
+    m.dbs.loads[i].state = state
+    m.dbs.loads[i].job = job.id
+    m.dbs.loads[i].error = if state != .Failed { "" } else { client.clean(if job.error != "" { job.error.clone() } else { "The query was stopped." }, true) }
+    // The daemon's words for the switch are the command line's.
+    m.dbs.loads[i].hint = if state != .Failed { "" } else { client.clean(job.hint, true).replace("This job only reads. ", "").replace("Turn on writing", "Turn on Allow Changes") }
+    // A page is only ever read, whatever the switch says.
+    if kind == PAGE && state == .Failed && job.error.contains("read-only") {
+        m.dbs.loads[i].hint = "Reading it would change data, so it can't be shown here."
+    }
+    if kind == QUERY {
+        if state == .Running { return }
+        m.dbs.stopped = stopped
+        if state == .Done { take_result(mut m, mut out, move job) }
+        return
+    }
+    if state == .Done {
+        match kind {
+            SCHEMA => take_tables(mut m, mut out, job)
+            PAGE => take_rows(mut m, move job)
+            SAVE => saved(mut m, mut out, job)
+            KEYS => {
+                for row in job.rows { m.dbs.keys.push(row.clone()) }
+                m.dbs.keys_next = job.next.clone()
+                m.dbs.keys_gen += 1
+            }
+            KEY => {
+                m.dbs.value = .Some(move job)
+                m.dbs.value_gen += 1
+            }
+            _ => {}
+        }
+    } else if state == .Failed && kind == PAGE {
+        drop_rows(mut m)
+    }
+}
+
+fn take_tables(mut m: Model, mut out: Vec<Do>, job: client.DbJob) {
+    m.dbs.tables = job.tables.clone()
+    m.dbs.tables.sort_by_key { t => (t.schema != "public", t.schema.clone(), counted(t.name)) }
+    if table_at(m) is .None {
+        // The first that holds something, so that there is something to see.
+        let at = m.dbs.tables.find_index { t => t.rows > 0 } ?? 0
+        let first = if at < m.dbs.tables.len() { table_key(m.dbs.tables[at]) } else { "" }
+        open_table(mut m, mut out, first)
+    } else if m.dbs.loads[PAGE.to_u64()].state == .Idle || m.dbs.loads[PAGE.to_u64()].state == .Failed {
+        ask_rows(mut m, mut out)
+    }
+}
+
+fn take_rows(mut m: Model, move job: client.DbJob) {
+    m.dbs.data = .Some(move job)
+    m.dbs.data_of = m.dbs.table.clone()
+    if m.dbs.grid == GRID_ROWS { no_cursor(mut m) }
+    m.dbs.gen += 1
+}
+
+fn saved(mut m: Model, mut out: Vec<Do>, job: client.DbJob) {
+    let n = m.dbs.edits.len()
+    m.dbs.edits = []
+    m.dbs.marks += 1
+    let words = if n == 1 { "Saved 1 change." } else { "Saved $n changes." }
+    m.dbs.saved_note = if job.note == "" { words } else { "$words ${client.clean(job.note, false)}" }
+    ask_rows(mut m, mut out)
+}
+
+fn take_result(mut m: Model, mut out: Vec<Do>, move job: client.DbJob) {
+    // What a change did shows in the rows, the tables and the keys.
+    let changed = m.dbs.write && job.columns.is_empty()
+    m.dbs.result = .Some(move job)
+    m.dbs.result_gen += 1
+    if m.dbs.grid == GRID_RESULT { no_cursor(mut m) }
+    if !changed { return }
+    if db_is(m, "redis") { ask_keys(mut m, mut out) }
+    else {
+        renew(mut m, mut out, SCHEMA, true)
+        if m.dbs.table != "" { ask_rows(mut m, mut out) }
+    }
+}
+
+// Editing.
+
+/// Why the shown rows can't be changed, "" when they can.
+fn not_editable(m: Model) -> str {
+    let .Some(i) = table_at(m) else { return "No table is picked." }
+    let t = m.dbs.tables[i].clone()
+    let name = shown_table(m.dbs.table)
+    if t.kind != "table" { return "$name is a ${client.clean(t.kind, false)}, so it can't be edited here. Change the tables it reads, or write a query." }
+    let keys = (t.columns.any { c => c.key })
+    if !keys { return "$name has no primary key, so one row can't be told from another. Change it with a query." }
+    let .Some(d) = m.dbs.data else { return "The rows aren't here yet." }
+    for c in t.columns { if c.key && !(d.columns.any { x => x.name == c.name }) { return "$name's primary key isn't among the columns, so it can't be edited here." } }
+    ""
+}
+
+/// Whether the shown rows can be edited now.
+fn editable(m: Model) -> bool {
+    m.dbs.write && db_up(m) && m.dbs.data_of == m.dbs.table && not_editable(m) == "" && !loading(m, SAVE)
+}
+
+/// The key of the `row`th row of the data, `.None` when it can't be told exactly.
+fn key_of(m: Model, row: u64) -> Option<Vec<client.DbCell>> {
+    let .Some(d) = m.dbs.data else { return .None }
+    let .Some(t) = table_at(m) else { return .None }
+    if row >= d.rows.len() { return .None }
+    let out: Vec<client.DbCell> = []
+    for c in m.dbs.tables[t].columns {
+        if !c.key { continue }
+        let .Some(at) = d.columns.find_index { x => x.name == c.name } else { return .None }
+        if at >= d.rows[row].len() || d.rows[row][at].cut { return .None }
+        out.push(client.DbCell { column: c.name.clone(), value: d.rows[row][at].text.clone(), null: d.rows[row][at].null })
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+fn same_key(a: Vec<client.DbCell>, b: Vec<client.DbCell>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].column != b[i].column || a[i].value != b[i].value || a[i].null != b[i].null { return false } }
+    true
+}
+
+/// How many rows the data has, under which the added ones stand.
+fn data_rows(m: Model) -> u64 { if m.dbs.data is .Some(d) { d.rows.len() } else { 0 } }
+
+/// The pending change of the grid's `row`th row, if it has one.
+fn edit_of(m: Model, row: u64) -> Option<u64> {
+    let n = data_rows(m)
+    if row >= n {
+        let added: u64 = 0
+        for i in 0..m.dbs.edits.len() {
+            if !m.dbs.edits[i].added { continue }
+            if added == row - n { return .Some(i) }
+            added += 1
+        }
+        return .None
+    }
+    let .Some(key) = key_of(m, row) else { return .None }
+    m.dbs.edits.find_index { e => !e.added && same_key(e.key, key) }
+}
+
+/// The grid's rows: the data's, then the added ones.
+fn grid_rows(m: Model) -> u64 {
+    let n = data_rows(m)
+    for e in m.dbs.edits { if e.added { n += 1 } }
+    n
+}
+
+fn pending_value(e: Edit, column: str) -> Option<client.DbCell> {
+    if (e.set.find_index { c => c.column == column }) is .Some(i) { .Some(e.set[i].clone()) } else { .None }
+}
+
+/// The cell at this place of the rows as they would be: the value, whether it is one that was set,
+/// and `.None` for a column of an added row that the database fills in.
+fn rows_cell(m: Model, row: u64, column: u64) -> (Option<client.DbValue>, bool) {
+    let .Some(d) = m.dbs.data else { return (.None, false) }
+    if column >= d.columns.len() { return (.None, false) }
+    if edit_of(m, row) is .Some(at) {
+        if pending_value(m.dbs.edits[at], d.columns[column].name) is .Some(c) {
+            return (.Some(client.DbValue { text: c.value.clone(), null: c.null, cut: false }), true)
+        }
+    }
+    if row < d.rows.len() && column < d.rows[row].len() { (.Some(d.rows[row][column].clone()), false) } else { (.None, false) }
+}
+
+/// Puts `value` in the cell looked at, as a change that waits to be saved.
+fn stage(mut m: Model, value: str, null: bool) {
+    if !editable(m) || m.dbs.grid != GRID_ROWS || m.dbs.row < 0 || m.dbs.column < 0 { return }
+    let .Some(d) = m.dbs.data else { return }
+    let (row, column) = (m.dbs.row.to_u64(), m.dbs.column.to_u64())
+    if column >= d.columns.len() || row >= grid_rows(m) { return }
+    let name = d.columns[column].name.clone()
+    if row < d.rows.len() && column < d.rows[row].len() && d.rows[row][column].cut { return }
+    let at = if edit_of(m, row) is .Some(i) { i } else {
+        let .Some(key) = key_of(m, row) else { return }
+        m.dbs.edits.push(Edit { added: false, key: move key })
+        m.dbs.edits.len() - 1
+    }
+    if m.dbs.edits[at].delete { return }
+    m.dbs.edits[at].set.retain { c => c.column != name }
+    // What it already is is no change.
+    let unchanged = row < d.rows.len() && column < d.rows[row].len() && d.rows[row][column].null == null && (null || d.rows[row][column].text == value)
+    if !unchanged { m.dbs.edits[at].set.push(client.DbCell { column: move name, value: if null { "" } else { value.clone() }, null: null }) }
+    if !m.dbs.edits[at].added && m.dbs.edits[at].set.is_empty() { let _ = std.Vec.remove(mut m.dbs.edits, at) catch { std.NotFound { .. } => { return } } }
+    m.dbs.draft = if null { "" } else { value.clone() }
+    m.dbs.copied = false
+    m.dbs.saved_note = ""
+    renew_save(mut m)
+    m.dbs.marks += 1
+}
+
+/// The last failure to save is about what was pending then.
+fn renew_save(mut m: Model) {
+    let i = SAVE.to_u64()
+    m.dbs.loads[i].state = .Idle
+    m.dbs.loads[i].tag += 1
+    m.dbs.loads[i].error = ""
+    m.dbs.loads[i].hint = ""
+}
+
+fn add_row(mut m: Model) {
+    if !editable(m) { return }
+    let .Some(d) = m.dbs.data else { return }
+    if d.columns.is_empty() { return }
+    m.dbs.edits.push(Edit { added: true, key: [] })
+    m.dbs.marks += 1
+    renew_save(mut m)
+    look_at(mut m, GRID_ROWS, grid_rows(m).to_i64() - 1, 0, false)
+}
+
+/// Marks the row looked at to be deleted, or takes the mark away; an added row just goes.
+fn delete_row(mut m: Model) {
+    if !editable(m) || m.dbs.grid != GRID_ROWS || m.dbs.row < 0 || m.dbs.row.to_u64() >= grid_rows(m) { return }
+    let row = m.dbs.row.to_u64()
+    if edit_of(m, row) is .Some(at) {
+        if m.dbs.edits[at].added { let _ = std.Vec.remove(mut m.dbs.edits, at) catch { std.NotFound { .. } => { return } }; no_cursor(mut m) }
+        else if m.dbs.edits[at].delete && m.dbs.edits[at].set.is_empty() { let _ = std.Vec.remove(mut m.dbs.edits, at) catch { std.NotFound { .. } => { return } } }
+        else { m.dbs.edits[at].delete = !m.dbs.edits[at].delete }
+    } else {
+        let .Some(key) = key_of(m, row) else { return }
+        m.dbs.edits.push(Edit { added: false, key: move key, delete: true })
+    }
+    m.dbs.saved_note = ""
+    renew_save(mut m)
+    m.dbs.marks += 1
+    if m.dbs.row >= 0 { let (r, c) = (m.dbs.row, m.dbs.column); look_at(mut m, GRID_ROWS, r, c, false) }
+}
+
+/// What is sent to save all of it.
+fn changes(m: Model) -> Vec<client.DbChange> {
+    let out: Vec<client.DbChange> = []
+    for e in m.dbs.edits {
+        let action = if e.added { "insert" } else if e.delete { "delete" } else { "update" }
+        let set: Vec<client.DbCell> = if e.delete { [] } else { e.set.clone() }
+        out.push(client.DbChange { action: action.clone(), table: m.dbs.table.clone(), key: e.key.clone(), set: move set })
+    }
+    out
+}
+
+fn short_value(text: str, null: bool) -> str {
+    if null { return "NULL" }
+    let end = std.num.min(text.len(), 32)
+    while end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    let shown = client.clean(text[0..end], false)
+    "'$shown${if end < text.len() { "…" } else { "" }}'"
+}
+
+fn said_cells(cells: Vec<client.DbCell>, between: str) -> str {
+    let out: Vec<str> = []
+    for c in cells { out.push("${client.clean(c.column, false)} = ${short_value(c.value, c.null)}") }
+    std.text.join(out, between)
+}
+
+/// What is pending, a change a line.
+fn pending_lines(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    let table = shown_table(m.dbs.table)
+    for e in m.dbs.edits {
+        if e.added {
+            out.push("Add to $table: ${if e.set.is_empty() { "a row of defaults" } else { said_cells(e.set, ", ") }}")
+        } else if e.delete {
+            out.push("Delete from $table where ${said_cells(e.key, " and ")}")
+        } else {
+            out.push("Change $table where ${said_cells(e.key, " and ")}: ${said_cells(e.set, ", ")}")
+        }
+    }
+    out
+}
+
+/// Looks at a cell of a grid, with `copy` its value going to the clipboard.
+fn look_at(mut m: Model, grid: i64, row: i64, column: i64, copy: bool) {
+    m.dbs.grid = grid
+    m.dbs.row = row
+    m.dbs.column = column
+    m.dbs.copied = false
+    let (value, _) = cell_at_cursor(m)
+    m.dbs.draft = if value is .Some(v) && !v.null { v.text.clone() } else { "" }
+    m.dbs.copied = copy && (value is .Some(v) && !v.null)
+}
+
+/// The value under the cursor, and whether it is pending.
+fn cell_at_cursor(m: Model) -> (Option<client.DbValue>, bool) {
+    let (row, column) = (m.dbs.row, m.dbs.column)
+    if row < 0 || column < 0 { return (.None, false) }
+    let (row, column) = (row.to_u64(), column.to_u64())
+    if m.dbs.grid == GRID_ROWS { return rows_cell(m, row, column) }
+    if m.dbs.grid == GRID_RESULT && m.dbs.result is .Some(d) && row < d.rows.len() && column < d.rows[row].len() { return (.Some(d.rows[row][column].clone()), false) }
+    if m.dbs.grid == GRID_VALUE && m.dbs.value is .Some(d) && row < d.rows.len() && column < d.rows[row].len() { return (.Some(d.rows[row][column].clone()), false) }
+    (.None, false)
+}
+
+// Saved connections.
+
+/// Whether a saved connection can be called `name`, as the daemon checks it.
+fn connection_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    b.len() >= 1 && b.len() <= 31 && b[0] >= 97 && b[0] <= 122 && b.all { c => (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 }
+}
+
+/// A name a saved connection can have, made of what the database is called: `PostgreSQL 18` is
+/// `postgresql-18`.
+fn made_name(said: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(std.text.ascii_lower_str(said.clone())) {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57 && !out.is_empty()) { out.push_byte(c) }
+        else if !out.is_empty() && out.len() < 31 && out.view_of()[out.len() - 1] != 45 { out.push_byte(45) }
+        if out.len() >= 31 { break }
+    }
+    let s = out.to_str() ?? ""
+    while s.ends_with("-") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn save_connection(mut m: Model, mut out: Vec<Do>, name: str, url: str) {
+    let name = name.trim().clone()
+    let url = url.trim().clone()
+    if !(m.link is .Up) { alert(mut out, "Couldn't save the connection", "Pulo's daemon can't be reached. Try again once it answers."); return }
+    if !connection_name(name) {
+        alert(mut out, "Couldn't save the connection", "Give it a name of small letters, numbers and dashes that starts with a letter, such as local-postgres.")
+        return
+    }
+    if url == "" { alert(mut out, "Couldn't save the connection", "Paste its address, such as postgres://user@localhost:5432/mydb."); return }
+    let f = post(.DbSaveConn, "/v1/dbs/saved", std.json.encode(client.DbSaved { name: name.clone(), url: url.clone() }))
+    f.name = move name
+    let _ = send(mut m, mut out, move f)
+}
+
+// What the person did.
+
+/// Asks before what is pending is thrown away. True when it asked.
+fn holds_edits(mut m: Model, mut out: Vec<Do>, move to: Leave) -> bool {
+    if m.dbs.edits.is_empty() { return false }
+    let n = m.dbs.edits.len()
+    m.dbs.leaving = .Some(move to)
+    m.dbs.asks += 1
+    out.push(.Confirm {
+        title: if n == 1 { "Discard 1 change?" } else { "Discard $n changes?" }
+        text: "What is pending on ${shown_table(m.dbs.table)} hasn't been saved."
+        button: "Discard"
+        then: .DbDiscardSure
+    })
+    true
+}
+
+fn leave(mut m: Model, mut out: Vec<Do>, move to: Leave) {
+    match to {
+        .Db { workspace, service, browse } => {
+            if browse { go(mut m, .Databases) }
+            open_db(mut m, mut out, workspace, service)
+            settle_db(mut m, mut out)
+            if browse { m.dbs.tab = .Rows }
+        }
+        .Table { name } => open_table(mut m, mut out, name)
+        .ReadOnly => m.dbs.write = false
+    }
+}
+
+fn run_query(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    if !db_up(m) || !(m.link is .Up) || loading(m, QUERY) { return }
+    let text = m.dbs.sql.trim().clone()
+    if text == "" { return }
+    m.dbs.history.retain { h => h != text }
+    let history: Vec<str> = [text.clone()]
+    for h in m.dbs.history { if history.len() < DB_HISTORY { history.push(h.clone()) } }
+    m.dbs.history = move history
+    m.dbs.result = .None
+    m.dbs.result_gen += 1
+    m.dbs.stopped = false
+    m.dbs.began_ns = now_ns
+    if m.dbs.grid == GRID_RESULT { no_cursor(mut m) }
+    renew(mut m, mut out, QUERY, true)
+}
+
+fn stop_query(mut m: Model, mut out: Vec<Do>) {
+    let i = QUERY.to_u64()
+    if m.dbs.loads[i].state == .Running { let job = m.dbs.loads[i].job; give_up(mut m, mut out, job) }
+    else if loading(m, QUERY) {
+        // Not started yet, as far as is known: what it answers is stopped.
+        renew(mut m, mut out, QUERY, false)
+        m.dbs.stopped = true
+    }
+}
+
+fn db_asked(mut m: Model, mut out: Vec<Do>, a: Ask, now_ns: u64) {
+    match a {
+        .DbBrowse { workspace, service } => {
+            let other = workspace != m.dbs.ws || service != m.dbs.service
+            go(mut m, .Databases)
+            if other && holds_edits(mut m, mut out, .Db { workspace: workspace, service: service.clone(), browse: true }) { return }
+            leave(mut m, mut out, .Db { workspace: workspace, service: service.clone(), browse: true })
+        }
+        .DbPick { workspace, service } => {
+            let other = workspace != m.dbs.ws || service != m.dbs.service
+            if other && holds_edits(mut m, mut out, .Db { workspace: workspace, service: service.clone(), browse: false }) { return }
+            leave(mut m, mut out, .Db { workspace: workspace, service: service.clone(), browse: false })
+        }
+        .DbTable { name } => {
+            if name != m.dbs.table && holds_edits(mut m, mut out, .Table { name: name.clone() }) { return }
+            open_table(mut m, mut out, name)
+        }
+        .DbDiscardSure => {
+            m.dbs.edits = []
+            m.dbs.marks += 1
+            renew_save(mut m)
+            no_cursor(mut m)
+            if std.mem.replace(mut m.dbs.leaving, .None) is .Some(to) { leave(mut m, mut out, to) }
+        }
+        .DbNarrowTables { text } => m.dbs.tables_filter = text.clone()
+        .DbShow { tab } => {
+            if tab == .Structure && !db_is(m, "postgres") { return }
+            if m.dbs.tab != tab { no_cursor(mut m) }
+            m.dbs.tab = tab
+        }
+        .DbTyped { text } => m.dbs.typed = text.clone()
+        .DbApply => {
+            let filter = m.dbs.typed.trim().clone()
+            if db_is(m, "redis") {
+                if filter != m.dbs.filter || m.dbs.loads[KEYS.to_u64()].state == .Failed { m.dbs.filter = move filter; ask_keys(mut m, mut out) }
+            } else if filter != m.dbs.filter || m.dbs.loads[PAGE.to_u64()].state == .Failed {
+                m.dbs.filter = move filter
+                m.dbs.offset = 0
+                ask_rows(mut m, mut out)
+            }
+        }
+        .DbClear => {
+            m.dbs.typed = ""
+            if m.dbs.filter != "" {
+                m.dbs.filter = ""
+                m.dbs.offset = 0
+                if db_is(m, "redis") { ask_keys(mut m, mut out) } else { ask_rows(mut m, mut out) }
+            }
+        }
+        .DbSort { column } => {
+            let name: Option<str> = if m.dbs.data is .Some(d) && column >= 0 && column.to_u64() < d.columns.len() { .Some(d.columns[column.to_u64()].name.clone()) } else { .None }
+            let .Some(name) = name else { return }
+            m.dbs.down = m.dbs.sort == name && !m.dbs.down
+            m.dbs.sort = name.clone()
+            m.dbs.offset = 0
+            ask_rows(mut m, mut out)
+        }
+        .DbTurn { by } => {
+            let redis = db_is(m, "redis")
+            let shown = if redis { if m.dbs.value is .Some(d) { d.more } else { false } }
+                else { if m.dbs.data is .Some(d) { d.more } else { false } }
+            let at = if redis { m.dbs.key_offset } else { m.dbs.offset }
+            let to = std.num.max(at + by * DB_PAGE_ROWS, 0)
+            if to == at || (by > 0 && !shown) { return }
+            if redis {
+                m.dbs.key_offset = to
+                if m.dbs.grid == GRID_VALUE { no_cursor(mut m) }
+                renew(mut m, mut out, KEY, true)
+            } else {
+                m.dbs.offset = to
+                ask_rows(mut m, mut out)
+            }
+        }
+        .DbMoreKeys => { if m.dbs.keys_next != "" && !loading(m, KEYS) { renew(mut m, mut out, KEYS, true) } }
+        .DbRefresh => {
+            m.dbs.asked = .None
+            if m.dbs.list_failed != "" { m.dbs.list_failed = "" }
+            m.dbs.saved_note = ""
+            if db_is(m, "redis") { if m.dbs.loads[KEYS.to_u64()].state != .Idle { ask_keys(mut m, mut out) } }
+            else {
+                if m.dbs.loads[SCHEMA.to_u64()].state != .Idle { renew(mut m, mut out, SCHEMA, true) }
+                if m.dbs.table != "" { ask_rows(mut m, mut out) }
+            }
+        }
+        .DbStart => {
+            let id = m.dbs.ws
+            if ws_at(m, id) is .Some(i) {
+                let w = m.workspaces[i].clone()
+                if m.link is .Up && !busy(m, w) && trusted(m, w.project) { let _ = send(mut m, mut out, action(w, .Start, "start", "{}")) }
+                else { not_now(mut out, "start", w) }
+            }
+        }
+        .DbCell { grid, row, column, copy } => {
+            if row < 0 || column < 0 { return }
+            if grid == GRID_KEYS {
+                if row.to_u64() >= m.dbs.keys.len() || m.dbs.keys[row.to_u64()].is_empty() { return }
+                let key = m.dbs.keys[row.to_u64()][0].text.clone()
+                look_at(mut m, GRID_KEYS, row, column, false)
+                if key != m.dbs.key { open_key(mut m, mut out, key) }
+                return
+            }
+            let there = if grid == GRID_ROWS { row.to_u64() < grid_rows(m) && (if m.dbs.data is .Some(d) { column.to_u64() < d.columns.len() } else { false }) }
+                else if grid == GRID_RESULT { if m.dbs.result is .Some(d) { row.to_u64() < d.rows.len() && column.to_u64() < d.columns.len() } else { false } }
+                else { if m.dbs.value is .Some(d) { row.to_u64() < d.rows.len() && column.to_u64() < d.columns.len() } else { false } }
+            if !there { return }
+            look_at(mut m, grid, row, column, copy)
+            if m.dbs.copied { if cell_at_cursor(m).0 is .Some(v) { out.push(.Copy { text: v.text.clone() }) } }
+        }
+        .DbCloseValue => no_cursor(mut m)
+        .DbDraft { text } => m.dbs.draft = text.clone()
+        .DbSetValue => { let draft = m.dbs.draft.clone(); stage(mut m, draft, false) }
+        .DbSetNull => stage(mut m, "", true)
+        .DbAddRow => add_row(mut m)
+        .DbDeleteRow => delete_row(mut m)
+        .DbSave => {
+            if editable(m) && !m.dbs.edits.is_empty() { renew(mut m, mut out, SAVE, true) }
+        }
+        .DbDiscard => {
+            if !loading(m, SAVE) {
+                m.dbs.edits = []
+                m.dbs.marks += 1
+                renew_save(mut m)
+                no_cursor(mut m)
+            }
+        }
+        .DbWrite { on } => {
+            if on { if db_up(m) { m.dbs.write = true } }
+            else {
+                if loading(m, SAVE) { m.dbs.asks += 1; return }
+                if holds_edits(mut m, mut out, .ReadOnly) { return }
+                m.dbs.write = false
+            }
+        }
+        .DbSql { text } => m.dbs.sql = text.clone()
+        .DbRun => run_query(mut m, mut out, now_ns)
+        .DbStopQuery => stop_query(mut m, mut out)
+        .DbHistory { index } => { if index < m.dbs.history.len() { m.dbs.sql = m.dbs.history[index].clone() } }
+        .DbAddSaved { name, url } => save_connection(mut m, mut out, name, url)
+        .DbRemoveSaved => {
+            if m.dbs.ws == 0 && connection_name(m.dbs.service) {
+                out.push(.Confirm {
+                    title: "Remove ${m.dbs.service}?"
+                    text: "Pulo forgets its address. The database itself isn't touched."
+                    button: "Remove"
+                    then: .DbRemoveSavedSure { name: m.dbs.service.clone() }
+                })
+            }
+        }
+        .DbRemoveSavedSure { name } => {
+            if connection_name(name) {
+                let f = Flight { id: 0, call: .DbDropConn, method: "DELETE", target: "/v1/dbs/saved/$name", body: "" }
+                f.name = name.clone()
+                let _ = send(mut m, mut out, move f)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The answer to saving a connection or removing one.
+fn db_conn_answer(mut m: Model, mut out: Vec<Do>, f: Flight, status: u64, body: str) {
+    if status == 0 { unreachable(mut out, f, body); return }
+    if status < 200 || status >= 300 { refused(mut out, f, status, body); return }
+    m.dbs.asked = .None
+    if f.call is .DbDropConn { take_list(mut m, mut out, body) }
+    else {
+        m.dbs.want = f.name.clone()
+        go(mut m, .Databases)
+    }
+}
+
+// The screen.
+
+fn db_entries(m: Model) -> Vec<DbEntry> {
+    let out: Vec<DbEntry> = []
+    let last: i64 = -1
+    for d in m.dbs.list {
+        let island = client.clean(d.island, false)
+        if d.workspace != last {
+            last = d.workspace
+            let title = if d.workspace == 0 { "Saved" } else if m.projects.len() > 1 { "$island · ${client.clean(d.project, false)}" } else { island }
+            out.push(DbEntry { title: move title, detail: "", header: true, workspace: d.workspace, service: "", running: false, hue: 0 })
+        }
+        let detail = if !d.running { if d.workspace == 0 { "Unreachable" } else { "Stopped" } } else { db_kind(d.kind) }
+        out.push(DbEntry { title: client.clean(d.service, false), detail: move detail, header: false, workspace: d.workspace, service: d.service.clone(), running: d.running, hue: if d.workspace == 0 { 0 } else { hue_of(m, d.workspace) } })
+    }
+    out
+}
+
+/// A number as short words: 12, 1.2k, 3.4M.
+fn short_count(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let unit: i64 = if n < 1_000_000 { 1000 } else { 1_000_000 }
+    let name = if n < 1_000_000 { "k" } else { "M" }
+    let tenths = n / (unit / 10)
+    if tenths < 100 && tenths % 10 != 0 { "${tenths / 10}.${tenths % 10}$name" } else { "${tenths / 10}$name" }
+}
+
+fn db_table_entries(m: Model) -> Vec<DbTableEntry> {
+    let out: Vec<DbTableEntry> = []
+    let wanted = std.text.ascii_lower_str(m.dbs.tables_filter.trim().clone())
+    let several = (m.dbs.tables.any { t => t.schema != "public" })
+    let schema = ""
+    for t in m.dbs.tables {
+        let key = table_key(t)
+        if wanted != "" && !std.text.ascii_lower_str(key.clone()).contains(wanted) { continue }
+        if several && t.schema != schema {
+            schema = t.schema.clone()
+            out.push(DbTableEntry { title: client.clean(schema, false), detail: "", header: true, name: "", view: false })
+        }
+        let view = t.kind == "view"
+        let detail = if view { "view" } else if t.rows >= 0 { short_count(t.rows) } else { "" }
+        out.push(DbTableEntry { title: client.clean(t.name, false), detail: move detail, header: false, name: move key, view: view })
+    }
+    out
+}
+
+fn note(look: str, title: str, detail: str, fix: DbFix) -> Option<DbNote> {
+    .Some(DbNote { look: look.clone(), title: title.clone(), detail: detail.clone(), fix: fix })
+}
+
+/// Why something couldn't be read, as the database said it, and what to do.
+fn failed_note(title: str, error: str, hint: str, fix: DbFix) -> Option<DbNote> {
+    note("error", title, if hint == "" { error.clone() } else { "$error\n$hint" }, fix)
+}
+
+/// What stands in the way of looking at all.
+fn db_block(m: Model) -> Option<DbNote> {
+    if !m.dbs.known {
+        return if m.dbs.list_failed != "" { note("error", "Databases can't be listed", m.dbs.list_failed, .Retry) }
+            else { note("busy", "Looking for databases…", "", .None) }
+    }
+    if m.dbs.list.is_empty() { return note("", "No databases yet", "Add a Postgres or Redis service to pulo.yaml and make an island, or add a connection below.", .None) }
+    let .Some(i) = db_of(m) else { return note("", "Pick a database", "", .None) }
+    let d = m.dbs.list[i].clone()
+    let name = client.clean(d.service, false)
+    if d.kind == "other" { return note("", "$name can't be browsed", client.clean(d.note, true), .None) }
+    if d.running { return .None }
+    if d.workspace == 0 { return note("stopped", "$name can't be reached", if d.note != "" { client.clean(d.note, true) } else { "Start its server, then press Try Again." }, .Retry) }
+    let island = client.clean(d.island, false)
+    if ws_at(m, d.workspace) is .Some(at) {
+        let w = m.workspaces[at].clone()
+        if busy(m, w) { return note("busy", "Waiting for $island…", "${capital(status_word(w.status))}. Its database shows here once it runs.", .None) }
+        if w.status == "stopped" || w.status == "failed" {
+            let can = trusted(m, w.project)
+            return note("stopped", "$island is stopped", if can { "Start it to look into $name. Its data is kept." } else { "Its project's commands haven't been approved. Open the project's page." }, if can { .Start } else { .None })
+        }
+    }
+    note("stopped", "$name isn't running", client.clean(d.note, true), .None)
+}
+
+/// What stands in the place of the rows, the structure or the keys.
+fn db_note(m: Model) -> Option<DbNote> {
+    if db_block(m) is .Some(n) { return .Some(n.clone()) }
+    if m.dbs.tab == .Query { return .None }
+    if db_is(m, "redis") {
+        let load = m.dbs.loads[KEYS.to_u64()]
+        if load.state == .Failed { return failed_note("Couldn't read the keys", load.error, load.hint, if m.dbs.filter != "" { .Clear } else { .Retry }) }
+        if !m.dbs.keys.is_empty() { return .None }
+        if loading(m, KEYS) { return note("busy", "Reading keys…", "", .None) }
+        if m.dbs.keys_next != "" { return note("", "No keys here yet", "Press More Keys to look further.", .None) }
+        return if m.dbs.filter != "" { note("", "No keys match", "Patterns are Redis's: user:* finds every key that starts with user:.", .Clear) }
+            else { note("", "No keys", "Keys that your app writes show up here. Press Refresh to look again.", .None) }
+    }
+    let schema = m.dbs.loads[SCHEMA.to_u64()]
+    if schema.state == .Failed { return failed_note("Couldn't read the tables", schema.error, schema.hint, .Retry) }
+    if m.dbs.tables.is_empty() {
+        return if schema.state == .Done { note("", "No tables yet", "Tables that your app or a migration makes show up here. Press Refresh to look again.", .None) }
+            else { note("busy", "Reading tables…", "", .None) }
+    }
+    if m.dbs.tab == .Structure { return .None }
+    let page = m.dbs.loads[PAGE.to_u64()]
+    if page.state == .Failed { return failed_note("Couldn't read ${shown_table(m.dbs.table)}", page.error, page.hint, if m.dbs.filter != "" { .Clear } else { .Retry }) }
+    let .Some(data) = m.dbs.data else { return note("busy", "Reading rows…", "", .None) }
+    if m.dbs.data_of != m.dbs.table { return note("busy", "Reading rows…", "", .None) }
+    if data.rows.is_empty() && m.dbs.offset == 0 && grid_rows(m) == 0 && !editable(m) {
+        return if m.dbs.filter != "" { note("", "No rows match", "Nothing in ${shown_table(m.dbs.table)} fits the filter.", .Clear) }
+            else { note("", "No rows", "${shown_table(m.dbs.table)} is empty. Press Refresh to look again.", .None) }
+    }
+    .None
+}
+
+fn column_detail(c: client.DbColumn) -> str {
+    let parts: Vec<str> = [client.clean(c.kind, false)]
+    if c.key { parts.push("primary key") }
+    parts.push(if c.null { "can be NULL" } else { "not null" })
+    if c.default != "" { parts.push("default ${client.clean(c.default, false)}") }
+    if c.refers != "" { parts.push("refers to ${client.clean(c.refers, false)}") }
+    std.text.join(parts, " · ")
+}
+
+fn rows_count(m: Model) -> str {
+    let .Some(d) = m.dbs.data else { return "" }
+    if m.dbs.data_of != m.dbs.table { return "" }
+    if loading(m, PAGE) { return "Loading…" }
+    let n = d.rows.len().to_i64()
+    if n == 0 { return "" }
+    let range = "${m.dbs.offset + 1}–${m.dbs.offset + n}"
+    let about = if m.dbs.filter == "" && table_at(m) is .Some(i) { m.dbs.tables[i].rows } else { -1 }
+    if !d.more && m.dbs.offset == 0 { if n == 1 { "1 row" } else { "$n rows" } }
+    else if about > m.dbs.offset + n { "$range of about ${short_count(about)}" }
+    else { "Rows $range" }
+}
+
+fn keys_count(m: Model) -> str {
+    let n = m.dbs.keys.len()
+    if loading(m, KEYS) { return "Loading…" }
+    if n == 0 { "" } else if m.dbs.keys_next != "" { "$n keys so far" } else if n == 1 { "1 key" } else { "$n keys" }
+}
+
+fn rows_word(n: i64) -> str { if n == 1 { "1 row" } else { "$n rows" } }
+
+/// How the last query went, and whether badly.
+fn query_status(m: Model, now_ns: u64) -> (str, bool) {
+    if loading(m, QUERY) {
+        let tenths = (std.num.max(now_ns, m.dbs.began_ns) - m.dbs.began_ns) / 100_000_000
+        return ("Running… ${tenths / 10}.${tenths % 10} s", false)
+    }
+    if m.dbs.stopped { return ("Stopped.", false) }
+    let load = m.dbs.loads[QUERY.to_u64()]
+    if load.state == .Failed {
+        let hint = load.hint.clone()
+        let low = std.text.ascii_lower_str(load.error.clone())
+        if !m.dbs.write && (low.contains("read-only") || low.contains("read only") || low.contains("readonly")) {
+            hint = "Turn on Allow Changes, then run it again."
+        }
+        return (if hint == "" { load.error.clone() } else { "${load.error}\n$hint" }, true)
+    }
+    let .Some(r) = m.dbs.result else { return ("", false) }
+    let took = "${r.ms} ms"
+    let words = if r.columns.is_empty() { "${rows_word(r.affected)} changed · $took" }
+        else if r.more { "First ${rows_word(r.rows.len().to_i64())} · there are more · $took" }
+        else { "${rows_word(r.rows.len().to_i64())} · $took" }
+    (if r.note == "" { words } else { "$words · ${client.clean(r.note, false)}" }, false)
+}
+
+fn result_words(m: Model) -> str {
+    if m.dbs.result is .Some(r) { if !r.columns.is_empty() { return "" } }
+    if m.dbs.result is .Some(_) { return "Done. No rows came back." }
+    if loading(m, QUERY) { "" }
+    else if db_is(m, "redis") { "Type a command, such as GET name or HGETALL user:1, then press ⌘↩." }
+    else { "Type SQL, then press ⌘↩. Without Allow Changes it can only read." }
+}
+
+/// The names a one-line list of queries shows: numbered, so that no two are the same.
+fn history_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.dbs.history.len() {
+        let text = client.clean(m.dbs.history[i], false)
+        let end = std.num.min(text.len(), 60)
+        while end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+        out.push("${i + 1}  ${text[0..end]}")
+    }
+    out
+}
+
+fn db_value(m: Model) -> Option<DbValueView> {
+    if m.dbs.row < 0 || m.dbs.grid == GRID_KEYS { return .None }
+    let columns: Vec<client.DbColumn> = if m.dbs.grid == GRID_ROWS { if m.dbs.data is .Some(d) { d.columns.clone() } else { [] } }
+        else if m.dbs.grid == GRID_RESULT { if m.dbs.result is .Some(d) { d.columns.clone() } else { [] } }
+        else { if m.dbs.value is .Some(d) { d.columns.clone() } else { [] } }
+    let column = m.dbs.column.to_u64()
+    if column >= columns.len() { return .None }
+    let c = columns[column].clone()
+    let (value, pending) = cell_at_cursor(m)
+    let notes: Vec<str> = []
+    let can = m.dbs.grid == GRID_ROWS && editable(m)
+    let deleted = m.dbs.grid == GRID_ROWS && (edit_of(m, m.dbs.row.to_u64()) is .Some(at) && m.dbs.edits[at].delete)
+    let cut = value is .Some(v) && v.cut
+    if value is .Some(v) {
+        if v.null { notes.push("NULL, no value") }
+        else if v.text == "" { notes.push("An empty text") }
+    } else {
+        notes.push("The database fills it in")
+    }
+    if cut { notes.push("Only the first 4 KB; change it with a query") }
+    if pending { notes.push("Not saved yet") }
+    if deleted { notes.push("Its row is to be deleted") }
+    if m.dbs.copied { notes.push("Copied") }
+    let editable = can && !deleted && !cut
+    let text = if value is .Some(v) { if v.null { if editable { "" } else { "NULL" } } else if editable { v.text.clone() } else { client.clean(v.text, true) } } else { "" }
+    .Some(DbValueView { title: "${client.clean(c.name, false)} · ${client.clean(c.kind, false)}", text: move text, note: std.text.join(notes, " · "), editable: editable })
+}
+
+fn db_screen(m: Model, mut s: Screen, now_ns: u64) {
+    s.title = "Databases"
+    let dbs = db_entries(m)
+    let picked = dbs.find_index { e => !e.header && e.workspace == m.dbs.ws && e.service == m.dbs.service }
+    let redis = db_is(m, "redis")
+    let tables = db_table_entries(m)
+    let at = tables.find_index { t => !t.header && t.name == m.dbs.table }
+    if db_of(m) is .Some(i) {
+        let d = m.dbs.list[i].clone()
+        let name = client.clean(d.service, false)
+        s.subtitle = if d.workspace == 0 { "$name · ${db_kind(d.kind)}" } else { "${client.clean(d.island, false)} · $name · ${db_kind(d.kind)}" }
+        s.hue = if d.workspace == 0 { 0 } else { hue_of(m, d.workspace) }
+    }
+    let up = db_up(m) && m.dbs.known
+    let columns: Vec<DbLineView> = []
+    let indexes: Vec<str> = []
+    if m.dbs.tab == .Structure && table_at(m) is .Some(i) {
+        let t = m.dbs.tables[i].clone()
+        for c in t.columns { columns.push(DbLineView { name: client.clean(c.name, false), detail: column_detail(c), key: c.key, refers: c.refers != "" }) }
+        for x in t.indexes { indexes.push(client.clean(x, false)) }
+    }
+    let sort: i64 = -1
+    if m.dbs.data is .Some(d) { if (d.columns.find_index { c => c.name == m.dbs.sort }) is .Some(i) { sort = i.to_i64() } }
+    let note = db_note(m)
+    let body: DbBody = if note is .Some(_) { .Page } else if m.dbs.tab == .Query { .Query } else if redis { .Keys }
+        else if m.dbs.tab == .Structure { .Page } else { .Grid }
+    let open = up && (redis || table_at(m) is .Some(_))
+    let paging = up && m.dbs.tab == .Rows && open
+    let rows = paging && !redis
+    let data_here = rows && m.dbs.data_of == m.dbs.table && m.dbs.data is .Some(_)
+    let more = if redis { if m.dbs.value is .Some(d) { d.more } else { false } } else { data_here && (if m.dbs.data is .Some(d) { d.more } else { false }) }
+    let offset = if redis { m.dbs.key_offset } else { m.dbs.offset }
+    let why = if m.dbs.write && data_here { not_editable(m) } else { "" }
+    let edits = data_here && editable(m)
+    let cursor_row = edits && m.dbs.grid == GRID_ROWS && m.dbs.row >= 0 && m.dbs.row.to_u64() < grid_rows(m)
+    let deleting = cursor_row && (edit_of(m, m.dbs.row.to_u64()) is .Some(e) && m.dbs.edits[e].delete)
+    let remarks: Vec<str> = []
+    if rows && m.dbs.saved_note != "" { remarks.push(m.dbs.saved_note.clone()) }
+    if why != "" { remarks.push(move why) }
+    if data_here { if m.dbs.data is .Some(d) && d.note != "" { remarks.push(client.clean(d.note, false)) } }
+    let (status, bad) = query_status(m, now_ns)
+    let key_type = if m.dbs.value is .Some(v) && !v.columns.is_empty() { client.clean(v.columns[0].kind, false) } else { "" }
+    let key_load = m.dbs.loads[KEY.to_u64()]
+    let key_title = if m.dbs.key == "" { "Pick a key to see its value." }
+        else if key_load.state == .Failed { "${client.clean(m.dbs.key, false)}: ${key_load.error}" }
+        else if m.dbs.value is .None { "${client.clean(m.dbs.key, false)} · reading…" }
+        else if key_type == "" { "${client.clean(m.dbs.key, false)} is gone" }
+        else { "${client.clean(m.dbs.key, false)} · $key_type${if more || offset > 0 { " · from ${offset + 1}" } else { "" }}" }
+    let value: Option<DbValueView> = if body == .Page { .None } else { db_value(m) }
+    let pending = if m.dbs.tab == .Rows && !redis { pending_lines(m) } else { [] }
+    let save = m.dbs.loads[SAVE.to_u64()]
+    s.db = .Some(DbScreen {
+        picked: if picked is .Some(i) { i.to_i64() } else { -1 }
+        table: if at is .Some(i) { i.to_i64() } else { -1 }
+        dbs: move dbs
+        tables: move tables
+        tables_filter: m.dbs.tables_filter.clone()
+        redis: redis
+        saved: m.dbs.ws == 0 && m.dbs.service != ""
+        tab: m.dbs.tab
+        body: body
+        structure: up && !redis
+        query: up
+        open: open
+        paging: paging
+        narrow: paging
+        typed: m.dbs.typed.clone()
+        placeholder: if redis { "Find keys: user:*" } else { "Filter: id > 10" }
+        count: if !paging { "" } else if redis { keys_count(m) } else { rows_count(m) }
+        prev: paging && offset > 0
+        next: paging && more
+        more_keys: paging && redis && m.dbs.keys_next != ""
+        switch: up
+        write: m.dbs.write
+        asks: m.dbs.asks
+        mode: if !up { "" } else if m.dbs.write { "Changes are on" } else { "Read only" }
+        editable: edits
+        can_delete: cursor_row
+        delete_word: if deleting { "Keep" } else { "Delete" }
+        remark: std.text.join(remarks, "\n")
+        note: move note
+        columns: move columns
+        indexes: move indexes
+        gen: m.dbs.gen
+        marks: m.dbs.marks
+        result_gen: m.dbs.result_gen
+        keys_gen: m.dbs.keys_gen
+        value_gen: m.dbs.value_gen
+        sort: sort
+        down: m.dbs.down
+        grid: m.dbs.grid
+        row: m.dbs.row
+        column: m.dbs.column
+        value: move value
+        sql: m.dbs.sql.clone()
+        history: history_names(m)
+        running: loading(m, QUERY)
+        status: move status
+        bad: bad
+        result_words: result_words(m)
+        key_title: move key_title
+        key_shown: m.dbs.value is .Some(_)
+        pending: move pending
+        saving: loading(m, SAVE)
+        save_error: if save.state == .Failed { if save.hint == "" { save.error.clone() } else { "${save.error}\n${save.hint}" } } else { "" }
+    })
+}
+
+/// `text`, cut for a cell of one line.
+fn cell_text(text: str) -> str {
+    let end = std.num.min(text.len(), 200)
+    while end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    client.clean(text[0..end], false)
+}
+
+fn grid_cell_of(v: client.DbValue) -> DbGridCell {
+    if v.null { DbGridCell { text: "", look: 1 } }
+    else if v.text == "" { DbGridCell { text: "", look: 2 } }
+    else { DbGridCell { text: cell_text(v.text), look: if v.cut { 3 } else { 0 } } }
+}
+
+fn named_columns(columns: Vec<client.DbColumn>, mut out: DbGrid) {
+    for c in columns {
+        let name = client.clean(c.name, false)
+        // The header's sort arrow needs room too.
+        out.widths.push(name.len().to_i64() + 3)
+        out.names.push(move name)
+    }
+}
+
+fn add_grid_row(mut out: DbGrid, move cells: Vec<DbGridCell>) {
+    for i in 0..cells.len() {
+        if i < out.widths.len() {
+            let wide = cells[i].lead.len() + if cells[i].pending == 1 { 2 } else { 0 } + if cells[i].look == 1 || cells[i].look == 4 { 7 } else { cells[i].text.len() }
+            out.widths[i] = std.num.max(out.widths[i], wide.to_i64())
+        }
+    }
+    out.rows.push(move cells)
+}
+
+fn job_grid(job: client.DbJob) -> DbGrid {
+    let out = DbGrid { names: [], widths: [], rows: [] }
+    named_columns(job.columns, mut out)
+    for row in job.rows {
+        let cells: Vec<DbGridCell> = []
+        for v in row { cells.push(grid_cell_of(v)) }
+        add_grid_row(mut out, move cells)
+    }
+    out
+}
+
+/// The rows as they would be once what is pending is saved, each change said in the cell it is in.
+fn pending_rows(m: Model) -> DbGrid {
+    let out = DbGrid { names: [], widths: [], rows: [] }
+    let .Some(d) = m.dbs.data else { return out }
+    named_columns(d.columns, mut out)
+    for r in 0..grid_rows(m) {
+        let edit = edit_of(m, r)
+        let (added, deleted) = if edit is .Some(e) { (m.dbs.edits[e].added, m.dbs.edits[e].delete) } else { (false, false) }
+        let cells: Vec<DbGridCell> = []
+        for c in 0..d.columns.len() {
+            let (value, set) = rows_cell(m, r, c)
+            let cell = if value is .Some(v) { grid_cell_of(v) } else { DbGridCell { text: "", look: 4 } }
+            if deleted { cell.pending = 2 } else if set { cell.pending = 1 }
+            if c == 0 && deleted { cell.lead = "delete · " } else if c == 0 && added { cell.lead = "new · " }
+            cells.push(move cell)
+        }
+        add_grid_row(mut out, move cells)
+    }
+    out
+}
+
+fn keys_grid(m: Model) -> DbGrid {
+    let out = DbGrid { names: ["key", "type", "expires in"], widths: [20, 8, 12], rows: [] }
+    for row in m.dbs.keys {
+        let cells: Vec<DbGridCell> = []
+        for i in 0..row.len() {
+            let v = row[i].clone()
+            // A key that doesn't expire says so, rather than -1.
+            if i == 2 && (v.null || v.text == "-1" || v.text == "") { cells.push(DbGridCell { text: "never", look: 0 }) }
+            else if i == 2 { cells.push(DbGridCell { text: "${v.text} s", look: 0 }) }
+            else { cells.push(grid_cell_of(v)) }
+        }
+        add_grid_row(mut out, move cells)
+    }
+    out
+}
+
+/// What a grid holds. Asked for only when its generation changes: it can be large.
+pub fn db_grid(m: Model, grid: i64) -> DbGrid {
+    let out = if grid == GRID_ROWS { pending_rows(m) }
+        else if grid == GRID_KEYS { keys_grid(m) }
+        else if grid == GRID_RESULT { if m.dbs.result is .Some(r) { job_grid(r) } else { DbGrid { names: [], widths: [], rows: [] } } }
+        else { if m.dbs.value is .Some(v) { job_grid(v) } else { DbGrid { names: [], widths: [], rows: [] } } }
+    // Characters of the monospaced font, to points.
+    for i in 0..out.widths.len() { out.widths[i] = std.num.clamp(out.widths[i] * 8 + 16, 64, 320) }
+    out
+}

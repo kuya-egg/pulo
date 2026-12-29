@@ -126,6 +126,45 @@ const KUBE_POD: i64 = 920_000_000
 const KUBE_FREE: i64 = 930_000_000
 /// Install of a missing thing, by its place in the page's list.
 const INSTALL: i64 = 35000
+// The Databases page: its buttons, its two fields, its lists and its grid.
+const DB_PAGE: i64 = 97
+const DB_ROWS: i64 = 98
+const DB_STRUCTURE: i64 = 99
+const DB_PREV: i64 = 100
+const DB_NEXT: i64 = 101
+const DB_REFRESH: i64 = 102
+const DB_APPLY: i64 = 103
+const DB_CLEAR: i64 = 104
+const DB_COPY: i64 = 105
+const DB_CLOSE: i64 = 106
+const DB_START: i64 = 107
+const DB_RETRY: i64 = 108
+const DB_TABLES_FIELD: i64 = 109
+const DB_ROWS_FIELD: i64 = 110
+const DB_QUERY: i64 = 111
+const DB_ADD: i64 = 112
+const DB_REMOVE: i64 = 113
+const DB_MORE: i64 = 114
+const DB_WRITE: i64 = 115
+const DB_ADD_ROW: i64 = 116
+const DB_DELETE_ROW: i64 = 117
+const DB_SET: i64 = 118
+const DB_SET_NULL: i64 = 119
+const DB_SAVE: i64 = 120
+const DB_DISCARD: i64 = 121
+const DB_RUN: i64 = 122
+const DB_STOP: i64 = 123
+const DB_SQL_FIELD: i64 = 124
+const DB_VALUE_FIELD: i64 = 125
+const DB_HISTORY_PICK: i64 = 126
+const DB_LIST: i64 = 3
+const DB_TABLES: i64 = 4
+/// The grids, which are `GRID_ROWS` and on in the model.
+const DB_GRID: i64 = 5
+/// Browse and Copy Address on an island's page, and Add to Databases on This Mac, by place.
+const BROWSE_SERVICE: i64 = 15000
+const ADD_LOCAL: i64 = 16000
+const COPY_ADDRESS: i64 = 17000
 /// A run in the list, by its number; a job of the open run, to run alone, and a step of one, by
 /// their places.
 const CI_RUN: i64 = 1_000_000
@@ -154,11 +193,13 @@ enum Sheet {
     Restart { id: i64 }
     Connect { from: Vec<(str, i64)>, to: Vec<(str, i64, str)> }
     Folder
+    /// A connection's name and address.
+    Saved
     /// The palette, which takes the keyboard the same way.
     Palette
 }
 
-@derive(Copy, Eq) enum Content { Form, Table, Logs, Map, Run }
+@derive(Copy, Eq) enum Content { Form, Table, Logs, Map, Run, Browse }
 
 /// A message or question waiting for the window to be free of sheets.
 struct Pending { title: str, text: str, button: str = "", then: Option<Ask> = .None }
@@ -177,6 +218,20 @@ struct Ui {
     /// The ports, under their page's title.
     titled: appkit.Titled
     table: appkit.Table
+    /// The Databases page: its frame, what is in it, and which of the grid's rows are in it.
+    browser: appkit.Browser
+    db_list: appkit.Sidebar
+    db_tables: appkit.Sidebar
+    /// The rows', the result's, the keys' and a key's value's, and what each was last filled with.
+    db_grids: Vec<appkit.Grid>
+    db_form: appkit.Form
+    db_query: appkit.QueryPane
+    db_sql: appkit.Editor
+    db_history: appkit.Popup
+    db_split: appkit.SplitPane
+    db_value: appkit.Editor
+    db_pending: appkit.LogView
+    db_drawn: Vec<(u64, u64)> = []
     log: appkit.LogView
     map: appkit.Map
     /// What the map was last drawn from, and whether it showed its islands small.
@@ -256,6 +311,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             item(MAP, "Map", "2")
             item(CI_PAGE, "CI", "3")
             item(KUBE_PAGE, "Kubernetes", "4")
+            item(DB_PAGE, "Databases", "5")
             item(FIT, "Fit Map", "0")
             appkit.MenuItem.line()
             appkit.MenuItem { id: TAB_OVERVIEW, title: "Overview", key: "1", option: true }
@@ -303,6 +359,48 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
     let log = app.log_view()
     let map = app.map("Connected islands", "Uses", "Broken", "Click for details · Drag a node to connect · Drag a frame to move")
     let pick = app.popup(PICK_LOG)
+    let db_list = app.sidebar(DB_LIST)
+    let db_tables = app.sidebar(DB_TABLES)
+    let db_grids: Vec<appkit.Grid> = [app.grid(DB_GRID, "Rows", true), app.grid(DB_GRID + 1, "Result", false), app.grid(DB_GRID + 2, "Keys", false), app.grid(DB_GRID + 3, "Value of the key", false)]
+    let db_form = app.form()
+    let db_sql = app.editor(DB_SQL_FIELD, "Query")
+    let db_history = app.popup(DB_HISTORY_PICK)
+    let db_query = app.query_pane(appkit.QueryParts {
+        editor: db_sql
+        run: appkit.Button { id: DB_RUN, title: "Run ⌘↩", label: "Run, Command Return" }
+        stop: appkit.Button { id: DB_STOP, title: "Stop" }
+        history: db_history
+        grid: db_grids[1].view()
+    })
+    let db_split = app.split_pane(db_grids[2].view(), db_grids[3].view())
+    let db_value = app.editor(DB_VALUE_FIELD, "Value")
+    let db_pending = app.log_view()
+    let browser = app.browser(appkit.BrowserParts {
+        dbs: db_list.view(), tables: db_tables.view()
+        add: appkit.Button { id: DB_ADD, title: "Add Connection…", label: "Add a connection to a database on this Mac" }
+        table_filter: appkit.NarrowField { id: DB_TABLES_FIELD, placeholder: "Find a table" }
+        row_filter: appkit.NarrowField { id: DB_ROWS_FIELD, placeholder: "Filter: id > 10", next: DB_APPLY, close: DB_CLEAR }
+        tabs: [appkit.Button { id: DB_ROWS, title: "Rows" }, appkit.Button { id: DB_STRUCTURE, title: "Structure" }, appkit.Button { id: DB_QUERY, title: "Query" }]
+        buttons: [
+            appkit.Button { id: DB_MORE, title: "More Keys" }
+            appkit.Button { id: DB_CLEAR, symbol: "xmark.circle", label: "Clear the filter" }
+            appkit.Button { id: DB_PREV, symbol: "chevron.left", label: "Previous 200" }
+            appkit.Button { id: DB_NEXT, symbol: "chevron.right", label: "Next 200" }
+            appkit.Button { id: DB_REFRESH, symbol: "arrow.clockwise", label: "Refresh" }
+            appkit.Button { id: DB_REMOVE, symbol: "trash", label: "Remove this saved connection" }
+        ]
+        switch: appkit.Button { id: DB_WRITE, title: "Allow Changes", label: "Allow Changes" }
+        edits: [appkit.Button { id: DB_ADD_ROW, title: "Add", label: "Add a row" }, appkit.Button { id: DB_DELETE_ROW, title: "Delete", label: "Delete the row" }]
+        value: db_value
+        value_buttons: [
+            appkit.Button { id: DB_SET, title: "Change ⌘↩", label: "Change the value, Command Return" }
+            appkit.Button { id: DB_SET_NULL, title: "Set NULL" }
+            appkit.Button { id: DB_COPY, title: "Copy", label: "Copy the value" }
+            appkit.Button { id: DB_CLOSE, symbol: "xmark", label: "Close the value" }
+        ]
+        pending: db_pending
+        pending_buttons: [appkit.Button { id: DB_SAVE, title: "Save", primary: true }, appkit.Button { id: DB_DISCARD, title: "Discard" }]
+    })
     window.set_sidebar_top(brand.view())
     window.set_sidebar(side.view())
     window.set_header(header.view())
@@ -317,7 +415,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             appkit.Button { id: CI_CLOSE_LOG, symbol: "xmark", label: "Close the log" }
         ], appkit.Button { id: JUMP, title: "Jump to newest" })
     pane.set_button(FOLLOW, "Follow", "checkmark", true)
-    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, mac_tabs: mac_tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, drawer: app.drawer(), palette: palette, shown: blank(.Starting), testing: testing, drawn: (0, 0), bar: bar, drawn_at: 0 }
+    let ui = Ui { app: app, window: window, brand: brand, side: side, header: header, tabs: tabs, mac_tabs: mac_tabs, form: form, titled: titled, table: table, log: log, map: map, pick: pick, pane: pane, drawer: app.drawer(), palette: palette, shown: blank(.Starting), testing: testing, browser: browser, db_list: db_list, db_tables: db_tables, db_grids: db_grids, db_form: db_form, db_query: db_query, db_sql: db_sql, db_history: db_history, db_split: db_split, db_value: db_value, db_pending: db_pending, drawn: (0, 0), bar: bar, drawn_at: 0 }
     // The blank screen is what a new window shows, but for what can be pressed.
     set_enabled(ui, ui.shown.can)
     draw_header(ui, ui.shown)
@@ -337,6 +435,7 @@ fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
             .Map => ("map", 0u64)
             .Ci => ("ci", 0u64)
             .Kubernetes => ("k8s", 0u64)
+            .Databases => ("db", 0u64)
             .Project { id } => ("p$id", 0u64)
             .Home => ("home", 0u64)
             .Settings => ("settings", 0u64)
@@ -470,6 +569,8 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
         }
         .Settings => settings_page(s, mut out)
         .Kubernetes => kube_page(s, mut out)
+        // The browser takes this place; only what stands in its way is said here.
+        .Databases => said(s, mut out)
         .Ci => ci_page(s, mut out)
         .Mac => if s.mac_tab == .Ports { project_page(s, mut out) } else { mac_page(s, mut out) }
         _ => project_page(s, mut out)
@@ -631,15 +732,23 @@ fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     else { picture_of(s, mut out); said(s, mut out) }
     // While it is being made, that they aren't running yet says nothing.
     let made = s.status != "creating"
+    for (name, value) in s.facts {
+        // -1 is what the daemon couldn't count.
+        if name != "Uncommitted changes" || !made || value.starts_with("-") { continue }
+        out.push(.Paragraph { text: if value == "0" { "No uncommitted files." } else if value == "1" { "1 uncommitted file." } else { "$value uncommitted files." } })
+    }
     if made && !s.apps.is_empty() {
         let rows: Vec<appkit.FormItem> = []
         for i in 0..s.apps.len() {
             let a = s.apps[i].clone()
             // Two places in every row, so that the figures of apps and services line up.
-            rows.push(thing(a, address(a.value), [
-                appkit.Button { id: OPEN_APP + i.to_i64(), symbol: "arrow.up.right.square", label: "Open", enabled: a.status == "ready" || a.status == "unhealthy" }
-                appkit.Button { id: RESTART_APP + i.to_i64(), symbol: "arrow.clockwise", label: "Restart", enabled: can.restart }
-            ]))
+            // By its name where it has one, with the address it really listens at beside it.
+            let at = if a.named == "" { address(a.value) } else { "${address(a.named)}  ·  ${address(a.value)}" }
+            let buttons: Vec<appkit.Button> = []
+            if a.named != "" { buttons.push(appkit.Button { id: COPY_ADDRESS + i.to_i64(), symbol: "doc.on.doc", label: "Copy ${address(a.named)}" }) }
+            buttons.push(appkit.Button { id: OPEN_APP + i.to_i64(), symbol: "arrow.up.right.square", label: "Open", enabled: a.status == "ready" || a.status == "unhealthy" })
+            buttons.push(appkit.Button { id: RESTART_APP + i.to_i64(), symbol: "arrow.clockwise", label: "Restart", enabled: can.restart })
+            rows.push(thing(a, at, move buttons))
         }
         out.push(.Heading { text: "Apps" })
         out.push(.Card(move rows))
@@ -648,10 +757,13 @@ fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
         let rows: Vec<appkit.FormItem> = []
         for i in 0..s.services.len() {
             let x = s.services[i].clone()
-            rows.push(thing(x, x.value, [
+            let buttons: Vec<appkit.Button> = []
+            if x.browse { buttons.push(appkit.Button { id: BROWSE_SERVICE + i.to_i64(), title: "Browse", label: "Browse ${x.name} on the Databases page" }) }
+            for b in [
                 appkit.Button { id: COPY_SERVICE + i.to_i64(), symbol: "doc.on.doc", label: "Copy connection string", enabled: can.copy_url }
                 appkit.Button { id: RESTART_SERVICE + i.to_i64(), symbol: "arrow.clockwise", label: "Restart", enabled: can.restart }
-            ]))
+            ] { buttons.push(b.clone()) }
+            rows.push(thing(x, x.value, move buttons))
         }
         out.push(.Heading { text: "Services" })
         out.push(.Card(move rows))
@@ -902,7 +1014,7 @@ fn draw_header(ui: Ui, s: Screen) needs { appkit.Ui } {
     if s.selected >= 0 {
         let at = s.selected.to_u64()
         head.crumbs = [s.title.clone()]
-        if s.rows[at].page == .Map { head.word = s.subtitle.clone() }
+        if s.rows[at].page == .Map || s.rows[at].page == .Databases { head.word = s.subtitle.clone() }
         if s.rows[at].page == .Ci && s.ci is .Some(c) && c.open && c.run is .Some(v) { head.crumbs = ["CI", "Run ${v.row.id}"] }
         if s.rows[at].page is .Workspace {
             // Its project is the nearest one above it in the sidebar.
@@ -962,11 +1074,11 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     // The table and the log have no room for a message, so while there is one that stands in
     // their way the form is shown instead.
     let pod = pod_of(s)
-    let content: Content = if at == .Mac && s.mac_tab == .Ports && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && (logged_run(s) != 0 || pod != "") { .Run } else { .Form }
+    let content: Content = if at == .Databases && s.link is .Up { .Browse } else if at == .Mac && s.mac_tab == .Ports && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && (logged_run(s) != 0 || pod != "") { .Run } else { .Form }
     let swapped = content != ui.content
     if swapped {
         ui.content = content
-        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane.view(), .Map => ui.map.view(), .Form => ui.form.view(), .Run => ui.drawer.view() })
+        ui.window.set_content(match content { .Table => ui.titled.view(), .Logs => ui.pane.view(), .Map => ui.map.view(), .Form => ui.form.view(), .Run => ui.drawer.view(), .Browse => ui.browser.view() })
         if content == .Run { ui.drawer.set(ui.form.view(), ui.pane.view()) }
         if content == .Logs || content == .Run {
             ui.pane.show_button(CI_CLOSE_LOG, content == .Run)
@@ -978,6 +1090,14 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
         ui.bar.say(if s.ports.is_empty() && s.hidden > 0 { "Nothing matches" } else if s.hidden > 0 { "${s.hidden} not shown" } else { "" })
     }
     if s.ports != old.ports { ui.table.set_rows(s.ports.view_of()) }
+    if content == .Browse {
+        draw_db(mut ui, s, old, swapped)
+        // The tables have the keyboard, so that the arrows walk them.
+        if swapped {
+            ui.browser.view().turn()
+            ui.window.focus_list(ui.db_tables)
+        }
+    }
     if content == .Map && (swapped || s.isles != old.isles || s.can.connect != old.can.connect) {
         let hold = !(s.isles.any { x => old.isles.any { o => o.id == x.id && (o.col != x.col || o.row != x.row) } })
         draw_the_map(mut ui, s.isles.clone(), s.can.connect, ui.map.tend(), !swapped && !turned, hold)
@@ -1320,8 +1440,19 @@ fn destroys(a: Ask) -> bool {
         .KubeResetSure => true
         .KubeRemoveSure => true
         .KubeEmptySure { .. } => true
+        .DbDiscardSure => true
+        .DbRemoveSavedSure { .. } => true
         _ => false
     }
+}
+
+/// Asks for a connection's name and address, with what is already known of it.
+fn ask_saved(mut ui: Ui, name: str, url: str) needs { appkit.Ui } {
+    let id = open_sheet(mut ui, "Add Connection", .Saved)
+    ui.window.ask_form(id, "Add Connection", "A Postgres or Redis on this Mac. Pulo keeps its address, password included, in its own folder.", [
+        appkit.Field { label: "Name", value: name.clone(), placeholder: "local-postgres" }
+        appkit.Field { label: "Address", value: url.clone(), placeholder: "postgres://user:password@localhost:5432/mydb" }
+    ], [appkit.Choice { title: "Add" }, appkit.Choice { title: "Cancel", cancel: true }])
 }
 
 /// The first `agent-N` nobody has.
@@ -1395,6 +1526,7 @@ fn answer(mut ui: Ui, button: u64, texts: Vec<str>) -> Option<Ask> {
             let .Some(b) = to.find_index { t => t.0 == texts[1] } else { return .None }
             .Some(.Connect { from: from[a].1, to: to[b].1, app: to[b].2.clone(), name: texts[2].trim().clone() })
         }
+        .Saved => if texts.len() < 2 { .None } else { .Some(.DbAddSaved { name: texts[0].clone(), url: texts[1].clone() }) }
         .Folder => if texts.is_empty() { .None } else { .Some(.AddProject { dir: texts[0].clone() }) }
     }
 }
@@ -1441,6 +1573,22 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         if at >= s.isles.len() { return .None }
         let .Some(n) = s.isles[at].fix else { return .None }
         return .Some(.Fix { page: n.page, fix: n.fix, what: n.what.clone() })
+    }
+    if id >= COPY_ADDRESS && id < MAP_FIX {
+        let at = (id - COPY_ADDRESS).to_u64()
+        if at >= s.apps.len() { return .None }
+        return .Some(.CopyAddress { app: s.apps[at].name.clone() })
+    }
+    if id >= ADD_LOCAL && id < COPY_ADDRESS {
+        let .Some(t) = s.tools else { return .None }
+        let at = (id - ADD_LOCAL).to_u64()
+        if at < t.databases.len() && t.databases[at].url != "" { ask_saved(mut ui, t.databases[at].short, t.databases[at].url) }
+        return .None
+    }
+    if id >= BROWSE_SERVICE && id < ADD_LOCAL {
+        let at = (id - BROWSE_SERVICE).to_u64()
+        if at >= s.services.len() { return .None }
+        return .Some(.DbBrowse { workspace: shown_workspace(ui), service: s.services[at].name.clone() })
     }
     if id >= ROOM_STOP {
         let at = (id % 1000).to_u64()
@@ -1539,6 +1687,10 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         USUAL_CI_MEMORY => .Some(.Usual { name: "ci_mac_memory_mb" })
         CI_PAGE => .Some(.Go { page: .Ci })
         KUBE_PAGE => .Some(.Go { page: .Kubernetes })
+        DB_PAGE => .Some(.Go { page: .Databases })
+        DB_ADD => { ask_saved(mut ui, "", ""); .None }
+        DB_ROWS | DB_STRUCTURE | DB_QUERY | DB_PREV | DB_NEXT | DB_REFRESH | DB_APPLY | DB_CLEAR | DB_COPY | DB_CLOSE | DB_START | DB_RETRY
+            | DB_REMOVE | DB_MORE | DB_WRITE | DB_ADD_ROW | DB_DELETE_ROW | DB_SET | DB_SET_NULL | DB_SAVE | DB_DISCARD | DB_RUN | DB_STOP => db_command(s, id)
         KUBE_START => .Some(.KubeStart)
         KUBE_STOP => .Some(.KubeStop)
         KUBE_KEEP => .Some(.KubeKeep { on: !(if s.kube is .Some(k) { k.kept } else { false }) })
@@ -1593,6 +1745,10 @@ fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
         .Typed { field, text } => {
             if field == FIND_FIELD { search_for(mut ui, text) }
             else if field == PORT_FILTER { return .Some(.Filter { text: text.clone() }) }
+            else if field == DB_TABLES_FIELD { return .Some(.DbNarrowTables { text: text.clone() }) }
+            else if field == DB_ROWS_FIELD { return .Some(.DbTyped { text: text.clone() }) }
+            else if field == DB_SQL_FIELD { return .Some(.DbSql { text: text.clone() }) }
+            else if field == DB_VALUE_FIELD { return .Some(.DbDraft { text: text.clone() }) }
             else if ui.sheet is .Some(.Palette) {
                 ui.query = text.clone()
                 list_found(mut ui, true)
@@ -1617,9 +1773,11 @@ fn meant(mut ui: Ui, e: appkit.Event) -> Option<Ask> needs { appkit.Ui } {
         .Pointer { phase, x, y } => pointer(mut ui, phase, x.to_f64(), y.to_f64())
         .MapKey { code } => { map_key(mut ui, code); .None }
         .Pressed { key } => { click_map(mut ui, if key.contains(":") { key.clone() } else { "i:$key" }); .None }
-        .Selected { table, row } => if table == SIDE { .Some(.Pick { row: row.to_i64() }) } else { .None }
+        .Selected { table, row } => if table == SIDE { .Some(.Pick { row: row.to_i64() }) } else if table == DB_LIST || table == DB_TABLES { db_selected(ui.shown, table, row) } else { .None }
+        .Cell { grid, row, column, how } => .Some(if how == 2 { .DbCloseValue } else { .DbCell { grid: grid - DB_GRID, row: row, column: column, copy: how == 1 } })
+        .Sorted { column, .. } => .Some(.DbSort { column: column })
         // The first name stands for every source.
-        .Chosen { index, .. } => if index == 0 { .Some(.PickLog { name: "" }) } else if index <= ui.shown.logs.len() { .Some(.PickLog { name: ui.shown.logs[index - 1].clone() }) } else { .None }
+        .Chosen { popup, index } => if popup == DB_HISTORY_PICK { if index == 0 { .None } else { .Some(.DbHistory { index: index - 1 }) } } else if index == 0 { .Some(.PickLog { name: "" }) } else if index <= ui.shown.logs.len() { .Some(.PickLog { name: ui.shown.logs[index - 1].clone() }) } else { .None }
         .Answered { sheet, button, texts } => if sheet == ui.sheet_id { answer(mut ui, button, texts) } else { .None }
         _ => .None
     }

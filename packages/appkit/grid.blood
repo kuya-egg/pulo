@@ -1,0 +1,1053 @@
+/// A database's browser: a grid of values that scrolls both ways under fixed headers, an editor,
+/// and the frame around them: two lists at the left, bars over what is looked at and panes under it.
+///
+/// The grid selects cells, not rows. A click or the arrows send `Cell`, a header `Sorted`: the
+/// caller orders the rows, the grid only shows which way.
+namespace appkit
+
+/// How a value of the grid is drawn, so that no value can be taken for no value. `Default` is one
+/// the database will fill in.
+@derive(Copy, Eq) pub enum Look { Value, Null, Empty, Cut, Default }
+
+/// What is pending for a cell, said in words or a mark as well as in how it is drawn.
+@derive(Copy, Eq) pub enum Pending { None, Changed, Deleted }
+
+pub struct GridCell { text: str, look: Look = .Value, pending: Pending = .None, lead: str = "" }
+
+pub struct GridColumn { title: str, width: f64 = 120.0 }
+
+@derive(Copy)
+pub struct Grid {
+    priv table: Obj,
+    priv scroll: Obj,
+    priv sortable: bool,
+}
+
+const GRID_ROW: f64 = 26.0
+
+fn grid_class() -> objc.ObjcClass needs { Raw } { class_or(c"AppKitGrid", Cocoa.table_class()) }
+
+/// `id` is what its events carry, `label` what VoiceOver calls it; with `sortable` a header can
+/// be pressed.
+pub fn App.grid(a: App, id: i64, label: str, sortable: bool) -> Grid needs { Ui } {
+    objc.with_autorelease_pool() {
+        let table = keep(make(grid_class()))
+        Cocoa.set_tag(table, id)
+        Cocoa.set_target(table, .Some(a.me))
+        Cocoa.set_action(table, sel(c"clicked:"))
+        Cocoa.set_style(table, 4)
+        Cocoa.set_window_color(table, color(WHITE, 0.0))
+        Cocoa.set_focus_ring(table, 1)
+        Cocoa.set_accessibility(table, ns(label))
+        hang(table, c"me", a.me)
+        hang_str(table, c"grid", "1")
+        hang(table, c"rows", new_list())
+        Cocoa.set_highlight_style(table, -1)
+        Cocoa.set_intercell(table, objc.CgSize.new(0.0, 0.0))
+        Cocoa.set_grid_style(table, 3)
+        Cocoa.set_grid_color(table, color(WHITE, LINE))
+        Cocoa.set_column_resizing(table, 0)
+        let head = auto(Cocoa.init_frame(Cocoa.alloc(columns_class()), objc.CgRect.new(0.0, 0.0, 100.0, 32.0)))
+        Cocoa.set_header(table, .Some(head))
+        Cocoa.set_data_source(table, a.me)
+        Cocoa.set_delegate(table, a.me)
+        let scroll = keep(scroll_around(table))
+        Cocoa.set_draws_background(scroll, false)
+        slim_scrollers(scroll, true)
+        Cocoa.set_corner(table, .None)
+        Grid { table, scroll, sortable }
+    }
+}
+
+pub fn Grid.view(g: Grid) -> View { View { o: g.scroll } }
+
+/// Changes the columns, when they are others.
+pub fn Grid.set_columns(g: Grid, columns: [GridColumn]) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let signature = std.bytes.Bytes.new()
+        for c in columns {
+            signature.push_str(c.title)
+            signature.push_byte(31)
+            signature.push_str("${c.width.to_i64()}")
+            signature.push_byte(30)
+        }
+        let whole = signature.to_str() ?? ""
+        if hung(g.table, c"signature") is .Some(_) && hung_str(g.table, c"signature") == whole { return }
+        hang_str(g.table, c"signature", whole)
+        hang_str(g.table, c"quiet", "1")
+        hang(g.table, c"rows", new_list())
+        unhang(g.table, c"cursor")
+        let old = Cocoa.columns(g.table)
+        let had: Vec<Obj> = []
+        for i in 0..Cocoa.count(old) { had.push(Cocoa.at(old, i)) }
+        for c in had { Cocoa.remove_column(g.table, c) }
+        Cocoa.set_sort_descriptors(g.table, new_list())
+        for i in 0..columns.len() {
+            let key = "c$i"
+            let column = auto(Cocoa.init_identifier(Cocoa.alloc(Cocoa.column_class()), ns(key)))
+            Cocoa.set_title(column, ns(columns[i].title))
+            Cocoa.set_width(column, columns[i].width)
+            Cocoa.set_min_width(column, 48.0)
+            if g.sortable { Cocoa.set_sort_prototype(column, Cocoa.sort_descriptor(Cocoa.sort_class(), ns(key), true, sel(c"compare:"))) }
+            Cocoa.add_column(g.table, column)
+        }
+        Cocoa.reload(g.table)
+        // Another table starts at its first column.
+        Cocoa.scroll_column_to_visible(g.table, 0)
+        unhang(g.table, c"quiet")
+        if Cocoa.header_of(g.table) is .Some(head) { Cocoa.redraw(head, true) }
+    }
+}
+
+fn look_code(look: Look) -> str { match look { .Value => "v", .Null => "n", .Empty => "e", .Cut => "c", .Default => "d" } }
+fn pending_code(p: Pending) -> str { match p { .None => "-", .Changed => "~", .Deleted => "x" } }
+
+/// Replaces the rows, each a value per column. With `fresh` they are other rows, seen from the
+/// first; else the same ones with something pending, seen where one was.
+pub fn Grid.set_rows(g: Grid, rows: [Vec<GridCell>], fresh: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let list = new_list()
+        for row in rows {
+            let cells = new_list()
+            for cell in row { Cocoa.push(cells, ns("${look_code(cell.look)}${pending_code(cell.pending)}${cell.lead}\u{1f}${cell.text}")) }
+            Cocoa.push(list, cells)
+        }
+        let at = scroll_origin(g.scroll)
+        hang(g.table, c"rows", list)
+        if fresh { unhang(g.table, c"cursor") }
+        Cocoa.reload(g.table)
+        if fresh { if rows.len() > 0 { Cocoa.scroll_row_to_visible(g.table, 0) } } else {
+            Cocoa.layout_now(g.scroll)
+            scroll_back(g.scroll, objc.CgPoint.new(at.x, at.y))
+        }
+    }
+}
+
+/// Which way the rows are ordered, shown by an arrow; `column` -1 for no order.
+pub fn Grid.set_sort(g: Grid, column: i64, down: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let list = new_list()
+        if column >= 0 { Cocoa.push(list, Cocoa.sort_descriptor(Cocoa.sort_class(), ns("c$column"), !down, sel(c"compare:"))) }
+        hang_str(g.table, c"quiet", "1")
+        Cocoa.set_sort_descriptors(g.table, list)
+        unhang(g.table, c"quiet")
+        if Cocoa.header_of(g.table) is .Some(head) { Cocoa.redraw(head, true) }
+    }
+}
+
+/// The cell at `row` and `column`, or none, as the one looked at: ringed and scrolled into view.
+pub fn Grid.set_cursor(g: Grid, row: i64, column: i64) needs { Ui } {
+    objc.with_autorelease_pool() { move_cursor(g.table, row, column) }
+}
+
+fn cursor_of(table: Obj) -> (i64, i64) needs { Raw } {
+    if hung(table, c"cursor") is .None { return (-1, -1) }
+    let said = hung_str(table, c"cursor").split(" ")
+    if said.len() != 2 { return (-1, -1) }
+    (number(said[0]), number(said[1]))
+}
+
+fn move_cursor(table: Obj, row: i64, column: i64) needs { Raw } {
+    let (r, c) = cursor_of(table)
+    // Scrolled to again even where it is: its row may have only just come.
+    if row < 0 { unhang(table, c"cursor") } else { hang_str(table, c"cursor", "$row $column") }
+    let (rows, columns) = (Cocoa.row_total(table), Cocoa.count(Cocoa.columns(table)).to_i64())
+    if r >= 0 && r < rows && c < columns && Cocoa.cell_at(table, c, r, false) is .Some(v) { ring_cell(v, false) }
+    // A row that is yet to come is ringed as it is made.
+    if row < 0 || row >= rows || column >= columns { return }
+    Cocoa.scroll_row_to_visible(table, row)
+    Cocoa.scroll_column_to_visible(table, column)
+    if Cocoa.cell_at(table, column, row, false) is .Some(v) { ring_cell(v, true) }
+}
+
+fn ring_cell(cell: Obj, on: bool) needs { Raw } {
+    surface(cell, color(WHITE, if on { PICKED } else { 0.0 }), 4.0)
+    edge(cell, color(WHITE, if on { 0.55 } else { 0.0 }))
+}
+
+fn column_index(column: Obj) -> u64 needs { Raw } {
+    let key = read(Cocoa.identifier(column))
+    if key.len() < 2 { 0 } else { std.num.max(number(key[1..key.len()].clone()), 0).to_u64() }
+}
+
+/// What is at this place, with its look and what is pending in front.
+fn grid_value(table: Obj, row: u64, column: u64) -> str needs { Raw } {
+    let .Some(rows) = hung(table, c"rows") else { return "" }
+    if row >= Cocoa.count(rows) { return "" }
+    let cells = Cocoa.at(rows, row)
+    if column < Cocoa.count(cells) { text_at(cells, column) } else { "" }
+}
+
+/// The parts of what `set_rows` kept: the look, what is pending, the words in front, and the value.
+fn value_parts(value: str) -> (str, str, str, str) {
+    if value.len() < 3 { return ("v", "-", "", "") }
+    let at = value.find("\u{1f}") catch { std.NotFound { .. } => value.len() - 1 }
+    (value[0..1].clone(), value[1..2].clone(), value[2..at].clone(), value[at + 1..value.len()].clone())
+}
+
+/// What the cell says on screen, and to VoiceOver.
+fn value_words(value: str) -> (str, str) {
+    let (look, pending, lead, text) = value_parts(value)
+    let (shown, spoken) = match look {
+        // Words of the grid's own, fainter than any value: no value, and a text with nothing in it.
+        "n" => ("NULL", "null")
+        "e" => ("\"\"", "empty text")
+        "d" => ("default", "the default")
+        "c" => ("$text\u{2026}", "$text, cut off")
+        _ => (text.clone(), text.clone())
+    }
+    let mark = if pending == "~" { "\u{270e} " } else { "" }
+    let said = if pending == "~" { ", changed, not saved" } else if pending == "x" { ", to be deleted" } else { "" }
+    ("$mark$lead$shown", "$lead$spoken$said")
+}
+
+fn grid_cell(table: Obj, column: Obj, row: i64) -> Obj needs { Raw } {
+    let key = Cocoa.identifier(column)
+    let cell = if Cocoa.reuse_view(table, key, .None) is .Some(v) { v } else {
+        let v = make(Cocoa.cell_class())
+        Cocoa.set_identifier(v, key)
+        let field = caption("", .Mono, 12.0, TEXT)
+        manual(field)
+        Cocoa.add_subview(v, field)
+        Cocoa.set_cell_text(v, field)
+        pin(Cocoa.leading(field), Cocoa.leading(v), 4.0)
+        pin(Cocoa.trailing(field), Cocoa.trailing(v), -4.0)
+        pin(Cocoa.center_y(field), Cocoa.center_y(v), 0.0)
+        v
+    }
+    let at = column_index(column)
+    let value = grid_value(table, std.num.max(row, 0).to_u64(), at)
+    let (look, pending, _, _) = value_parts(value)
+    let (shown, spoken) = value_words(value)
+    let ink = solid(if look == "n" || look == "e" || look == "d" || pending == "x" { FAINT } else if pending == "~" { WARNING } else { TEXT })
+    let words = attributes(font(.Mono, 12.0), ink, 0.0, 0)
+    if pending == "x" { Cocoa.put(words, Cocoa.number(Cocoa.number_class(), 1.0), ns("NSStrikethrough")) }
+    let field = Cocoa.cell_text(cell)
+    Cocoa.set_attributed_value(field, auto(Cocoa.init_attributed(Cocoa.alloc(Cocoa.attributed_class()), ns(shown), words)))
+    Cocoa.set_accessibility(field, ns(spoken))
+    let (r, c) = cursor_of(table)
+    ring_cell(cell, r == row && c == at.to_i64())
+    cell
+}
+
+/// Tells the caller of a cell: 0 moved to, 1 asked for, 2 put away.
+fn say_cell(table: Obj, row: i64, column: i64, how: i64) needs { Raw } {
+    let .Some(me) = hung(table, c"me") else { return }
+    emit(me, "cell", Cocoa.tag(table), row, ["$column", "$how"])
+}
+
+fn say_sort(me: Obj, table: Obj) needs { Raw } {
+    if hung(table, c"quiet") is .Some(_) { return }
+    let order = Cocoa.sort_descriptors(table)
+    if Cocoa.count(order) == 0 { return }
+    let by = Cocoa.at(order, 0)
+    let key = read(Cocoa.sort_key(by))
+    if key.len() < 2 { return }
+    emit(me, "sorted", Cocoa.tag(table), number(key[1..key.len()].clone()), [if Cocoa.ascending(by) { "" } else { "down" }])
+}
+
+/// The arrows walk the cells, Return and Space ask for one, Escape puts it away. False for a key
+/// that is the table's own.
+fn grid_key(table: Obj, code: u16) -> bool needs { Raw } {
+    let rows = Cocoa.row_total(table)
+    let columns = Cocoa.count(Cocoa.columns(table)).to_i64()
+    let (row, column) = cursor_of(table)
+    if code == 53 {
+        if row < 0 { return false }
+        say_cell(table, -1, -1, 2)
+        return true
+    }
+    let asks = code == 36 || code == 49
+    if !(asks || code >= 123 && code <= 126) { return false }
+    if rows == 0 || columns == 0 { return true }
+    if row < 0 {
+        say_cell(table, 0, 0, if asks { 1 } else { 0 })
+        return true
+    }
+    let (down, across): (i64, i64) = match code { 126 => (-1, 0), 125 => (1, 0), 123 => (0, -1), 124 => (0, 1), _ => (0, 0) }
+    say_cell(table, std.num.clamp(row + down, 0, rows - 1), std.num.clamp(column + across, 0, columns - 1), if asks { 1 } else { 0 })
+    true
+}
+
+/// How far the grid is scrolled, across and down. For tests.
+pub fn Grid.scrolled(g: Grid) -> (i64, i64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let at = scroll_origin(g.scroll)
+        (at.x.to_i64(), at.y.to_i64())
+    }
+}
+
+/// The same as scrolling to `x`, `y`, drawing what comes into view. For tests.
+pub fn Grid.scroll_to(g: Grid, x: f64, y: f64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        scroll_back(g.scroll, objc.CgPoint.new(x, y))
+        Cocoa.layout_now(g.scroll)
+        Cocoa.display_now(g.scroll)
+        Cocoa.flush(Cocoa.transaction_class())
+    }
+}
+
+/// A click of the pointer on a cell. For tests.
+pub fn Grid.click(g: Grid, row: u64, column: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if row.to_i64() >= Cocoa.row_total(g.table) || column >= Cocoa.count(Cocoa.columns(g.table)) { return false }
+        Cocoa.scroll_row_to_visible(g.table, row.to_i64())
+        Cocoa.scroll_column_to_visible(g.table, column.to_i64())
+        let at = Cocoa.cell_frame(g.table, column.to_i64(), row.to_i64())
+        point_at(g.table, objc.CgPoint.new(at.origin.x + std.num.min(at.size.width / 2.0, 24.0), at.origin.y + at.size.height / 2.0))
+    }
+}
+
+/// A click of the pointer on a column's header. For tests.
+pub fn Grid.click_header(g: Grid, column: u64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if column >= Cocoa.count(Cocoa.columns(g.table)) { return false }
+        let .Some(head) = Cocoa.header_of(g.table) else { return false }
+        Cocoa.scroll_column_to_visible(g.table, column.to_i64())
+        let at = Cocoa.header_rect(head, column.to_i64())
+        point_at(head, objc.CgPoint.new(at.origin.x + std.num.min(at.size.width / 2.0, 24.0), at.origin.y + at.size.height / 2.0))
+    }
+}
+
+/// The headers and rows as they are held, `<null>` and `<empty>` for what has no words, and what
+/// is pending after. For tests.
+pub fn Grid.read_out(g: Grid) -> str needs { Ui } {
+    objc.with_autorelease_pool() {
+        let out = std.bytes.Bytes.new()
+        let columns = Cocoa.columns(g.table)
+        for c in 0..Cocoa.count(columns) {
+            if c > 0 { out.push_str(" | ") }
+            out.push_str(read(Cocoa.title_of(Cocoa.at(columns, c))))
+        }
+        out.push_byte(10)
+        for r in 0..std.num.max(Cocoa.row_total(g.table), 0).to_u64() {
+            for c in 0..Cocoa.count(columns) {
+                if c > 0 { out.push_str(" | ") }
+                let (look, pending, lead, text) = value_parts(grid_value(g.table, r, c))
+                out.push_str(lead)
+                if look == "n" { out.push_str("<null>") }
+                else if look == "e" { out.push_str("<empty>") }
+                else if look == "d" { out.push_str("<default>") }
+                else if look == "c" { out.push_str("$text<cut>") }
+                else { out.push_str(text) }
+                if pending == "~" { out.push_str("<changed>") }
+                if pending == "x" { out.push_str("<deleted>") }
+            }
+            out.push_byte(10)
+        }
+        out.to_str() ?? ""
+    }
+}
+
+pub fn Window.focus_grid(w: Window, g: Grid) needs { Ui } {
+    objc.with_autorelease_pool() { let _ = Cocoa.make_first_responder(w.win, g.table) }
+}
+
+pub fn Window.focus_list(w: Window, s: Sidebar) needs { Ui } {
+    objc.with_autorelease_pool() { let _ = Cocoa.make_first_responder(w.win, s.table) }
+}
+
+// The editor.
+
+/// Monospaced text that can be typed in, and only as typed: no quote or dash is replaced. What
+/// is typed comes as `Typed { field }`.
+@derive(Copy)
+pub struct Editor {
+    priv box: Obj,
+    priv text: Obj,
+}
+
+pub fn App.editor(a: App, field: i64, label: str) -> Editor needs { Ui } {
+    objc.with_autorelease_pool() {
+        let scroll = mono_text()
+        let text = Cocoa.document(scroll)
+        Cocoa.set_editable(text, true)
+        Cocoa.set_undo(text, true)
+        Cocoa.set_auto_quotes(text, false)
+        Cocoa.set_auto_dashes(text, false)
+        Cocoa.set_auto_replace(text, false)
+        Cocoa.set_auto_correct(text, false)
+        Cocoa.set_spell_check(text, false)
+        Cocoa.set_text_inset(text, objc.CgSize.new(4.0, 6.0))
+        Cocoa.set_accessibility(text, ns(label))
+        Cocoa.set_delegate(text, a.me)
+        hang_str(text, c"field", "$field")
+        let box = keep(filled(WINDOW, 6.0))
+        edge(box, color(WHITE, LINE_STRONG))
+        manual(box)
+        manual(scroll)
+        Cocoa.add_subview(box, scroll)
+        cover(scroll, box)
+        Editor { box, text: keep(text) }
+    }
+}
+
+pub fn Editor.view(e: Editor) -> View { View { o: e.box } }
+
+pub fn Editor.text(e: Editor) -> str needs { Ui } {
+    objc.with_autorelease_pool() { read(Cocoa.text_of(e.text)) }
+}
+
+/// Replaces what it holds, when it holds something else.
+pub fn Editor.set(e: Editor, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if read(Cocoa.text_of(e.text)) == text { return }
+        Cocoa.set_text(e.text, ns(text))
+        style_mono(e.text)
+        Cocoa.scroll_to_start(e.text, .None)
+    }
+}
+
+pub fn Editor.set_editable(e: Editor, on: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_editable(e.text, on)
+        edge(e.box, color(WHITE, if on { LINE_STRONG } else { 0.0 }))
+    }
+}
+
+/// The same as typing all of it anew. For tests.
+pub fn Editor.type_text(e: Editor, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        Cocoa.set_text(e.text, ns(text))
+        style_mono(e.text)
+        if Cocoa.delegate_of(e.text) is .Some(me) { emit(me, "typed", number(hung_str(e.text, c"field")), 0, [text.clone()]) }
+    }
+}
+
+pub fn Window.focus_editor(w: Window, e: Editor) needs { Ui } {
+    objc.with_autorelease_pool() { let _ = Cocoa.make_first_responder(w.win, e.text) }
+}
+
+// The frames around them.
+
+/// A field that narrows something: what is typed comes as `Typed { field: id }`, Return and Escape
+/// as `Command` with `next` and `close`.
+pub struct NarrowField {
+    id: i64,
+    placeholder: str,
+    next: i64 = 0,
+    close: i64 = 0,
+}
+
+/// What a query is written and answered in.
+pub struct QueryParts {
+    editor: Editor,
+    /// Run, then Stop. The first is also pressed by ⌘↩.
+    run: Button,
+    stop: Button,
+    /// The queries that were run.
+    history: Popup,
+    grid: View,
+}
+
+@derive(Copy)
+pub struct QueryPane {
+    priv box: Obj,
+}
+
+fn tool(me: Obj, row: Obj, b: Button, look: str) -> Obj needs { Raw } {
+    let button = new_button(me, look)
+    label_button(button, b.title, b.symbol, if b.label.is_empty() { b.title.clone() } else { b.label.clone() })
+    Cocoa.set_tag(button, b.id)
+    Cocoa.add_arranged(row, button)
+    button
+}
+
+/// ⌘↩ presses `button` while it shows.
+fn command_return(button: Obj) needs { Raw } {
+    Cocoa.set_key(button, ns("\r"))
+    Cocoa.set_modifiers(button, 1048576)
+}
+
+/// A line under `top`, away while there are no words for it; it wraps and grows.
+fn said_line(box: Obj, top: Obj, key: std.ffi.CStr) -> Obj needs { Raw } {
+    let holder = part_of(box)
+    span(holder, box)
+    pin(Cocoa.top(holder), top, 0.0)
+    let words = paragraph("", .Regular, 12.0, SECONDARY)
+    manual(words)
+    Cocoa.add_subview(holder, words)
+    pin(Cocoa.leading(words), Cocoa.leading(holder), 12.0)
+    pin(Cocoa.trailing(words), Cocoa.trailing(holder), -12.0)
+    let above = Cocoa.equal(Cocoa.top(words), Cocoa.top(holder), 6.0)
+    let below = Cocoa.equal(Cocoa.bottom(words), Cocoa.bottom(holder), -6.0)
+    Cocoa.set_priority(above, 800.0)
+    Cocoa.set_priority(below, 800.0)
+    Cocoa.set_active(above, true)
+    Cocoa.set_active(below, true)
+    let none = Cocoa.fixed(Cocoa.height(holder), 0.0)
+    Cocoa.set_priority(none, 900.0)
+    Cocoa.set_active(none, true)
+    Cocoa.set_masks(layer(holder), true)
+    hang(box, key, words)
+    hang(words, c"none", none)
+    holder
+}
+
+fn say_line(box: Obj, key: std.ffi.CStr, text: str, ink: u64) needs { Raw } {
+    let .Some(words) = hung(box, key) else { return }
+    put_text(words, text)
+    Cocoa.set_text_color(words, solid(ink))
+    if hung(words, c"none") is .Some(c) { Cocoa.set_active(c, text.is_empty()) }
+}
+
+pub fn App.query_pane(a: App, move parts: QueryParts) -> QueryPane needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        let row = row_of(6.0)
+        Cocoa.add_subview(box, row)
+        pin(Cocoa.leading(row), Cocoa.leading(box), 12.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(box), -12.0)
+        pin(Cocoa.top(row), Cocoa.top(box), 8.0)
+        pin_size(Cocoa.height(row), BUTTON)
+        let run = tool(a.me, row, parts.run, "primary")
+        command_return(run)
+        hang(box, c"run", run)
+        hang(box, c"stop", tool(a.me, row, parts.stop, "secondary"))
+        Cocoa.add_arranged(row, slack())
+        let history = parts.history.button
+        manual(history)
+        Cocoa.set_resistance(history, 100.0, 0)
+        Cocoa.set_active(Cocoa.at_most_fixed(Cocoa.width(history), 220.0), true)
+        Cocoa.add_arranged(row, history)
+        hang(box, c"history", history)
+
+        let editor = parts.editor.box
+        Cocoa.add_subview(box, editor)
+        pin(Cocoa.leading(editor), Cocoa.leading(box), 12.0)
+        pin(Cocoa.trailing(editor), Cocoa.trailing(box), -12.0)
+        pin(Cocoa.top(editor), Cocoa.bottom(row), 8.0)
+        let tall = Cocoa.fixed(Cocoa.height(editor), 132.0)
+        Cocoa.set_priority(tall, 490.0)
+        Cocoa.set_active(tall, true)
+        Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.height(editor), 56.0), true)
+
+        let said = said_line(box, Cocoa.bottom(editor), c"said")
+        let line = hairline(false)
+        Cocoa.add_subview(box, line)
+        span(line, box)
+        pin(Cocoa.top(line), Cocoa.bottom(said), 2.0)
+        let body = part_of(box)
+        span(body, box)
+        pin(Cocoa.top(body), Cocoa.bottom(line), 0.0)
+        pin(Cocoa.bottom(body), Cocoa.bottom(box), 0.0)
+        let least = Cocoa.at_least(Cocoa.bottom(body), Cocoa.top(body), 80.0)
+        Cocoa.set_priority(least, 800.0)
+        Cocoa.set_active(least, true)
+        hang(box, c"body", body)
+        let note = paragraph("", .Regular, 13.0, SECONDARY)
+        manual(note)
+        // Words take what room there is; they don't say how much that is.
+        Cocoa.set_hugging(note, 1.0, 1)
+        hang(box, c"empty", note)
+        hang(box, c"grid", parts.grid.o)
+        QueryPane { box }
+    }
+}
+
+pub fn QueryPane.view(q: QueryPane) -> View { View { o: q.box } }
+
+/// What runs can be stopped, and nothing else run meanwhile.
+pub fn QueryPane.set_running(q: QueryPane, running: bool, ready: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(q.box, c"run") is .Some(b) && Cocoa.is_enabled(b) != (ready && !running) { enable(b, ready && !running) }
+        if hung(q.box, c"stop") is .Some(b) { Cocoa.set_hidden(b, !running) }
+    }
+}
+
+/// How it went, under the editor; `bad` for what went wrong.
+pub fn QueryPane.say(q: QueryPane, text: str, bad: bool) needs { Ui } {
+    objc.with_autorelease_pool() { say_line(q.box, c"said", text, if bad { BAD } else { SECONDARY }) }
+}
+
+pub fn QueryPane.set_history_shown(q: QueryPane, shown: bool) needs { Ui } {
+    objc.with_autorelease_pool() { if hung(q.box, c"history") is .Some(v) { Cocoa.set_hidden(v, !shown) } }
+}
+
+/// The result's grid, or words in its place.
+pub fn QueryPane.show_result(q: QueryPane, grid: bool, words: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(body) = hung(q.box, c"body") else { return }
+        let .Some(v) = hung(q.box, if grid { c"grid" } else { c"empty" }) else { return }
+        if !grid { put_text(v, words) }
+        if !hold(body, View { o: v }) || grid { return }
+        Cocoa.set_text_alignment(v, 1)
+    }
+}
+
+pub fn QueryPane.press(q: QueryPane, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() { press(q.box, id) }
+}
+
+/// Two grids, one over the other, with a line of words over the lower one.
+@derive(Copy)
+pub struct SplitPane {
+    priv box: Obj,
+}
+
+pub fn App.split_pane(_a: App, top: View, bottom: View) -> SplitPane needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+        manual(top.o)
+        Cocoa.add_subview(box, top.o)
+        span(top.o, box)
+        pin(Cocoa.top(top.o), Cocoa.top(box), 0.0)
+        let line = hairline(false)
+        Cocoa.add_subview(box, line)
+        span(line, box)
+        pin(Cocoa.top(line), Cocoa.bottom(top.o), 0.0)
+        pin(Cocoa.top(line), Cocoa.center_y(box), 0.0)
+        let title = caption("", .Medium, 12.0, TEXT)
+        manual(title)
+        Cocoa.add_subview(box, title)
+        pin(Cocoa.leading(title), Cocoa.leading(box), 12.0)
+        Cocoa.set_active(Cocoa.at_most(Cocoa.trailing(title), Cocoa.trailing(box), -12.0), true)
+        pin(Cocoa.top(title), Cocoa.bottom(line), 6.0)
+        hang(box, c"title", title)
+        manual(bottom.o)
+        Cocoa.add_subview(box, bottom.o)
+        span(bottom.o, box)
+        pin(Cocoa.top(bottom.o), Cocoa.bottom(title), 6.0)
+        pin(Cocoa.bottom(bottom.o), Cocoa.bottom(box), 0.0)
+        hang(box, c"bottom", bottom.o)
+        SplitPane { box }
+    }
+}
+
+pub fn SplitPane.view(s: SplitPane) -> View { View { o: s.box } }
+
+/// The words over the lower grid; without `filled` the grid under them is away.
+pub fn SplitPane.set(s: SplitPane, title: str, filled: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(s.box, c"title") is .Some(f) { put_text(f, title) }
+        if hung(s.box, c"bottom") is .Some(v) { Cocoa.set_hidden(v, !filled) }
+    }
+}
+
+/// What the browser holds; the caller keeps the handles and fills them.
+pub struct BrowserParts {
+    dbs: View,
+    tables: View,
+    /// The one button under the tables.
+    add: Button,
+    table_filter: NarrowField,
+    row_filter: NarrowField,
+    /// The ways of looking, one of which is picked.
+    tabs: Vec<Button>,
+    /// After the rows' field.
+    buttons: Vec<Button>,
+    /// The switch that lets changes through, and the buttons beside it.
+    switch: Button,
+    edits: Vec<Button>,
+    /// The whole value of a cell: its editor and what can be done with it. ⌘↩ presses the first.
+    value: Editor,
+    value_buttons: Vec<Button>,
+    /// What is pending, and what saves it (first) or throws it away.
+    pending: LogView,
+    pending_buttons: Vec<Button>,
+}
+
+@derive(Copy)
+pub struct Browser {
+    priv box: Obj,
+}
+
+const LEFT: f64 = 224.0
+const INSPECTOR: f64 = 148.0
+const PENDING: f64 = 116.0
+
+fn narrow_field(me: Obj, x: NarrowField) -> (Obj, Obj) needs { Raw } {
+    let field = auto(Cocoa.init_frame(Cocoa.alloc(Cocoa.field_class()), zero_rect()))
+    Cocoa.set_font(field, font(.Regular, 12.0))
+    Cocoa.set_placeholder_text(Cocoa.cell_of(field), styled(x.placeholder, font(.Regular, 12.0), solid(FAINT), 0.0, 0))
+    Cocoa.set_delegate(field, me)
+    Cocoa.set_tag(field, x.id)
+    hang_str(field, c"next", "${x.next}")
+    hang_str(field, c"back", "${x.next}")
+    hang_str(field, c"close", "${x.close}")
+    Cocoa.set_accessibility(field, ns(x.placeholder))
+    let well = field_well(field, BUTTON)
+    Cocoa.set_resistance(well, 100.0, 0)
+    (well, field)
+}
+
+/// A pane under what is looked at, `high` when there is room: a hairline, a row of a title, a
+/// note and buttons, then `body`. Away until shown.
+fn pane(me: Obj, right: Obj, top: Obj, high: f64, least: f64, body: Obj, buttons: [Button], prefix: std.ffi.CStr) -> Obj needs { Raw } {
+    let pane = part_of(right)
+    surface(pane, solid(DRAWER), 0.0)
+    span(pane, right)
+    pin(Cocoa.top(pane), top, 0.0)
+    let none = Cocoa.fixed(Cocoa.height(pane), 0.0)
+    Cocoa.set_active(none, true)
+    let tall = Cocoa.fixed(Cocoa.height(pane), high)
+    Cocoa.set_priority(tall, 480.0)
+    Cocoa.set_active(tall, true)
+    hang(pane, c"none", none)
+    // Its head and a line at least, while it shows.
+    let room = Cocoa.at_least_fixed(Cocoa.height(pane), least)
+    Cocoa.set_priority(room, 750.0)
+    hang(pane, c"room", room)
+    Cocoa.set_hidden(pane, true)
+    Cocoa.set_masks(layer(pane), true)
+    let line = hairline(false)
+    Cocoa.add_subview(pane, line)
+    span(line, pane)
+    pin(Cocoa.top(line), Cocoa.top(pane), 0.0)
+    let head = row_of(6.0)
+    Cocoa.add_subview(pane, head)
+    pin(Cocoa.leading(head), Cocoa.leading(pane), 12.0)
+    pin(Cocoa.trailing(head), Cocoa.trailing(pane), -12.0)
+    pin(Cocoa.top(head), Cocoa.top(pane), 8.0)
+    pin_size(Cocoa.height(head), BUTTON)
+    let title = caption("", .Medium, 12.0, TEXT)
+    Cocoa.set_resistance(title, 760.0, 0)
+    Cocoa.add_arranged(head, title)
+    hang(pane, c"title", title)
+    let note = caption("", .Regular, 12.0, SECONDARY)
+    Cocoa.set_resistance(note, 100.0, 0)
+    Cocoa.add_arranged(head, note)
+    hang(pane, c"note", note)
+    Cocoa.add_arranged(head, slack())
+    for i in 0..buttons.len() {
+        let button = tool(me, head, buttons[i], if buttons[i].primary { "primary" } else { "secondary" })
+        if i == 0 { command_return(button) }
+    }
+    manual(body)
+    Cocoa.add_subview(pane, body)
+    pin(Cocoa.leading(body), Cocoa.leading(pane), 12.0)
+    pin(Cocoa.trailing(body), Cocoa.trailing(pane), -12.0)
+    pin(Cocoa.top(body), Cocoa.bottom(head), 6.0)
+    let end = Cocoa.equal(Cocoa.bottom(body), Cocoa.bottom(pane), -8.0)
+    Cocoa.set_priority(end, 800.0)
+    Cocoa.set_active(end, true)
+    pane
+}
+
+pub fn App.browser(a: App, move parts: BrowserParts) -> Browser needs { Ui } {
+    objc.with_autorelease_pool() {
+        let box = keep(plain_view())
+
+        let left = part_of(box)
+        pin(Cocoa.leading(left), Cocoa.leading(box), 0.0)
+        pin(Cocoa.top(left), Cocoa.top(box), 0.0)
+        pin(Cocoa.bottom(left), Cocoa.bottom(box), 0.0)
+        // The lists give way first in a narrow window.
+        let wide = Cocoa.fixed(Cocoa.width(left), LEFT)
+        Cocoa.set_priority(wide, 480.0)
+        Cocoa.set_active(wide, true)
+        Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(left), 140.0), true)
+        let dbs = parts.dbs.o
+        manual(dbs)
+        Cocoa.add_subview(left, dbs)
+        span(dbs, left)
+        pin(Cocoa.top(dbs), Cocoa.top(left), 8.0)
+        let high = Cocoa.fixed(Cocoa.height(dbs), 60.0)
+        // The tables keep some room in a low window.
+        Cocoa.set_priority(high, 490.0)
+        Cocoa.set_active(high, true)
+        hang(box, c"high", high)
+        let split = hairline(false)
+        Cocoa.add_subview(left, split)
+        span(split, left)
+        pin(Cocoa.top(split), Cocoa.bottom(dbs), 8.0)
+        let (narrow, narrow_in) = narrow_field(a.me, parts.table_filter)
+        Cocoa.add_subview(left, narrow)
+        pin(Cocoa.leading(narrow), Cocoa.leading(left), 12.0)
+        pin(Cocoa.trailing(narrow), Cocoa.trailing(left), -12.0)
+        pin(Cocoa.top(narrow), Cocoa.bottom(split), 8.0)
+        hang(box, c"narrow", narrow_in)
+        hang(box, c"narrow_well", narrow)
+        let tables = parts.tables.o
+        manual(tables)
+        Cocoa.add_subview(left, tables)
+        span(tables, left)
+        pin(Cocoa.top(tables), Cocoa.bottom(narrow), 4.0)
+        Cocoa.set_active(Cocoa.at_least(Cocoa.bottom(tables), Cocoa.top(tables), 108.0), true)
+        let add = new_button(a.me, "ghost")
+        label_button(add, parts.add.title, "", parts.add.label)
+        Cocoa.set_tag(add, parts.add.id)
+        Cocoa.add_subview(left, add)
+        pin(Cocoa.leading(add), Cocoa.leading(left), 8.0)
+        pin(Cocoa.bottom(add), Cocoa.bottom(left), -8.0)
+        pin(Cocoa.bottom(tables), Cocoa.top(add), -4.0)
+
+        let edge_line = hairline(true)
+        Cocoa.add_subview(box, edge_line)
+        pin(Cocoa.leading(edge_line), Cocoa.trailing(left), 0.0)
+        pin(Cocoa.top(edge_line), Cocoa.top(box), 0.0)
+        pin(Cocoa.bottom(edge_line), Cocoa.bottom(box), 0.0)
+
+        let right = part_of(box)
+        pin(Cocoa.leading(right), Cocoa.trailing(edge_line), 0.0)
+        pin(Cocoa.trailing(right), Cocoa.trailing(box), 0.0)
+        pin(Cocoa.top(right), Cocoa.top(box), 0.0)
+        pin(Cocoa.bottom(right), Cocoa.bottom(box), 0.0)
+
+        // The ways of looking, and how many lines there are.
+        let bar = row_of(6.0)
+        Cocoa.add_subview(right, bar)
+        pin(Cocoa.leading(bar), Cocoa.leading(right), 12.0)
+        pin(Cocoa.trailing(bar), Cocoa.trailing(right), -12.0)
+        pin(Cocoa.top(bar), Cocoa.top(right), 8.0)
+        pin_size(Cocoa.height(bar), BUTTON)
+        for b in parts.tabs { let _ = tool(a.me, bar, b, "choice") }
+        Cocoa.add_arranged(bar, slack())
+        let count = caption("", .Regular, 12.0, SECONDARY)
+        Cocoa.set_resistance(count, 100.0, 0)
+        Cocoa.add_arranged(bar, count)
+        hang(box, c"count", count)
+        hang(box, c"bar", bar)
+
+        // What narrows and pages them.
+        let paging = part_of(right)
+        span(paging, right)
+        pin(Cocoa.top(paging), Cocoa.bottom(bar), 0.0)
+        Cocoa.set_masks(layer(paging), true)
+        let paging_high = Cocoa.fixed(Cocoa.height(paging), 36.0)
+        Cocoa.set_active(paging_high, true)
+        hang(box, c"paging_high", paging_high)
+        hang(box, c"paging", paging)
+        let row = row_of(4.0)
+        Cocoa.add_subview(paging, row)
+        pin(Cocoa.leading(row), Cocoa.leading(paging), 12.0)
+        pin(Cocoa.trailing(row), Cocoa.trailing(paging), -12.0)
+        pin(Cocoa.top(row), Cocoa.top(paging), 8.0)
+        pin_size(Cocoa.height(row), BUTTON)
+        let (row_narrow, row_in) = narrow_field(a.me, parts.row_filter)
+        let field_wide = Cocoa.fixed(Cocoa.width(row_narrow), 320.0)
+        Cocoa.set_priority(field_wide, 300.0)
+        Cocoa.set_active(field_wide, true)
+        Cocoa.set_active(Cocoa.at_least_fixed(Cocoa.width(row_narrow), 60.0), true)
+        Cocoa.add_arranged(row, row_narrow)
+        hang(box, c"row_narrow", row_narrow)
+        hang(box, c"row_field", row_in)
+        Cocoa.add_arranged(row, slack())
+        for b in parts.buttons { let _ = tool(a.me, row, b, "ghost") }
+
+        // Whether changes are let through.
+        let strip = part_of(right)
+        span(strip, right)
+        pin(Cocoa.top(strip), Cocoa.bottom(paging), 8.0)
+        Cocoa.set_masks(layer(strip), true)
+        let strip_high = Cocoa.fixed(Cocoa.height(strip), 36.0)
+        Cocoa.set_active(strip_high, true)
+        hang(box, c"strip_high", strip_high)
+        hang(box, c"strip", strip)
+        let strip_line = hairline(false)
+        Cocoa.add_subview(strip, strip_line)
+        span(strip_line, strip)
+        pin(Cocoa.top(strip_line), Cocoa.top(strip), 0.0)
+        let controls = row_of(6.0)
+        Cocoa.add_subview(strip, controls)
+        pin(Cocoa.leading(controls), Cocoa.leading(strip), 12.0)
+        pin(Cocoa.trailing(controls), Cocoa.trailing(strip), -12.0)
+        pin(Cocoa.top(controls), Cocoa.top(strip), 4.0)
+        pin_size(Cocoa.height(controls), BUTTON)
+        let sign = glyph("exclamationmark.triangle.fill", 12.0, 0.0)
+        manual(sign)
+        tint(sign, .Warning)
+        Cocoa.add_arranged(controls, sign)
+        hang(box, c"sign", sign)
+        let mode = caption("", .Medium, 12.0, SECONDARY)
+        // The warning is read in full; the lists give way for it.
+        Cocoa.set_resistance(mode, 760.0, 0)
+        Cocoa.add_arranged(controls, mode)
+        hang(box, c"mode", mode)
+        Cocoa.add_arranged(controls, slack())
+        for b in parts.edits { let _ = tool(a.me, controls, b, "secondary") }
+        let label = caption(parts.switch.title, .Regular, 12.0, TEXT)
+        Cocoa.add_arranged(controls, label)
+        hang(box, c"switch_label", label)
+        let switch = make(Cocoa.switch_class())
+        Cocoa.set_tag(switch, parts.switch.id)
+        Cocoa.set_target(switch, .Some(a.me))
+        Cocoa.set_action(switch, sel(c"act:"))
+        Cocoa.set_accessibility(switch, ns(parts.switch.label))
+        Cocoa.add_arranged(controls, switch)
+        hang(box, c"switch", switch)
+
+        let under = hairline(false)
+        Cocoa.add_subview(right, under)
+        span(under, right)
+        pin(Cocoa.top(under), Cocoa.bottom(strip), 0.0)
+        let said = said_line(right, Cocoa.bottom(under), c"said")
+        hang(box, c"right", right)
+
+        let body = part_of(right)
+        span(body, right)
+        pin(Cocoa.top(body), Cocoa.bottom(said), 0.0)
+        let least = Cocoa.at_least(Cocoa.bottom(body), Cocoa.top(body), 56.0)
+        Cocoa.set_priority(least, 700.0)
+        Cocoa.set_active(least, true)
+        hang(box, c"body", body)
+
+        let changes = pane(a.me, right, Cocoa.bottom(body), PENDING, 68.0, parts.pending.scroll, parts.pending_buttons.view_of(), c"pending")
+        hang(box, c"pending", changes)
+        let value = pane(a.me, right, Cocoa.bottom(changes), INSPECTOR, 80.0, parts.value.box, parts.value_buttons.view_of(), c"value")
+        hang(box, c"value", value)
+        pin(Cocoa.bottom(value), Cocoa.bottom(right), 0.0)
+        Browser { box }
+    }
+}
+
+pub fn Browser.view(b: Browser) -> View { View { o: b.box } }
+
+/// Sizes what is in it now, rather than at the next turn: a list marks its picked row by its width.
+pub fn Browser.lay_out(b: Browser) needs { Ui } {
+    objc.with_autorelease_pool() { Cocoa.layout_now(b.box) }
+}
+
+/// The height of the list of databases, and whether there are tables to find in.
+pub fn Browser.set_lists(b: Browser, high: f64, tables: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(b.box, c"high") is .Some(c) { Cocoa.set_constant(c, high) }
+        if hung(b.box, c"narrow_well") is .Some(v) { Cocoa.set_hidden(v, !tables) }
+    }
+}
+
+/// What is looked at.
+pub fn Browser.show_body(b: Browser, v: View) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(body) = hung(b.box, c"body") else { return }
+        let _ = hold(body, v)
+    }
+}
+
+/// Which way of looking is picked.
+pub fn Browser.set_tab(b: Browser, id: i64) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(bar) = hung(b.box, c"bar") else { return }
+        let inside = Cocoa.arranged(bar)
+        for i in 0..Cocoa.count(inside) {
+            let button = Cocoa.at(inside, i)
+            if hung_str(button, c"look") != "choice" { continue }
+            let on = Cocoa.tag(button) == id
+            if (hung_str(button, c"picked") == "1") == on { continue }
+            hang_str(button, c"picked", if on { "1" } else { "" })
+            paint(button, false)
+            let title = hung_str(button, c"title")
+            Cocoa.set_accessibility(button, ns(if on { "$title, selected" } else { title }))
+        }
+    }
+}
+
+/// Another name for one of the ways of looking.
+pub fn Browser.set_name(b: Browser, id: i64, name: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(button) = Cocoa.view_with_tag(b.box, id) else { return }
+        if hung_str(button, c"title") != name { label_button(button, name, "", name) }
+    }
+}
+
+pub fn Browser.set_button(b: Browser, id: i64, shown: bool, on: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(button) = Cocoa.view_with_tag(b.box, id) else { return }
+        Cocoa.set_hidden(button, !shown)
+        if Cocoa.is_enabled(button) != on { enable(button, on) }
+    }
+}
+
+/// The bar of the ways of looking, and under it the one that narrows and pages, with its field.
+pub fn Browser.set_bar(b: Browser, shown: bool, paging: bool, narrow: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(b.box, c"bar") is .Some(v) { Cocoa.set_hidden(v, !shown) }
+        if hung(b.box, c"paging") is .Some(v) { Cocoa.set_hidden(v, !paging) }
+        if hung(b.box, c"paging_high") is .Some(c) { Cocoa.set_constant(c, if paging { 36.0 } else { 0.0 }) }
+        if hung(b.box, c"row_narrow") is .Some(v) { Cocoa.set_hidden(v, !narrow) }
+    }
+}
+
+/// The switch and the words beside it; while it is on they are a warning, with its sign.
+pub fn Browser.set_mode(b: Browser, shown: bool, on: bool, words: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(b.box, c"strip") is .Some(v) {
+            Cocoa.set_hidden(v, !shown)
+            surface(v, color(WARNING, if on { 0.12 } else { 0.0 }), 0.0)
+        }
+        if hung(b.box, c"strip_high") is .Some(c) { Cocoa.set_constant(c, if shown { 36.0 } else { 0.0 }) }
+        if hung(b.box, c"sign") is .Some(v) { Cocoa.set_hidden(v, !on) }
+        // While it is on, the warning beside it says what the switch is.
+        if hung(b.box, c"switch_label") is .Some(v) { Cocoa.set_hidden(v, on) }
+        if hung(b.box, c"mode") is .Some(f) {
+            put_text(f, words)
+            Cocoa.set_tooltip(f, ns(words))
+            Cocoa.set_text_color(f, solid(if on { TEXT } else { SECONDARY }))
+        }
+        if hung(b.box, c"switch") is .Some(s) && (Cocoa.state(s) == 1) != on { Cocoa.set_state(s, if on { 1 } else { 0 }) }
+    }
+}
+
+pub fn Browser.set_count(b: Browser, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { if hung(b.box, c"count") is .Some(f) { put_text(f, text); Cocoa.set_tooltip(f, ns(text)) } }
+}
+
+/// A line over what is looked at, "" for none.
+pub fn Browser.set_remark(b: Browser, text: str) needs { Ui } {
+    objc.with_autorelease_pool() { if hung(b.box, c"right") is .Some(v) { say_line(v, c"said", text, SECONDARY) } }
+}
+
+/// What the two fields hold: the tables' and the rows'.
+pub fn Browser.set_fields(b: Browser, tables: str, rows: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(b.box, c"narrow") is .Some(f) { put_text(f, tables) }
+        if hung(b.box, c"row_field") is .Some(f) { put_text(f, rows) }
+    }
+}
+
+/// What the rows' field says while it is empty.
+pub fn Browser.set_placeholder(b: Browser, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(f) = hung(b.box, c"row_field") else { return }
+        if hung_str(f, c"placeholder") == text { return }
+        hang_str(f, c"placeholder", text)
+        Cocoa.set_placeholder_text(Cocoa.cell_of(f), styled(text, font(.Regular, 12.0), solid(FAINT), 0.0, 0))
+        Cocoa.set_accessibility(f, ns(text))
+    }
+}
+
+/// The same as typing in the tables' field, or with `rows` the rows'. For tests.
+pub fn Browser.type_field(b: Browser, rows: bool, text: str) needs { Ui } {
+    objc.with_autorelease_pool() {
+        let .Some(f) = hung(b.box, if rows { c"row_field" } else { c"narrow" }) else { return }
+        Cocoa.set_string_value(f, ns(text))
+        if Cocoa.delegate_of(f) is .Some(me) { emit(me, "typed", Cocoa.tag(f), 0, [text.clone()]) }
+    }
+}
+
+/// Gives the keyboard to the tables' field, or with `rows` the rows'.
+pub fn Window.focus_filter(w: Window, b: Browser, rows: bool) needs { Ui } {
+    objc.with_autorelease_pool() {
+        if hung(b.box, if rows { c"row_field" } else { c"narrow" }) is .Some(f) { let _ = Cocoa.make_first_responder(w.win, f) }
+    }
+}
+
+fn set_pane(box: Obj, key: std.ffi.CStr, shown: bool, title: str, note: str) needs { Raw } {
+    let .Some(pane) = hung(box, key) else { return }
+    if hung(pane, c"title") is .Some(f) { put_text(f, title) }
+    if hung(pane, c"note") is .Some(f) { put_text(f, note); Cocoa.set_tooltip(f, ns(note)) }
+    if Cocoa.is_hidden(pane) != shown { return }
+    Cocoa.set_hidden(pane, !shown)
+    if hung(pane, c"room") is .Some(c) && !shown { Cocoa.set_active(c, false) }
+    if hung(pane, c"none") is .Some(c) { Cocoa.set_active(c, !shown) }
+    if hung(pane, c"room") is .Some(c) && shown { Cocoa.set_active(c, true) }
+    if shown { enter(pane, 0.0) }
+}
+
+/// The pane of a cell's value: its title and the words beside it.
+pub fn Browser.set_value(b: Browser, shown: bool, title: str, note: str) needs { Ui } {
+    objc.with_autorelease_pool() { set_pane(b.box, c"value", shown, title, note) }
+}
+
+/// The pane of what is pending.
+pub fn Browser.set_pending(b: Browser, shown: bool, title: str, note: str) needs { Ui } {
+    objc.with_autorelease_pool() { set_pane(b.box, c"pending", shown, title, note) }
+}
+
+/// The same as pressing one of its buttons or its switch. For tests.
+pub fn Browser.press(b: Browser, id: i64) -> bool needs { Ui } {
+    objc.with_autorelease_pool() {
+        if Cocoa.view_with_tag(b.box, id) is .Some(v) && Cocoa.is_hidden(v) { return false }
+        press(b.box, id)
+    }
+}

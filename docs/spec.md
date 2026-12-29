@@ -419,6 +419,7 @@ One window. The left side lists projects and their islands. The right side shows
 
 - **Island:** status, branch, connected agent, uncommitted files, app URLs, services, live logs and the current operation's steps
 - **This Mac:** every listening port and its owner, grouped by project, plus the disk space Pulo uses
+- **Databases** (`⌘5`): every island's databases and the saved ones, grouped by island. Postgres: tables, rows 200 a page with sorting and a filter, structure, the whole value of a clicked cell, and a query editor (`⌘↩`, Stop, time and count, errors under it, this session's queries). Redis: keys by pattern, a value by its type, a command box. It only reads until Allow Changes is on, which goes off with another database; edits to rows of a table with a primary key wait, listed, until saved or discarded together. Saved connections are added by address or from This Mac and removed. An island's page has Browse on each database, opens and copies an app's address by name, and counts uncommitted files.
 - **Actions:** new, open URL, copy path, copy connection string, start, stop, restart, reset, destroy
 - **States to design:** first launch, no project, no islands, creating, ready, stopped, failed with the failing step, daemon unreachable
 - **Keyboard:** `⌘N` new, `⌘R` reset, `⌘⌫` destroy, `⌘L` logs, arrow keys to move

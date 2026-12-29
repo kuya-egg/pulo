@@ -121,6 +121,7 @@ fn run(driven: bool) -> u8 needs { Posix, appkit.Ui, std.os.Libc, std.sys.Env, s
         }
         next_sheet(mut ui)
         tend_log(mut ui, m)
+        tend_grids(mut ui, m)
         tend_map(mut ui)
         if driven && settled && !drive(mut driver, ui)? { break }
 

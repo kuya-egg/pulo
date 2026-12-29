@@ -1,0 +1,254 @@
+/// The Databases page as it is drawn: the lists, the grid, what stands in its place and the value
+/// under it.
+namespace pulo_mac
+
+const DB_ROW: f64 = 28.0
+
+fn db_side_rows(dbs: Vec<DbEntry>) -> Vec<appkit.SideRow> {
+    let out: Vec<appkit.SideRow> = []
+    for e in dbs {
+        if e.header { out.push(appkit.SideRow { title: e.title.clone(), header: true, key: "h${e.workspace}" }); continue }
+        // A colour says whose it is, a shape and a word that it doesn't run.
+        let symbol = if !e.running { "pause.circle" } else if e.hue == 0 { "cylinder" } else { "" }
+        out.push(appkit.SideRow { symbol: symbol.clone(), tint: if e.running { .Plain } else { .Quiet }, title: e.title.clone(), detail: e.detail.clone(), spoken: if e.running { "${e.detail}, running" } else { "Stopped" }, key: "${e.workspace} ${e.service}", hue: e.hue })
+    }
+    out
+}
+
+fn db_table_rows(tables: Vec<DbTableEntry>) -> Vec<appkit.SideRow> {
+    let out: Vec<appkit.SideRow> = []
+    for t in tables {
+        if t.header { out.push(appkit.SideRow { title: t.title.clone(), header: true, key: "s${t.title}" }); continue }
+        out.push(appkit.SideRow { symbol: if t.view { "eye" } else { "tablecells" }, title: t.title.clone(), detail: t.detail.clone(), spoken: if t.view { "View" } else { "Table" }, key: t.name.clone() })
+    }
+    out
+}
+
+/// What stands in the grid's place: a note, or the columns of a table.
+fn db_page(s: Screen) -> Vec<appkit.FormItem> {
+    let out: Vec<appkit.FormItem> = []
+    let .Some(d) = s.db else { return out }
+    room_card(s, mut out)
+    if d.note is .Some(n) {
+        let (symbol, tint) = match n.look {
+            "busy" => (appkit.BUSY.clone(), appkit.Tint.Bright)
+            "error" => ("xmark.octagon.fill", appkit.Tint.Bad)
+            "stopped" => ("pause.circle.fill", appkit.Tint.Quiet)
+            _ => ("cylinder", appkit.Tint.Quiet)
+        }
+        let buttons: Vec<appkit.Button> = match n.fix {
+            .Start => [button(DB_START, "Start", true)]
+            .Retry => [button(DB_RETRY, "Try Again", true)]
+            .Clear => [button(DB_CLEAR, "Clear Filter", true)]
+            .None => []
+        }
+        out.push(.Empty(appkit.Line { symbol: move symbol, tint: tint, strong: true, title: n.title.clone(), detail: n.detail.clone(), buttons: move buttons }))
+        return out
+    }
+    if d.tab != .Structure { return out }
+    let rows: Vec<appkit.FormItem> = []
+    for c in d.columns {
+        let symbol = if c.key { "key.fill" } else if c.refers { "arrow.turn.up.right" } else { "minus" }
+        rows.push(.Row(appkit.Line { symbol: symbol.clone(), tint: if c.key { .Bright } else { .Quiet }, spoken: if c.key { "Primary key" } else if c.refers { "Refers to another table" } else { "Column" }, title: c.name.clone(), mono_title: true, detail: c.detail.clone() }))
+    }
+    if rows.is_empty() { return out }
+    out.push(.Heading { text: "Columns" })
+    out.push(.Card(move rows))
+    let indexes: Vec<appkit.FormItem> = []
+    for x in d.indexes { indexes.push(.Row(appkit.Line { title: x.clone(), mono_title: true })) }
+    if !indexes.is_empty() {
+        out.push(.Heading { text: "Indexes" })
+        out.push(.Card(move indexes))
+    }
+    out
+}
+
+/// Shows the Databases page, changing only what differs from `old`; `fresh` when it has just come.
+fn draw_db(mut ui: Ui, s: Screen, old: Screen, fresh: bool) needs { appkit.Ui } {
+    let .Some(d) = s.db else { return }
+    let before: Option<DbScreen> = if fresh { .None } else { old.db.clone() }
+    let back = if before is .Some(b) { b.asks != d.asks } else { false }
+    let new_dbs = if before is .Some(b) { back || b.dbs != d.dbs || b.picked != d.picked } else { true }
+    let new_tables = if before is .Some(b) { back || b.tables != d.tables || b.table != d.table } else { true }
+    let tables = !d.redis && !d.tables.is_empty() || d.tables_filter != ""
+    ui.browser.set_lists(std.num.min(d.dbs.len(), 8).to_f64() * DB_ROW + 4.0, tables)
+    if fresh { ui.browser.lay_out() }
+    if new_dbs {
+        ui.db_list.set_rows(db_side_rows(d.dbs).view_of())
+        ui.db_list.select(if d.picked < 0 { .None } else { .Some(d.picked.to_u64()) })
+    }
+    if new_tables {
+        ui.db_tables.set_rows(db_table_rows(d.tables).view_of())
+        ui.db_tables.select(if d.table < 0 { .None } else { .Some(d.table.to_u64()) })
+    }
+    // Only what changed here goes into the fields: what is being typed stays as it is.
+    if (if before is .Some(b) { b.typed != d.typed || b.tables_filter != d.tables_filter } else { true }) { ui.browser.set_fields(d.tables_filter, d.typed) }
+    ui.browser.set_placeholder(d.placeholder)
+    ui.browser.set_bar(d.picked >= 0, d.paging, d.narrow)
+    ui.browser.set_name(DB_ROWS, if d.redis { "Keys" } else { "Rows" })
+    ui.browser.set_name(DB_QUERY, if d.redis { "Command" } else { "Query" })
+    ui.browser.set_tab(match d.tab { .Rows => DB_ROWS, .Structure => DB_STRUCTURE, .Query => DB_QUERY })
+    ui.browser.set_button(DB_ROWS, d.query, d.query)
+    ui.browser.set_button(DB_STRUCTURE, d.structure, d.open)
+    ui.browser.set_button(DB_QUERY, d.query, d.query)
+    ui.browser.set_button(DB_CLEAR, d.paging && d.typed != "", true)
+    ui.browser.set_button(DB_PREV, d.paging && (d.prev || d.next), d.prev)
+    ui.browser.set_button(DB_NEXT, d.paging && (d.prev || d.next), d.next)
+    ui.browser.set_button(DB_MORE, d.more_keys, true)
+    ui.browser.set_button(DB_REFRESH, d.tab != .Query, true)
+    ui.browser.set_button(DB_REMOVE, d.saved, true)
+    ui.browser.set_button(DB_ADD_ROW, d.editable, true)
+    ui.browser.set_button(DB_DELETE_ROW, d.editable, d.can_delete)
+    ui.browser.set_name(DB_DELETE_ROW, d.delete_word)
+    ui.browser.set_mode(d.switch, d.write, d.mode)
+    ui.browser.set_count(d.count)
+    ui.browser.set_remark(d.remark)
+    match d.body {
+        .Page => {
+            if before is .Some(b) && b.body == .Page { ui.db_form.set(db_page(s).view_of()) } else { ui.db_form.turn(db_page(s).view_of()) }
+            ui.browser.show_body(ui.db_form.view())
+        }
+        .Grid => ui.browser.show_body(ui.db_grids[0].view())
+        .Query => {
+            ui.browser.show_body(ui.db_query.view())
+            let came = if before is .Some(b) { b.body != .Query } else { true }
+            if came || (if before is .Some(b) { b.sql != d.sql } else { true }) { ui.db_sql.set(d.sql) }
+            if came { ui.window.focus_editor(ui.db_sql) }
+            if came || (if before is .Some(b) { b.history != d.history } else { true }) {
+                let names: Vec<str> = ["Earlier queries"]
+                for h in d.history { names.push(h.clone()) }
+                ui.db_history.set(names.view_of(), 0)
+            }
+            ui.db_query.set_history_shown(!d.history.is_empty())
+            ui.db_query.set_running(d.running, true)
+            ui.db_query.say(d.status, d.bad)
+            ui.db_query.show_result(d.result_words == "" && !d.running, d.result_words)
+        }
+        .Keys => {
+            ui.browser.show_body(ui.db_split.view())
+            ui.db_split.set(d.key_title, d.key_shown)
+        }
+    }
+    if (if before is .Some(b) { b.sort != d.sort || b.down != d.down } else { true }) { ui.db_grids[0].set_sort(d.sort, d.down) }
+    for i in 0..4u64 {
+        let here = d.grid == i.to_i64()
+        ui.db_grids[i].set_cursor(if here { d.row } else { -1 }, if here { d.column } else { -1 })
+    }
+    if d.value is .Some(v) {
+        ui.browser.set_value(true, v.title, v.note)
+        // A draft is what is typed; only another cell, or a change made, replaces it.
+        let other = if before is .Some(b) { b.row != d.row || b.column != d.column || b.grid != d.grid || b.marks != d.marks || b.gen != d.gen || b.value != d.value && !v.editable } else { true }
+        let turned = if before is .Some(b) { if b.value is .Some(w) { w.editable != v.editable } else { true } } else { true }
+        if other || turned { ui.db_value.set(v.text) }
+        ui.db_value.set_editable(v.editable)
+        // The editor copies what is selected in it; there is no room for a button too.
+        ui.browser.set_button(DB_COPY, !v.editable, true)
+        ui.browser.set_button(DB_SET, v.editable, true)
+        ui.browser.set_button(DB_SET_NULL, v.editable, true)
+    } else {
+        ui.browser.set_value(false, "", "")
+        ui.browser.set_button(DB_COPY, false, false)
+        ui.browser.set_button(DB_SET, false, false)
+        ui.browser.set_button(DB_SET_NULL, false, false)
+    }
+    let n = d.pending.len()
+    let title = if n == 1 { "1 change not saved" } else { "$n changes not saved" }
+    ui.browser.set_pending(n > 0, title, if d.saving { "Saving…" } else if d.save_error != "" { "Couldn't save: nothing changed" } else { "Saved or discarded together" })
+    if n > 0 {
+        ui.db_pending.set(if d.save_error != "" { "${d.save_error}\n\n${std.text.join(d.pending.clone(), "\n")}" } else { std.text.join(d.pending.clone(), "\n") })
+        ui.db_pending.scroll_to_top()
+        ui.browser.set_button(DB_SAVE, true, d.editable && !d.saving)
+        ui.browser.set_button(DB_DISCARD, true, !d.saving)
+    }
+}
+
+/// What a grid's rows come from now: it is filled again when that changes.
+fn db_stamp(d: DbScreen, grid: u64) -> (u64, u64) {
+    match grid { 0 => (d.gen, d.marks), 1 => (d.result_gen, 0), 2 => (d.keys_gen, 0), _ => (d.value_gen, 0) }
+}
+
+/// Puts the grids' rows in when they are other ones: they are not part of the screen. A grid that
+/// can't be seen holds nothing, so that its rows don't stay in memory.
+fn tend_grids(mut ui: Ui, m: Model) needs { appkit.Ui } {
+    let .Some(d) = ui.shown.db else {
+        if !ui.db_drawn.is_empty() { empty_grids(mut ui) }
+        return
+    }
+    if ui.content != .Browse { return }
+    if ui.db_drawn.is_empty() { for _ in 0..4u64 { ui.db_drawn.push((0, 0)) } }
+    for i in 0..4u64 {
+        let stamp = db_stamp(d, i)
+        let was = ui.db_drawn[i]
+        if stamp == was { continue }
+        ui.db_drawn[i] = stamp
+        let g = db_grid(m, i.to_i64())
+        let columns: Vec<appkit.GridColumn> = []
+        for c in 0..g.names.len() { columns.push(appkit.GridColumn { title: g.names[c].clone(), width: g.widths[c].to_f64() }) }
+        ui.db_grids[i].set_columns(columns.view_of())
+        ui.db_grids[i].set_rows(grid_cells(g).view_of(), stamp.0 != was.0)
+        if i == 0 { ui.db_grids[0].set_sort(d.sort, d.down) }
+        if d.grid == i.to_i64() { ui.db_grids[i].set_cursor(d.row, d.column) }
+    }
+}
+
+fn empty_grids(mut ui: Ui) needs { appkit.Ui } {
+    for i in 0..4u64 {
+        ui.db_grids[i].set_rows([], true)
+    }
+    ui.db_drawn = []
+}
+
+fn grid_cells(g: DbGrid) -> Vec<Vec<appkit.GridCell>> {
+    let rows: Vec<Vec<appkit.GridCell>> = []
+    for row in g.rows {
+        let cells: Vec<appkit.GridCell> = []
+        for c in row {
+            let look: appkit.Look = match c.look { 1 => .Null, 2 => .Empty, 3 => .Cut, 4 => .Default, _ => .Value }
+            let pending: appkit.Pending = match c.pending { 1 => .Changed, 2 => .Deleted, _ => .None }
+            cells.push(appkit.GridCell { text: c.text.clone(), look: look, pending: pending, lead: c.lead.clone() })
+        }
+        rows.push(move cells)
+    }
+    rows
+}
+
+/// The Databases page's own buttons.
+fn db_command(s: Screen, id: i64) -> Option<Ask> {
+    let .Some(d) = s.db else { return .None }
+    match id {
+        DB_ROWS => .Some(.DbShow { tab: .Rows })
+        DB_STRUCTURE => .Some(.DbShow { tab: .Structure })
+        DB_QUERY => .Some(.DbShow { tab: .Query })
+        DB_PREV => .Some(.DbTurn { by: -1 })
+        DB_NEXT => .Some(.DbTurn { by: 1 })
+        DB_MORE => .Some(.DbMoreKeys)
+        DB_REFRESH | DB_RETRY => .Some(.DbRefresh)
+        DB_APPLY => .Some(.DbApply)
+        DB_CLEAR => .Some(.DbClear)
+        DB_COPY => .Some(.DbCell { grid: d.grid, row: d.row, column: d.column, copy: true })
+        DB_CLOSE => .Some(.DbCloseValue)
+        DB_START => .Some(.DbStart)
+        DB_REMOVE => .Some(.DbRemoveSaved)
+        DB_WRITE => .Some(.DbWrite { on: !d.write })
+        DB_ADD_ROW => .Some(.DbAddRow)
+        DB_DELETE_ROW => .Some(.DbDeleteRow)
+        DB_SET => .Some(.DbSetValue)
+        DB_SET_NULL => .Some(.DbSetNull)
+        DB_SAVE => .Some(.DbSave)
+        DB_DISCARD => .Some(.DbDiscard)
+        DB_RUN => .Some(.DbRun)
+        DB_STOP => .Some(.DbStopQuery)
+        _ => .None
+    }
+}
+
+/// A row of one of the page's two lists was picked.
+fn db_selected(s: Screen, list: i64, row: u64) -> Option<Ask> {
+    let .Some(d) = s.db else { return .None }
+    if list == DB_LIST {
+        if row >= d.dbs.len() || d.dbs[row].header { return .None }
+        return .Some(.DbPick { workspace: d.dbs[row].workspace, service: d.dbs[row].service.clone() })
+    }
+    if row >= d.tables.len() || d.tables[row].header { return .None }
+    .Some(.DbTable { name: d.tables[row].name.clone() })
+}

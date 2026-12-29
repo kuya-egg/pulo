@@ -2,6 +2,7 @@
 and nothing behind them.
 
 Used by tests/commands.py and tests/mcp.py. Run it as a program, `fake_daemon.py SOCKET`, to have a process to stop."""
+import fnmatch
 import json
 import os
 import re
@@ -54,6 +55,49 @@ def made_up_tools(project):
     }
 
 
+def column(name, kind, key=False, null=False, refers="", default=""):
+    return {"name": name, "kind": kind, "null": null, "key": key, "refers": refers, "default": default}
+
+
+def made_up_keys():
+    """What a made-up Redis holds: `key -> (type, seconds left or -1, value)`."""
+    keys = {
+        "name": ("string", -1, "ada"),
+        "session:abc": ("string", 120, "x" * 5000),
+        "user:1": ("hash", -1, [("email", "ada@example.com"), ("name", "Ada"), ("note", "")]),
+        "queue": ("list", -1, ["job-%d" % n for n in range(1, 251)]),
+        "tags": ("set", -1, ["blue", "green"]),
+        "scores": ("zset", -1, [("ada", "10"), ("bob", "7")]),
+        "events": ("stream", -1, [("1-0", "kind=login user=1")]),
+    }
+    for n in range(1, 251):
+        keys["item:%d" % n] = ("string", -1, "thing %d" % n)
+    return keys
+
+
+KEY_COLUMNS = {"string": ["value"], "hash": ["field", "value"], "list": ["index", "value"], "set": ["member"],
+               "zset": ["member", "score"], "stream": ["id", "fields"]}
+
+
+def made_up_tables():
+    """What a made-up Postgres holds: `name -> (schema.name's columns, rows as Python values)`."""
+    users = [[n, "user%d@example.com" % n, None if n % 3 == 0 else "" if n % 3 == 1 else "note %d" % n, "x" * 5000 if n == 2 else "2026-01-%02d" % (n % 28 + 1)]
+             for n in range(1, 451)]
+    return {
+        "public.users": {"kind": "table", "indexes": ["users_pkey UNIQUE (id)", "users_email_key UNIQUE (email)"], "columns": [
+            column("id", "int8", key=True, default="nextval('users_id_seq')"), column("email", "text"),
+            column("note", "text", null=True), column("joined", "text", null=True)], "rows": users},
+        "public.orders": {"kind": "table", "indexes": [], "columns": [
+            column("id", "int8", key=True), column("user_id", "int8", refers="public.users.id"), column("total", "numeric")],
+            "rows": [[n, n * 7 % 450 + 1, "%d.50" % (n * 3)] for n in range(1, 6)]},
+        "public.drafts": {"kind": "table", "indexes": [], "columns": [column("id", "int8", key=True)], "rows": []},
+        "public.logs": {"kind": "table", "indexes": [], "columns": [column("at", "text"), column("line", "text")],
+                        "rows": [["10:00", "started"], ["10:01", "ready"]]},
+        "audit.events": {"kind": "view", "indexes": [], "columns": [column("at", "timestamptz"), column("what", "text")],
+                         "rows": [["2026-01-01 10:00:00+00", "login"]]},
+    }
+
+
 class Fake:
     """One project and its islands. Change the attributes to shape what happens."""
 
@@ -96,6 +140,15 @@ class Fake:
                     "limits": "An island's pods get 256 MB of memory each unless they ask for more, and 1 GB and 20 pods in all."}
         self.pods = {"default": [("web-1", "1/1", "Running")]}  # namespace -> [(name, ready, status)]
         self.pod_notes = []         # what the listing says under its table
+        # Databases: every island's `db` and `cache`, `saved` connections besides them, the tables
+        # of the made-up Postgres, and jobs that stay running while `db_holds`.
+        self.saved_dbs = []
+        self.db_tables = made_up_tables()
+        self.db_keys = made_up_keys()
+        self.db_jobs = []
+        self.db_holds = False
+        self.no_dbs = False         # no island has a database
+        self.db_note = ""           # what every rows job says about them
         self.k8s_holds = False      # a start stays under way until `cluster_up`
         self.lock = threading.RLock()
         self.server = None
@@ -255,6 +308,8 @@ class Fake:
             return 200, {"bytes": 7340032000, "free": 48318382080}
         if (method, path) == ("GET", "/v1/ports"):
             return 200, {"ports": self.ports}
+        if path == "/v1/dbs" or path.startswith("/v1/dbs/"):
+            return self.db_route(method, path, body)
         if path == "/v1/tools" or path.startswith("/v1/tools/"):
             return self.tool_route(method, path, body)
         if (method, path) == ("POST", "/v1/projects/open"):
@@ -313,6 +368,190 @@ class Fake:
                 raise Refused("not_found", "There is no such island.")
             return self.island(method, w, m[2] or "", query, body)
         raise Refused("not_found", "There is nothing at this address.")
+
+    def dbs(self):
+        found = []
+        for w in [] if self.no_dbs else list(self.workspaces.values()):
+            running = w["status"] in ("ready", "degraded")
+            for service in w["services"]:
+                kind = "redis" if service["name"] == "cache" else "postgres"
+                port = int(service["address"].rsplit(":", 1)[1])
+                found.append({"workspace": w["id"], "island": w["name"], "project": self.name, "service": service["name"],
+                              "kind": kind, "port": port, "running": running, "note": ""})
+        return found + self.saved_dbs
+
+    def db_route(self, method, path, body):
+        if (method, path) == ("GET", "/v1/dbs"):
+            return 200, {"dbs": self.dbs()}
+        if (method, path) == ("POST", "/v1/dbs/saved"):
+            order = self.want(body, name=str, url=str)
+            name, url = order["name"], urlparse(order["url"])
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name):
+                raise Refused("invalid_name", "\"%s\" can't be a connection's name." % name, "Use small letters, numbers and dashes.")
+            if url.scheme not in ("postgres", "postgresql", "redis") or url.hostname not in ("localhost", "127.0.0.1", "::1"):
+                raise Refused("invalid_request", "Only a Postgres or Redis on this Mac can be saved.", "Use localhost, such as postgres://me@localhost:5432/app.")
+            self.saved_dbs = [d for d in self.saved_dbs if d["service"] != name]   # saving again replaces
+            found = {"workspace": 0, "island": "", "project": "", "service": name, "kind": "redis" if url.scheme == "redis" else "postgres",
+                     "port": url.port or 0, "running": True, "note": ""}
+            self.saved_dbs.append(found)
+            return 201, found
+        m = re.fullmatch(r"/v1/dbs/saved/([a-z][a-z0-9-]*)", path)
+        if m and method == "DELETE":
+            if not any(d["service"] == m[1] for d in self.saved_dbs):
+                raise Refused("not_found", "There is no such connection.")
+            self.saved_dbs = [d for d in self.saved_dbs if d["service"] != m[1]]
+            return 200, {"dbs": self.dbs()}
+        if (method, path) == ("POST", "/v1/dbs/jobs"):
+            order = self.want(body, workspace=int, service=str, kind=str, table=str, sql=str, filter=str, sort=str,
+                              down=bool, offset=int, limit=int, write=bool, changes=list)
+            if not any((d["workspace"], d["service"], d["running"]) == (order["workspace"], order["service"], True) for d in self.dbs()):
+                raise Refused("not_found", "That database isn't running.", "Start its island.")
+            job = {"id": len(self.db_jobs) + 1, "status": "running", "columns": [], "rows": [], "more": False, "next": "",
+                   "affected": 0, "ms": 3, "tables": [], "error": "", "hint": "", "note": ""}
+            self.db_jobs.append((job, order))
+            if not self.db_holds:
+                self.db_finish(job, order)
+            return 202, job
+        m = re.fullmatch(r"/v1/dbs/jobs/(\d+)(/stop)?", path)
+        if m and int(m[1]) <= len(self.db_jobs):
+            job, order = self.db_jobs[int(m[1]) - 1]
+            if m[2] and method == "POST":
+                if job["status"] == "running":
+                    job.update(status="stopped")
+            elif job["status"] == "running" and not self.db_holds:
+                self.db_finish(job, order)
+            return 200, job
+        raise Refused("not_found", "There is no such job.")
+
+    def db_finish(self, job, order):
+        # A query that says to sleep goes on until it is stopped.
+        if order["kind"] == "query" and "sleep" in order["sql"].lower():
+            return
+        job["status"] = "done"
+        if order["kind"] == "change":
+            return self.db_change(job, order)
+        if order["kind"] == "keys":
+            return self.db_keys_page(job, order)
+        if order["kind"] == "key":
+            return self.db_key_page(job, order)
+        if order["kind"] == "query":
+            redis = next(d for d in self.dbs() if (d["workspace"], d["service"]) == (order["workspace"], order["service"]))["kind"] == "redis"
+            return self.redis_command(job, order) if redis else self.db_query(job, order)
+        if order["kind"] == "schema":
+            for name, table in self.db_tables.items():
+                schema, short = name.split(".")
+                job["tables"].append({"schema": schema, "name": short, "kind": table["kind"], "rows": len(table["rows"]),
+                                      "columns": table["columns"], "indexes": table["indexes"]})
+            return
+        table = self.db_tables[order["table"]]
+        names = [c["name"] for c in table["columns"]]
+        rows = list(table["rows"])
+        if order["filter"]:
+            m = re.fullmatch(r"id\s*(<|>|=)\s*(\d+)", order["filter"])
+            if not m:
+                job.update(status="failed", error='column "%s" does not exist' % order["filter"].split()[0], hint="Write it as SQL after WHERE, such as id > 10.")
+                return
+            keep = {"<": int.__lt__, ">": int.__gt__, "=": int.__eq__}[m[1]]
+            rows = [r for r in rows if keep(r[0], int(m[2]))]
+        if order["sort"]:
+            at = names.index(order["sort"])
+            rows.sort(key=lambda r: (r[at] is None, r[at] if r[at] is not None else 0), reverse=order["down"])
+        start, size = order["offset"], min(order["limit"], 200)
+        job["note"] = self.db_note
+        job["columns"] = table["columns"]
+        job["more"] = len(rows) > start + size
+        for row in rows[start:start + size]:
+            job["rows"].append([{"text": "" if v is None else str(v)[:4096], "null": v is None,
+                                 "cut": v is not None and len(str(v)) > 4096} for v in row])
+
+    @staticmethod
+    def db_value(v):
+        return {"text": "" if v is None else str(v)[:4096], "null": v is None, "cut": v is not None and len(str(v)) > 4096}
+
+    def db_query(self, job, order):
+        words = order["sql"].split()
+        first = words[0].lower() if words else ""
+        if first == "select":
+            users = self.db_tables["public.users"]["rows"]
+            wide = [c for c in words if c.isdigit()]
+            if "wide" in order["sql"]:
+                job["columns"] = [column("c%d" % i, "text") for i in range(40)]
+                job["rows"] = [[self.db_value("row %d column %d" % (r, i)) for i in range(40)] for r in range(200)]
+                job["more"] = True
+                return
+            job["columns"] = [column("id", "int8"), column("email", "text")]
+            found = users[:int(wide[-1])] if wide else users
+            job["rows"] = [[self.db_value(r[0]), self.db_value(r[1])] for r in found[:200]]
+            job["more"] = len(found) > 200
+            job["ms"] = 12
+        elif first in ("insert", "update", "delete"):
+            if not order["write"]:
+                job.update(status="failed", error="Without writing only SELECT, WITH, VALUES, TABLE, SHOW and EXPLAIN run.", hint="Turn on writing to run anything else.")
+                return
+            job["affected"] = 3
+        else:
+            job.update(status="failed", error='syntax error at or near "%s"' % (words[0] if words else ""), hint="")
+
+    def redis_command(self, job, order):
+        words = order["sql"].split()
+        first = words[0].upper()
+        if first == "GET":
+            job["columns"] = [column("value", "string")]
+            kept = self.db_keys.get(words[1])
+            job["rows"] = [[self.db_value(kept[2] if kept else None)]]
+        elif first == "SET":
+            if not order["write"]:
+                job.update(status="failed", error="SET writes, and this connection is read-only", hint="")
+                return
+            self.db_keys[words[1]] = ("string", -1, words[2])
+            job["columns"] = [column("value", "string")]
+            job["rows"] = [[self.db_value("OK")]]
+        else:
+            job.update(status="failed", error="ERR unknown command '%s'" % words[0], hint="")
+
+    def db_keys_page(self, job, order):
+        found = sorted(k for k in self.db_keys if fnmatch.fnmatchcase(k, order["filter"] or "*"))
+        start = int(order["table"] or 0)
+        job["columns"] = [column(n, "string") for n in ("key", "type", "ttl")]
+        for key in found[start:start + order["limit"]]:
+            kind, ttl, _ = self.db_keys[key]
+            job["rows"].append([self.db_value(key), self.db_value(kind), self.db_value(ttl)])
+        job["next"] = str(start + order["limit"]) if start + order["limit"] < len(found) else ""
+
+    def db_key_page(self, job, order):
+        if order["table"] not in self.db_keys:
+            return
+        kind, _, value = self.db_keys[order["table"]]
+        job["columns"] = [column(n, kind) for n in KEY_COLUMNS[kind]]
+        rows = [[value]] if kind == "string" else [[i, v] for i, v in enumerate(value)] if kind == "list" else [[v] for v in value] if kind == "set" else value
+        start, size = order["offset"], min(order["limit"], 200)
+        job["rows"] = [[self.db_value(v) for v in row] for row in rows[start:start + size]]
+        job["more"] = len(rows) > start + size
+
+    def db_change(self, job, order):
+        if not order["write"]:
+            job.update(status="failed", error="cannot execute in a read-only transaction", hint="")
+            return
+        tables = {name: dict(t, rows=[list(r) for r in t["rows"]]) for name, t in self.db_tables.items()}
+        for change in order["changes"]:
+            table = tables[change["table"]]
+            names = [c["name"] for c in table["columns"]]
+            values = {c["column"]: None if c["null"] else c["value"] for c in change["set"]}
+            if any(values.get(c["name"], 0) is None and not c["null"] for c in table["columns"]):
+                job.update(status="failed", error="null value violates a not-null constraint", hint="Give that column a value.")
+                return
+            key = {c["column"]: c["value"] for c in change["key"]}
+            matches = [r for r in table["rows"] if change["action"] != "insert" and all(str(r[names.index(k)]) == v for k, v in key.items())]
+            if change["action"] == "insert":
+                table["rows"].append([values.get(n, max([0] + [r[0] for r in table["rows"]]) + 1 if n == "id" else None) for n in names])
+            elif change["action"] == "delete":
+                table["rows"] = [r for r in table["rows"] if r not in matches]
+            else:
+                for r in matches:
+                    for n, v in values.items():
+                        r[names.index(n)] = v
+            job["affected"] += 1
+        self.db_tables = tables
 
     def tool_route(self, method, path, body):
         if (method, path) == ("GET", "/v1/tools"):

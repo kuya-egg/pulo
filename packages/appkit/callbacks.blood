@@ -51,6 +51,7 @@ fn register() needs { Raw } {
         method(c, c"doubled:", Cocoa.double_callback(), c"v@:@")
         method(c, c"clicked:", Cocoa.clicked_callback(), c"v@:@")
         method(c, c"controlTextDidChange:", Cocoa.typed_callback(), c"v@:@")
+        method(c, c"textDidChange:", Cocoa.text_changed_callback(), c"v@:@")
         method(c, c"controlTextDidEndEditing:", Cocoa.left_field_callback(), c"v@:@")
         method(c, c"control:textView:doCommandBySelector:", Cocoa.command_callback(), c"B@:@@:")
         method(c, c"answer:", Cocoa.answer_callback(), c"v@:@")
@@ -75,6 +76,11 @@ fn register() needs { Raw } {
         method(c, c"menuForEvent:", Cocoa.menu_callback(), c"@@:@")
         method(c, c"mouseMoved:", Cocoa.moved_callback(), c"v@:@")
         method(c, c"mouseExited:", Cocoa.left_callback(), c"v@:@")
+        Cocoa.register_class(c)
+    }
+    if Cocoa.new_class(Cocoa.table_class(), c"AppKitGrid", 0) is .Some(c) {
+        method(c, c"keyDown:", Cocoa.grid_key_callback(), c"v@:@")
+        method(c, c"copy:", Cocoa.grid_copy_callback(), c"v@:@")
         Cocoa.register_class(c)
     }
     if Cocoa.new_class(Cocoa.button_class(), c"AppKitButton", 0) is .Some(c) {
@@ -187,7 +193,13 @@ fn register() needs { Raw } {
     provide { Cocoa, objc.Runtime } {
         // Only the palette's list answers a single click; `double` has its own.
         let row = Cocoa.clicked_row(table)
-        if row >= 0 { emit(me, "picked", Cocoa.tag(table), row, []) }
+        if hung(table, c"grid") is .Some(_) {
+            let column = Cocoa.clicked_column(table)
+            if row >= 0 && column >= 0 {
+                let _ = Cocoa.make_first_responder(Cocoa.window_of(table), table)
+                say_cell(table, row, column, 1)
+            }
+        } else if row >= 0 { emit(me, "picked", Cocoa.tag(table), row, []) }
     }
 }
 
@@ -195,6 +207,13 @@ fn register() needs { Raw } {
     provide { Cocoa, objc.Runtime } {
         let field = notification_object(note)
         emit(me, "typed", Cocoa.tag(field), 0, [read(Cocoa.string_value(field))])
+    }
+}
+
+@c_fn("appkit_text_changed") pub fn on_text_changed(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let text = notification_object(note)
+        if hung(text, c"field") is .Some(_) { emit(me, "typed", number(hung_str(text, c"field")), 0, [read(Cocoa.text_of(text))]) }
     }
 }
 
@@ -289,6 +308,7 @@ fn register() needs { Raw } {
 
 @c_fn("appkit_cell") pub fn on_cell(_me: Obj, _cmd: objc.ObjcSel, table: Obj, column: Option<Obj>, row: i64) -> Obj {
     provide { Cocoa, objc.Runtime } {
+        if column is .Some(c) && hung(table, c"grid") is .Some(_) { return grid_cell(table, c, row) }
         // A header row has no column.
         if column is .Some(c) && hung(table, c"columns") is .Some(_) { data_cell(table, c, row) } else { side_cell(table, row) }
     }
@@ -299,7 +319,7 @@ fn register() needs { Raw } {
 }
 
 @c_fn("appkit_selectable") pub fn on_selectable(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> bool {
-    provide { Cocoa, objc.Runtime } { !is_header(table, row) && !above_bottom_row(table) }
+    provide { Cocoa, objc.Runtime } { hung(table, c"grid") is .None && !is_header(table, row) && !above_bottom_row(table) }
 }
 
 @c_fn("appkit_selected") pub fn on_selected(me: Obj, _cmd: objc.ObjcSel, note: Obj) {
@@ -314,8 +334,22 @@ fn register() needs { Raw } {
     }
 }
 
-@c_fn("appkit_sorted") pub fn on_sorted(_me: Obj, _cmd: objc.ObjcSel, table: Obj, _old: Option<Obj>) {
-    provide { Cocoa, objc.Runtime } { arrange(table) }
+@c_fn("appkit_sorted") pub fn on_sorted(me: Obj, _cmd: objc.ObjcSel, table: Obj, _old: Option<Obj>) {
+    provide { Cocoa, objc.Runtime } { if hung(table, c"grid") is .Some(_) { say_sort(me, table) } else { arrange(table) } }
+}
+
+@c_fn("appkit_grid_key") pub fn on_grid_key(table: Obj, _cmd: objc.ObjcSel, event: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        if !grid_key(table, Cocoa.key_code(event)) { call_super(table, "NSTableView", c"keyDown:", event.raw) }
+    }
+}
+
+/// ⌘C: the cell that is looked at, as when it is asked for.
+@c_fn("appkit_grid_copy") pub fn on_grid_copy(table: Obj, _cmd: objc.ObjcSel, _sender: Option<Obj>) {
+    provide { Cocoa, objc.Runtime } {
+        let (row, column) = cursor_of(table)
+        if row >= 0 { say_cell(table, row, column, 1) }
+    }
 }
 
 @c_fn("appkit_should_close") pub fn on_should_close(me: Obj, _cmd: objc.ObjcSel, _window: Obj) -> bool {
@@ -370,6 +404,7 @@ fn register() needs { Raw } {
 
 @c_fn("appkit_height") pub fn on_height(_me: Obj, _cmd: objc.ObjcSel, table: Obj, row: i64) -> f64 {
     provide { Cocoa, objc.Runtime } {
+        if hung(table, c"grid") is .Some(_) { return GRID_ROW }
         if hung(table, c"columns") is .Some(_) { return 32.0 }
         if hung(table, c"results") is .Some(_) { return PALETTE_ROW }
         let .Some(rows) = hung(table, c"rows") else { return ROW }

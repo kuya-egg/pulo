@@ -25,7 +25,7 @@ const HISTORY_MS: i64 = 300_000
 // What the screen is made of.
 
 /// What the right side shows.
-@derive(Copy, Eq) pub enum Page { Home, Map, Ci, Kubernetes, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
+@derive(Copy, Eq) pub enum Page { Home, Map, Ci, Kubernetes, Databases, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
 /// A workspace's tabs.
 @derive(Copy, Eq) pub enum Tab { Overview, Logs, Stats, Ci }
 /// The daemon.
@@ -33,7 +33,7 @@ const HISTORY_MS: i64 = 300_000
 /// One sidebar line; `symbol` is an SF Symbol name.
 @derive(Eq) pub struct Row { pub page: Page, pub title: str, pub detail: str, pub symbol: str, pub header: bool, pub status: str = "", pub hue: u64 = 0 }
 /// An app, service or program. `id` is a program's number, 0 for the others.
-@derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "" }
+@derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "", pub browse: bool = false, pub named: str = "" }
 /// The one thing to do about something that needs the person.
 @derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks, Install, KubeStart, KubeSee }
 /// What needs the person, on Home. `what` is the app or service to restart.
@@ -181,6 +181,8 @@ const HISTORY_MS: i64 = 300_000
     /// The Kubernetes page, or an island's part of it.
     pub kube: Option<KubeView>
     pub offers: KubeOffers
+    /// The Databases page.
+    pub db: Option<DbScreen>
 }
 /// What the person did.
 pub enum Ask {
@@ -291,6 +293,46 @@ pub enum Ask {
     KubeLogs { id: i64, pod: str }
     /// A port it holds, in the browser.
     KubePort { port: i64 }
+    /// An island's database on the Databases page, and one picked there; `workspace` 0 is a saved
+    /// connection, `service` then its name.
+    DbBrowse { workspace: i64, service: str }
+    DbPick { workspace: i64, service: str }
+    /// `name` is `schema.name`.
+    DbTable { name: str }
+    DbNarrowTables { text: str }
+    DbShow { tab: DbTab }
+    /// What the rows' field holds; `DbApply` narrows the rows by it.
+    DbTyped { text: str }
+    DbApply
+    DbClear
+    DbSort { column: i64 }
+    /// A page on (1) or back (-1).
+    DbTurn { by: i64 }
+    DbRefresh
+    DbStart
+    /// A cell of the grid; with `copy` its value goes to the clipboard.
+    DbCell { grid: i64, row: i64, column: i64, copy: bool }
+    DbCloseValue
+    DbDiscardSure
+    DbMoreKeys
+    /// The value being typed, then put in its cell; or NULL put there.
+    DbDraft { text: str }
+    DbSetValue
+    DbSetNull
+    DbAddRow
+    DbDeleteRow
+    DbSave
+    DbDiscard
+    DbWrite { on: bool }
+    DbSql { text: str }
+    DbRun
+    DbStopQuery
+    DbHistory { index: u64 }
+    DbAddSaved { name: str, url: str }
+    DbRemoveSaved
+    DbRemoveSavedSure { name: str }
+    /// An app's address by name goes to the clipboard.
+    CopyAddress { app: str }
 }
 /// What must happen now.
 pub enum Do {
@@ -307,7 +349,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup, Tools, Install, InstallState, InstallStop, MacRemove, KubeState, KubePods, KubeLog, KubeKey, KubeAct }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup, Tools, Install, InstallState, InstallStop, MacRemove, KubeState, KubePods, KubeLog, KubeKey, KubeAct, DbList, DbJob, DbStop, DbSaveConn, DbDropConn }
 
 struct Flight {
     id: u64
@@ -396,6 +438,7 @@ pub struct Model {
     mac_tab: MacTab = .Ports
     tools: Tools = Tools {}
     kube: Kube = Kube {}
+    dbs: Dbs = new_dbs()
 }
 
 pub fn new() -> Model { Model {} }
@@ -689,6 +732,7 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
     }
     ci_tick(mut m, mut out, now_ns)
     kube_tick(mut m, mut out, now_ns)
+    db_tick(mut m, mut out, now_ns)
     out
 }
 
@@ -713,6 +757,7 @@ fn show(mut m: Model, page: Page) {
     m.tools.agreeing = false
     close_pod(mut m)
     m.kube.asked = .None
+    m.dbs.asked = .None
 }
 
 /// The least and most of a setting.
@@ -889,6 +934,7 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
                 m.picks += 1
                 m.want = 0
                 show(mut m, list[row.to_u64()].page)
+                if m.selected is .Databases { settle_db(mut m, mut out) }
             }
         }
         .Draft { name, value } => m.draft = .Some((name.clone(), value))
@@ -926,7 +972,7 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
         .Dismiss => m.refusal = .None
         .Filter { text } => m.filter = text.clone()
         .OnlyOurs { on } => m.only_ours = on
-        .Go { page } => go(mut m, page)
+        .Go { page } => { go(mut m, page); if page == .Databases { settle_db(mut m, mut out) } }
         .Tab { tab } => set_tab(mut m, tab)
         .Details { shown } => m.details = shown
         .OpenApp { id } => { if ws_at(m, id) is .Some(i) { open(mut out, m.workspaces[i].clone(), "") } }
@@ -1125,15 +1171,30 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
         .KubeEmptySure { .. } => kube_asked(mut m, mut out, a),
         .KubeLogs { .. } => kube_asked(mut m, mut out, a),
         .KubePort { .. } => kube_asked(mut m, mut out, a),
+        .DbBrowse { .. } | .DbPick { .. } | .DbTable { .. } | .DbNarrowTables { .. } | .DbShow { .. }
+            | .DbTyped { .. } | .DbApply | .DbClear | .DbSort { .. } | .DbTurn { .. } | .DbRefresh
+            | .DbStart | .DbCell { .. } | .DbCloseValue | .DbDiscardSure | .DbMoreKeys | .DbDraft { .. }
+            | .DbSetValue | .DbSetNull | .DbAddRow | .DbDeleteRow | .DbSave | .DbDiscard | .DbWrite { .. }
+            | .DbSql { .. } | .DbRun | .DbStopQuery | .DbHistory { .. } | .DbAddSaved { .. }
+            | .DbRemoveSaved | .DbRemoveSavedSure { .. } => db_asked(mut m, mut out, a, now_ns),
+        .CopyAddress { app } => {
+            if current(m) is .Some(i) {
+                for x in m.workspaces[i].apps { if x.name == app && x.name_url != "" { out.push(.Copy { text: client.clean(x.name_url, false) }) } }
+            }
+        }
     }
+    db_step(mut m, mut out, now_ns)
     out
 }
+
+/// Where an app is opened: by its name when it has an address by name.
+fn opens_at(a: client.AppInfo) -> str { client.clean(if a.name_url != "" { a.name_url.clone() } else { a.url.clone() }, false) }
 
 /// The named app's address, or that of `web`, or else of the last one.
 fn app_url(w: client.Workspace, name: str) -> str {
     let wanted = if name == "" { "web" } else { name.clone() }
-    for a in w.apps { if a.name == wanted { return client.clean(a.url, false) } }
-    if name != "" || w.apps.is_empty() { "" } else { client.clean(w.apps[w.apps.len() - 1].url, false) }
+    for a in w.apps { if a.name == wanted { return opens_at(a) } }
+    if name != "" || w.apps.is_empty() { "" } else { opens_at(w.apps[w.apps.len() - 1]) }
 }
 
 // What the daemon answered.
@@ -1179,6 +1240,8 @@ fn doing(f: Flight) -> str {
         .InstallStop => "stop installing $name"
         .MacRemove => "remove $name"
         .Env => "copy the connection string"
+        .DbSaveConn => "save the connection"
+        .DbDropConn => "remove ${name}"
         .KubeKey => "copy the kubeconfig"
         .KubeAct => f.name.clone()
         _ => "do that"
@@ -1443,6 +1506,11 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
                 kube_answer(mut m, got.clone())
             }
         }
+        .DbList => { db_list_answer(mut m, mut out, status, body); db_step(mut m, mut out, now_ns) }
+        .DbJob => { db_job_answer(mut m, mut out, f, status, body); db_step(mut m, mut out, now_ns) }
+        .DbSaveConn | .DbDropConn => db_conn_answer(mut m, mut out, f, status, body)
+        // A job that is over already can't be stopped, which is as good.
+        .DbStop => {}
         _ => {
             // Whatever the overview on its way says was true before this.
             for i in 0..m.flights.len() { if m.flights[i].call is .Overview { m.flights[i].stale = true } }
@@ -1857,6 +1925,7 @@ fn rows(m: Model) -> Vec<Row> {
     out.push(Row { page: .Map, title: "Map", detail: "", symbol: "square.grid.3x2", header: false })
     out.push(Row { page: .Ci, title: "CI", detail: "", symbol: "checkmark.seal", header: false })
     out.push(Row { page: .Kubernetes, title: "Kubernetes", detail: "", symbol: "hexagon", header: false })
+    out.push(Row { page: .Databases, title: "Databases", detail: "", symbol: "cylinder", header: false })
     for p in m.projects {
         out.push(Row {
             page: .Project { id: p.id }, title: client.clean(p.name, false), detail: if p.trusted { "" } else { "Not approved" }
@@ -1875,7 +1944,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, mac_tab: .Ports, tools: .None, jobs: .None, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}, kube: .None, offers: KubeOffers {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, mac_tab: .Ports, tools: .None, jobs: .None, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}, kube: .None, offers: KubeOffers {}, db: .None
     }
 }
 
@@ -1900,8 +1969,8 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     s.facts.push(("Folder", client.clean(w.path, false)))
     s.facts.push(("Agents", if w.agents > 0 { "${w.agents} connected" } else { "None" }))
     s.facts.push(("Uncommitted changes", "${w.changes}"))
-    for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "", cpu: cpu_text(m, w.id, a.name), memory: memory_now(m, w.id, a.name) }) }
-    for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "", cpu: cpu_text(m, w.id, x.name), memory: memory_now(m, w.id, x.name) }) }
+    for a in w.apps { s.apps.push(Item { name: client.clean(a.name, false), value: client.clean(a.url, false), status: client.clean(a.status, false), note: "", cpu: cpu_text(m, w.id, a.name), memory: memory_now(m, w.id, a.name), named: client.clean(a.name_url, false) }) }
+    for x in w.services { s.services.push(Item { name: client.clean(x.name, false), value: client.clean(x.address, false), status: client.clean(x.status, false), note: "", cpu: cpu_text(m, w.id, x.name), memory: memory_now(m, w.id, x.name), browse: (m.dbs.list.any { d => d.workspace == w.id && d.service == x.name }) }) }
     let gone: u64 = 0
     for x in w.programs { if x.status == "exited" { gone += 1 } }
     for x in w.programs {
@@ -2349,6 +2418,7 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Ci => { s.title = "CI"; ci_screen(m, mut s, 0) }
         .Settings => { settings_screen(m, mut s); s.jobs = .Some(jobs_view(m)) }
         .Kubernetes => { s.title = "Kubernetes"; s.kube = kube_view(m, 0) }
+        .Databases => db_screen(m, mut s, now_ns)
         .Nothing => {}
     }
     // A pod's log stands under the page that lists it.

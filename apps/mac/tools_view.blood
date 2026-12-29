@@ -36,8 +36,10 @@ fn tools_tab(s: Screen, t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
 
 fn databases_tab(t: ToolsScreen, mut out: Vec<appkit.FormItem>) {
     let rows: Vec<appkit.FormItem> = []
-    for d in t.databases {
-        rows.push(.Row(appkit.Line { symbol: if d.running { "play.circle" } else { "pause.circle" }, tint: if d.running { .Good } else { .Quiet }, spoken: if d.running { "Running" } else { "Not running" }, title: d.name.clone(), detail: d.detail.clone() }))
+    for i in 0..t.databases.len() {
+        let d = t.databases[i].clone()
+        let buttons: Vec<appkit.Button> = if d.url == "" { [] } else { [appkit.Button { id: ADD_LOCAL + i.to_i64(), title: "Add to Databases", label: "Add ${d.name} to the Databases page" }] }
+        rows.push(.Row(appkit.Line { symbol: if d.running { "play.circle" } else { "pause.circle" }, tint: if d.running { .Good } else { .Quiet }, spoken: if d.running { "Running" } else { "Not running" }, title: d.name.clone(), detail: d.detail.clone(), buttons: move buttons }))
     }
     if rows.is_empty() { rows.push(.Row(appkit.Line { symbol: "cylinder", tint: .Quiet, title: "No databases found", detail: "Pulo looks for Homebrew's, Postgres.app's, containers and its own." })) }
     out.push(.Card(move rows))

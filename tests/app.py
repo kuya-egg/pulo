@@ -38,13 +38,17 @@ JOBS_SETUP, JOBS_CANCEL, JOBS_AGREE, JOBS_XCODE_LICENCE, JOBS_MAC_LICENCE, JOBS_
 SET_CI_MEMORY, USUAL_CI_MEMORY, INSTALL = 87, 89, 35000
 KUBE_PAGE, KUBE_START, KUBE_STOP, KUBE_KEEP, KUBE_COPY, KUBE_RESET, KUBE_REMOVE = range(90, 97)
 KUBE_EMPTY, KUBE_PORT, KUBE_POD, KUBE_FREE = 900000000, 910000000, 920000000, 930000000
+DB_PAGE, DB_ROWS, DB_STRUCTURE, DB_PREV, DB_NEXT = range(97, 102)
+DB_REFRESH, DB_APPLY, DB_CLEAR, DB_COPY, DB_CLOSE, DB_START, DB_RETRY = range(102, 109)
+DB_QUERY, DB_ADD, DB_REMOVE, DB_MORE, DB_WRITE, DB_ADD_ROW, DB_DELETE_ROW, DB_SET, DB_SET_NULL, DB_SAVE, DB_DISCARD, DB_RUN, DB_STOP = range(111, 124)
+BROWSE_SERVICE, ADD_LOCAL, COPY_ADDRESS = 15000, 16000, 17000
 
 
 class App:
     def __init__(self, home=W.HOME):
         keep = ("HOME", "USER", "SHELL", "TMPDIR", "LOGNAME")
         env = {k: W.ENV[k] for k in keep if k in W.ENV}
-        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", PULO_HOME=home, PULO_FIRST_PORT="45000", PULO_PROXY_PORT="0")
+        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", PULO_HOME=home, PULO_FIRST_PORT="45000", PULO_PROXY_PORT=W.ENV["PULO_PROXY_PORT"])
         self.p = subprocess.Popen([APP, "--drive"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         W.started.append(self.p)
         self.shots = 0
@@ -164,6 +168,13 @@ class App:
 def memory(pid):
     out = subprocess.run(["/usr/bin/footprint", str(pid)], capture_output=True, text=True, timeout=10).stdout
     return next((line.split("Footprint:")[1].split("(")[0].strip() for line in out.splitlines() if "Footprint:" in line), "?")
+
+
+def footprint(pid):
+    """The app's memory in MB, as Activity Monitor counts it."""
+    said = memory(pid)
+    number, unit = said.split()
+    return int(float(number) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit])
 
 
 def cpu_seconds(pid):
@@ -1385,7 +1396,7 @@ def story():
     began = time.time()
     app.motions()
     app.do("answer 0")
-    app.see("Creating", "Copy the code", ">5   agent-1")
+    app.see("Creating", "Copy the code", ">6   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
@@ -1579,7 +1590,7 @@ def story():
     app.see("Sheet: Remove agent-1?")
     app.motions()
     app.pointed("click 0", "Sheet: \n")  # Remove, in red; a window behind takes the first click to come forward
-    app.see("No islands in notes yet.", ">4 notes")
+    app.see("No islands in notes yet.", ">5 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")
@@ -1613,7 +1624,475 @@ def story():
     pretend()
 
 
+def db_story():
+    """The Databases page: picking, paging, sorting and filtering, a value looked at and copied, the
+    structure, and every way there can be nothing to show, against a pretend daemon."""
+    home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
+    os.makedirs(home + "/notes")
+    with Fake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.tools["missing"] = []
+        fake.add("agent-1")
+        fake.add("agent-2", status="stopped")
+        fake.no_dbs = True
+
+        def orders():
+            return [b for m, p, b in fake.requests if (m, p) == ("POST", "/v1/dbs/jobs")]
+
+        def enter():
+            """Return in the rows' field."""
+            app.do("wherefocus")
+            app.do("key return")
+
+        def table(name):
+            """A click on a table's line in the list, wherever it stands."""
+            lines = [l for l in app.tell("screen").splitlines() if " Table: " in l or l.startswith("Schema: ")]
+            app.front()
+            app.do("tableclick %d" % next(i for i, l in enumerate(lines) if l.split("Table: ")[-1].startswith(name + "  ")))
+
+        def database(line, nth=0):
+            """A click on a database's line, the `nth` that reads so."""
+            lines = [l for l in app.tell("screen").splitlines() if " Db: " in l or l.startswith("Island: ")]
+            found = [i for i, l in enumerate(lines) if l[2:] == "Db: " + line]
+            app.front()
+            app.do("dbclick %d" % found[nth])
+
+        def grid_has(text):
+            end = time.time() + 5
+            while text not in app.tell("grid"):
+                assert time.time() < end, "the grid never showed %r:\n%s\n%s" % (text, app.tell("grid")[:2000], app.tell("screen"))
+                time.sleep(0.05)
+            return app.tell("grid")
+
+        app = App(home)
+        app.see("agent-1", seconds=30)
+        app.do("menu %d" % DB_PAGE)
+        app.see("No databases yet")
+        app.shot("db-none")
+        fake.no_dbs = False
+        # The first that runs is opened by itself, at its first table with rows.
+        app.see("* Db: db  Postgres", "* Table: logs  2", "Count: 2 rows", seconds=20)
+        table("users")
+        app.see("* Table: users  450", "Count: 1–200 of about 450 >")
+        grid = grid_has("user1@example.com").splitlines()
+        assert grid[0] == "id | email | note | joined" and len(grid) == 201, grid[:3]
+        assert grid[1].split(" | ")[2] == "<empty>" and grid[3].split(" | ")[2] == "<null>" and grid[2].endswith("<cut>"), grid[1:4]
+        app.shot("db-rows")
+
+        fake.db_note = "row security: some rows may be missing"
+        app.do("click %d" % DB_REFRESH)
+        app.see("Remark: row security: some rows may be missing")
+        fake.db_note = ""
+        app.do("click %d" % DB_REFRESH)
+        app.see(without=["Remark: "])
+
+        app.do("click %d" % DB_NEXT)
+        app.see("Count: 201–400 of about 450 < >")
+        grid_has("user201@")
+        app.do("click %d" % DB_NEXT)
+        app.see("Count: Rows 401–450 <", without=["401–450 < >"])
+        app.do("click %d" % DB_PREV)
+        app.do("click %d" % DB_PREV)
+        app.see("Count: 1–200 of about 450 >")
+
+        app.front()
+        app.do("header 0")
+        app.see("Sorted: column 0 up")
+        time.sleep(1)  # any sooner and the two clicks are one double click
+        app.do("header 0")
+        app.see("Sorted: column 0 down")
+        grid_has("user450@")
+        assert orders()[-1]["sort"] == "id" and orders()[-1]["down"] is True
+        W.say("the first database opens by itself; rows page by 200 and sort by their headers")
+
+        app.front()
+        app.do("cell 0 1")
+        app.see("Value: email · text = user450@example.com  (Copied)")
+        assert app.tell("clipboard").strip() == "user450@example.com"
+        assert app.tell("shownvalue").strip() == "user450@example.com"
+        app.shot("db-value")
+        app.do("gridfocus")
+        app.do("key right")
+        app.see("Value: note · text = NULL  (NULL, no value)")
+        app.do("key down")
+        app.see("Value: note · text = note 449")
+        assert app.tell("clipboard").strip() == "user450@example.com", "moving must not copy"
+        app.do("key return")
+        app.see("(Copied)")
+        assert app.tell("clipboard").strip() == "note 449"
+        app.do("key escape")
+        app.see(without=["Value: "])
+        W.say("a click shows a cell's whole value and copies it; the arrows, Return and Escape do the same by keys")
+
+        app.do("where id < 4")
+        enter()
+        app.see("Count: 3 rows")
+        assert orders()[-1]["filter"] == "id < 4" and orders()[-1]["offset"] == 0
+        app.do("where nonsense here")
+        enter()
+        app.see('Note: Couldn\'t read users  column "nonsense" does not exist', "Write it as SQL after WHERE, such as id > 10.")
+        app.shot("db-error")
+        app.do("press %d" % DB_CLEAR)
+        app.see("Count: 1–200 of about 450 >", without=["Note: "])
+        app.do("where id > 9999")
+        enter()
+        app.see("Note: No rows match")
+        app.do("wherefocus")
+        app.do("key escape")
+        app.see(without=["Note: "])
+        W.say("a filter narrows the rows; a bad one says why and how to write it")
+
+        app.do("click %d" % DB_STRUCTURE)
+        app.see("Column: id  int8 · primary key · not null · default nextval('users_id_seq')", "Column: note  text · can be NULL",
+                "Index: users_pkey UNIQUE (id)")
+        app.shot("db-structure")
+        app.do("narrow ord")
+        app.see("Table: orders  5", without=["Table: drafts"])
+        table("orders")
+        app.see("Column: user_id  int8 · not null · refers to public.users.id")
+        app.do("click %d" % DB_ROWS)
+        app.see("Count: 5 rows")
+        app.do("narrow ")
+        app.see("Table: drafts  0", "Schema: audit", "Table: events  view")
+        table("drafts")
+        app.see("Note: No rows  drafts is empty.")
+        app.shot("db-empty")
+        W.say("tables are found by name; a table's structure and an empty one say what they are")
+
+        database("db  Stopped")
+        app.see("Note: agent-2 is stopped")
+        app.shot("db-stopped")
+        app.do("press %d" % DB_START)
+        app.see("* Table: logs", "Count: 2 rows", without=["is stopped"], seconds=20)
+        assert any(p.endswith("/2/start") for _, p, _ in fake.requests)
+        fake.saved_dbs = [{"workspace": 0, "island": "", "project": "", "service": "warehouse", "kind": "other", "port": 3306,
+                           "running": True, "note": "Only Postgres and Redis can be browsed."}]
+        app.see("Island: Saved", "Db: warehouse")
+        database("warehouse  Database")
+        app.see("Note: warehouse can't be browsed  Only Postgres and Redis can be browsed.")
+
+        # A job that goes on is waited for, and given up on when something else is asked for.
+        fake.db_holds = True
+        database("db  Postgres")
+        app.see("Note: Reading tables…")
+        app.shot("db-loading")
+        database("cache  Redis")
+        end = time.time() + 5
+        while not any(p.startswith("/v1/dbs/jobs/") and p.endswith("/stop") for _, p, _ in fake.requests):
+            assert time.time() < end, "the job that isn't wanted was never stopped"
+            time.sleep(0.05)
+        fake.db_holds = False
+        fake.saved_dbs = []
+        W.say("islands that are stopped, other kinds and slow jobs each say so")
+
+        def click(number):
+            app.front()
+            app.do("press %d" % number)
+
+        def run(text):
+            app.do("sql " + text)
+            app.do("press %d" % DB_RUN)
+
+        # Queries: read only, until changes are allowed.
+        database("db  Postgres")
+        app.see("* Db: db  Postgres", "Count: 2 rows", "Mode: Read only")
+        click(DB_QUERY)
+        app.see("View: query", "Result: Type SQL, then press ⌘↩.")
+        app.shot("db-query")
+        run("select id, email from users limit 3")
+        app.see("Status: 3 rows · 12 ms", "Earlier: 1  select id, email from users limit 3")
+        assert app.tell("grid 1").splitlines()[1] == "1 | user1@example.com"
+        assert orders()[-1]["write"] is False and orders()[-1]["kind"] == "query"
+        app.do("cellin 1 0 1")
+        app.see("Value: email · text = user1@example.com  (Copied)")
+        assert app.tell("clipboard").strip() == "user1@example.com"
+        app.do("sql select * from users")
+        app.do("sqlfocus")
+        app.do("key command-return")
+        app.see("Status: First 200 rows · there are more · 12 ms")
+        app.shot("db-query-result")
+        run("selec 1")
+        app.see('Error: syntax error at or near "selec"')
+        app.shot("db-query-error")
+        run("delete from users")
+        app.see("Error: Without writing only SELECT", "Turn on Allow Changes to run anything else.")
+        app.do("sql select pg_sleep(60)")
+        app.do("press %d" % DB_RUN)
+        app.see("Running\n", "Status: Running… ")
+        app.shot("db-query-running")
+        stops = sum(p.endswith("/stop") for _, p, _ in fake.requests)
+        click(DB_STOP)
+        app.see("Status: Stopped.", without=["Running\n"])
+        assert sum(p.endswith("/stop") for _, p, _ in fake.requests) == stops + 1
+        app.do("history 2")
+        app.see("Editor: delete from users")
+        W.say("queries run by ⌘↩ with their time and count, say what went wrong, stop, and are kept")
+
+        click(DB_WRITE)
+        app.see("Mode: Changes are on")
+        app.shot("db-write-on")
+        app.do("press %d" % DB_RUN)
+        app.see("Status: 3 rows changed · 3 ms")
+        assert [b for b in orders() if b["kind"] == "query"][-1]["write"] is True
+        database("cache  Redis")
+        database("db  Postgres")
+        app.see("Mode: Read only", without=["Changes are on"])
+        W.say("Allow Changes is plainly on while it is, and goes off with another database")
+
+        # Editing: collected, shown, then saved or thrown away together.
+        table("users")
+        app.see("Count: 1–200 of about 450 >", without=["editable"])
+        app.do("cell 0 1")
+        app.see("Value: email · text = user1@example.com", without=["editable"])
+        click(DB_WRITE)
+        app.see("Mode: Changes are on  editable", "(Copied)  editable")
+        app.do("draft first@example.com")
+        click(DB_SET)
+        app.see("Pending: Change users where id = '1': email = 'first@example.com'", "Not saved yet")
+        app.do("cell 0 2")
+        click(DB_SET_NULL)
+        app.see("Pending: Change users where id = '1': email = 'first@example.com', note = NULL")
+        app.do("cell 2 0")
+        click(DB_DELETE_ROW)
+        app.see("Pending: Delete from users where id = '3'", "[Keep]", "Its row is to be deleted")
+        click(DB_ADD_ROW)
+        app.see("Pending: Add to users: a row of defaults", "The database fills it in")
+        app.do("cell 200 1")
+        app.do("draft new@example.com")
+        click(DB_SET)
+        app.see("Pending: Add to users: email = 'new@example.com'")
+        shown = grid_has("new@example.com<changed>").splitlines()
+        assert shown[1].startswith("1 | first@example.com<changed> | <null><changed>"), shown[1]
+        assert shown[3].startswith("delete · 3<deleted>"), shown[3]
+        assert shown[201].startswith("new · <default> | new@example.com<changed>"), shown[201]
+        app.shot("db-pending")
+        assert not any(b["kind"] == "change" for b in orders()), "nothing is written before Save"
+        click(DB_SAVE)
+        app.see("Remark: Saved 3 changes.", without=["Pending: "], seconds=10)
+        sent = next(b for b in orders() if b["kind"] == "change")
+        assert sent["write"] is True and [c["action"] for c in sent["changes"]] == ["update", "delete", "insert"], sent
+        assert sent["changes"][0]["key"] == [{"column": "id", "value": "1", "null": False}]
+        grid_has("first@example.com")
+        assert "delete ·" not in app.tell("grid")
+        W.say("a cell changed, a row added and one deleted are shown, then saved together")
+
+        app.do("cell 0 1")
+        click(DB_SET_NULL)
+        click(DB_SAVE)
+        app.see("Couldn't save: null value violates a not-null constraint", "Give that column a value.", "Pending: Change users")
+        app.shot("db-save-failed")
+        # Leaving asks before the changes go; Cancel keeps them.
+        table("orders")
+        app.see("Sheet: Discard 1 change?")
+        app.front()
+        app.do("answer 1")
+        app.see("* Table: users", "Pending: Change users")
+        click(DB_WRITE)
+        app.see("Sheet: Discard 1 change?", "Mode: Changes are on")
+        app.do("answer 1")
+        app.see("Mode: Changes are on", "Pending: Change users")
+        click(DB_DISCARD)
+        app.see(without=["Pending: ", "Couldn't save"])
+        app.do("cell 0 1")
+        app.do("draft other@example.com")
+        click(DB_SET)
+        table("orders")
+        app.see("Sheet: Discard 1 change?")
+        app.front()
+        app.do("answer 0")
+        app.see("* Table: orders", without=["Pending: "])
+        table("logs")
+        app.see("Remark: logs has no primary key, so one row can't be told from another. Change it with a query.", without=["  editable"])
+        app.shot("db-no-key")
+        table("events")
+        app.see("Remark: audit.events is a view, so it can't be edited here.")
+        click(DB_WRITE)
+        app.see("Mode: Read only", without=["Remark: "])
+        W.say("tables without a key and views say why they can't be edited; leaving asks first")
+
+        # Redis: keys by pattern, a value by its type, a command box.
+        database("cache  Redis")
+        app.see("View: keys", "Count: 200 keys so far +", "Key: Pick a key to see its value.", without=["Table: "])
+        click(DB_MORE)
+        app.see("Count: 257 keys", without=["keys so far"])
+        app.do("where user:*")
+        enter()
+        app.see("Count: 1 key")
+        app.do("cellin 2 0 0")
+        app.see("Key: user:1 · hash")
+        assert app.tell("grid 3").splitlines() == ["field | value", "email | ada@example.com", "name | Ada", "note | <empty>"], app.tell("grid 3")
+        app.do("cellin 3 0 1")
+        app.see("Value: value · hash = ada@example.com  (Copied)")
+        app.shot("db-keys-hash")
+        for key, kind, head, first in [("name", "string", "value", "ada"), ("queue", "list", "index | value", "0 | job-1"),
+                                       ("tags", "set", "member", "blue"), ("scores", "zset", "member | score", "ada | 10"),
+                                       ("events", "stream", "id | fields", "1-0 | kind=login user=1"), ("session:abc", "string", "value", "x" * 200 + "<cut>")]:
+            app.do("where " + key)
+            enter()
+            app.see("Count: 1 key")
+            app.do("cellin 2 0 0")
+            app.see("Key: %s · %s" % (key, kind))
+            got = app.tell("grid 3").splitlines()
+            assert got[:2] == [head, first], got[:2]
+            if key == "queue":
+                click(DB_NEXT)
+                app.see("Key: queue · list · from 201")
+                assert app.tell("grid 3").splitlines()[1] == "200 | job-201"
+                click(DB_PREV)
+                app.see("Key: queue · list · from 1")
+        app.do("where nothing:*")
+        enter()
+        app.see("Note: No keys match")
+        app.shot("db-keys-none")
+        app.do("where ")
+        enter()
+        app.see("Count: 200 keys so far")
+        click(DB_QUERY)
+        app.see("View: command", "Result: Type a command")
+        run("GET name")
+        app.see("Status: 1 row")
+        assert app.tell("grid 1").splitlines() == ["value", "ada"]
+        run("SET name bob")
+        app.see("Error: SET writes, and this connection is read-only", "Turn on Allow Changes")
+        click(DB_WRITE)
+        app.do("press %d" % DB_RUN)
+        app.see("Status: 1 row")
+        app.shot("db-command")
+        W.say("Redis keys are found by pattern, shown by their type, and commands run")
+
+        # Saved connections.
+        click(DB_ADD)
+        app.see("Sheet: Add Connection")
+        app.shot("db-add")
+        app.do("type 0 Bad Name")
+        app.do("type 1 postgres://me@localhost:5432/app")
+        app.do("answer 0")
+        app.see("Sheet: Couldn't save the connection")
+        app.do("answer 0")
+        click(DB_ADD)
+        app.do("type 0 far")
+        app.do("type 1 postgres://me@db.example.com/app")
+        app.do("answer 0")
+        app.see("Sheet: Couldn't save the connection")
+        app.shot("db-add-refused")
+        app.do("answer 0")
+        click(DB_ADD)
+        app.do("type 0 local")
+        app.do("type 1 postgres://me:pw@localhost:5432/app")
+        app.do("answer 0")
+        app.see("Island: Saved", "* Db: local  Postgres", "Databases  local · Postgres", seconds=10)
+        assert "pw@" not in app.tell("screen")
+        click(DB_REMOVE)
+        app.see("Sheet: Remove local?")
+        app.do("answer 0")
+        app.see(without=["Db: local", "Island: Saved"])
+        fake.tools = made_up_tools()
+        app.do("row This Mac")
+        app.do("tab %d" % MAC_DATABASES)
+        app.see("Tab: Databases", "Database: PostgreSQL 18")
+        app.shot("db-this-mac")
+        click(ADD_LOCAL)
+        app.see("Sheet: Add Connection")
+        app.shot("db-add-local")
+        app.do("answer 0")
+        app.see("Databases  postgresql-18 · Postgres", "* Db: postgresql-18", seconds=10)
+        assert [b for m, p, b in fake.requests if (m, p) == ("POST", "/v1/dbs/saved")][-1] == {
+            "name": "postgresql-18", "url": "postgres://localhost:5432/postgres"}
+        W.say("a connection is added by pasting its address or from This Mac, and removed")
+
+        # An app's address by name, and the island's uncommitted files.
+        fake.tools["missing"] = []
+        fake.workspaces[1]["apps"][0]["name_url"] = "http://web.agent-1.notes.localhost:7700"
+        fake.workspaces[1]["changes"] = 3
+        app.do("row agent-1")
+        app.see("web.agent-1.notes.localhost:7700", "Uncommitted changes: 3")
+        app.shot("db-named-island")
+        click(COPY_ADDRESS)
+        app.see("Services")
+        assert app.tell("clipboard").strip() == "http://web.agent-1.notes.localhost:7700"
+        click(OPEN_APP)
+        end = time.time() + 5
+        while app.tell("opened").strip() != "http://web.agent-1.notes.localhost:7700":
+            assert time.time() < end, app.tell("opened")
+        W.say("an app opens and is copied by its name, its address beside it; uncommitted files are counted")
+
+        # An island's Browse, the palette, and what the page costs at rest.
+        app.front()
+        app.do("click %d" % BROWSE_SERVICE)
+        app.see("Databases  agent-1 · db · Postgres", "* Db: db")
+        app.do("menu %d" % PALETTE)
+        app.do("search databases")
+        app.see("* Databases")
+        app.do("key escape")
+        resting(app, "Databases")
+
+        # The smallest window there is, and the usual one again.
+        table("users")
+        app.see("Count: 1–200 of about 450 >")
+        click(DB_WRITE)
+        app.do("cell 0 1")
+        app.do("draft small@example.com")
+        click(DB_SET)
+        app.do("size 680 420")
+        app.see("Pending: ")
+        app.shot("db-small-pending")
+        click(DB_DISCARD)
+        click(DB_QUERY)
+        run("selec 1")
+        app.see("Error: syntax")
+        app.shot("db-small-query")
+        click(DB_STRUCTURE)
+        app.see("Column: id")
+        app.shot("db-small-structure")
+        click(DB_ROWS)
+        app.see("Count: 1–200")
+        app.shot("db-small-rows")
+        database("cache  Redis")
+        app.see("Key: Pick")
+        app.do("cellin 2 0 0")
+        app.shot("db-small-keys")
+        app.do("size 960 640")
+        database("db  Postgres")
+        app.see("Count: ")
+        W.say("everything fits the smallest window")
+
+        # A page of 200 rows by 40 columns: scrolled through, then left.
+        columns = [{"name": "column_%d" % i, "kind": "text", "null": False, "key": i == 0, "refers": "", "default": ""} for i in range(40)]
+        fake.db_tables["public.wide"] = {"kind": "table", "indexes": [], "columns": columns,
+                                         "rows": [["r%d c%d some words" % (r, c) for c in range(40)] for r in range(200)]}
+        app.do("row Home")
+        time.sleep(3)
+        before = footprint(app.p.pid)
+        app.do("row Databases")
+        click(DB_REFRESH)
+        app.see("Table: wide")
+        table("wide")
+        app.see("Count: 200 rows")
+        shown = footprint(app.p.pid)
+        app.shot("db-wide")
+        took = app.tell("scrollbench 240").split()
+        app.do("row Home")
+        time.sleep(3)
+        after = footprint(app.p.pid)
+        print("        200 x 40: footprint %d MB before, %d MB shown, %d MB after leaving; scrolled %s steps, %s ms each on average, %s ms at worst"
+              % (before, shown, after, took[0], took[1], took[2]), flush=True)
+        assert float(took[1]) < 16, "a step of scrolling takes longer than a frame"
+        for _ in range(4):
+            app.do("row Databases")
+            app.see("Count: 200 rows")
+            app.tell("scrollbench 60")
+            app.do("row Home")
+        time.sleep(3)
+        again = footprint(app.p.pid)
+        print("        after four more visits: %d MB" % again, flush=True)
+        assert again < after + 25, "memory grows with every visit"
+        W.say("a 200 by 40 page scrolls within a frame and its memory comes back")
+        app.p.stdin.write("quit\n")
+        app.p.wait(5)
+    W.shutil.rmtree(home)
+
+
 def pretend():
+    db_story()
     kube_story()
     fake_story()
     ci_story()
@@ -1624,4 +2103,4 @@ if __name__ == "__main__":
     if not os.path.exists(APP):
         W.shutil.rmtree(W.HOME)
         sys.exit("%s is missing; run tools/build-app.sh first" % APP)
-    W.main(pretend if "--pretend" in sys.argv else story, 480)
+    W.main(pretend if "--pretend" in sys.argv else story, 720)

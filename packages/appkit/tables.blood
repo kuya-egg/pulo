@@ -278,7 +278,7 @@ fn origin(table: Obj, row: i64) -> i64 needs { Raw } {
 }
 
 fn is_header(table: Obj, row: i64) -> bool needs { Raw } {
-    if hung(table, c"columns") is .Some(_) { return false }
+    if hung(table, c"columns") is .Some(_) || hung(table, c"grid") is .Some(_) { return false }
     let .Some(rows) = hung(table, c"rows") else { return false }
     row >= 0 && row.to_u64() < Cocoa.count(rows) && text_at(Cocoa.at(rows, row.to_u64()), 3) == "h"
 }

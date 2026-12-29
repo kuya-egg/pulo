@@ -73,7 +73,9 @@ pub struct Tools {
     pub no_manager: bool
 }
 @derive(Eq) pub struct ToolLine { pub name: str, pub version: str, pub from: str, pub path: str, pub others: str }
-@derive(Eq) pub struct DbLine { pub name: str, pub detail: str, pub running: bool }
+/// `url` is where it listens, to add it to the Databases page, "" when that can't be told; `short`
+/// a name for it there.
+@derive(Eq) pub struct DbLine { pub name: str, pub detail: str, pub running: bool, pub url: str = "", pub short: str = "" }
 @derive(Eq) pub struct ContainerLine { pub name: str, pub image: str, pub ports: str, pub running: bool }
 @derive(Eq) pub struct ContainerView { pub engine: str, pub summary: str, pub items: Vec<ContainerLine> }
 
@@ -231,7 +233,11 @@ fn tools_screen(m: Model, island: Option<client.Workspace>, full: bool) -> Tools
         if !d.from.is_empty() { parts.push(client.clean(d.from, false)) }
         parts.push(if d.running { if d.port > 0 { "Running on port ${d.port}" } else { "Running" } } else { "Not running" })
         if !d.island.is_empty() { parts.push("for ${client.clean(d.island, false)}") }
-        out.databases.push(DbLine { name: client.clean(d.name, false), detail: std.text.join(parts, " · "), running: d.running })
+        // An island's own is on the Databases page already.
+        let low = std.text.ascii_lower_str(d.name.clone())
+        let scheme = if low.contains("postgres") { "postgres" } else if low.contains("redis") || low.contains("valkey") { "redis" } else { "" }
+        let url = if d.running && d.island.is_empty() && d.port > 0 && scheme != "" { "$scheme://localhost:${d.port}${if scheme == "postgres" { "/postgres" } else { "" }}" } else { "" }
+        out.databases.push(DbLine { name: client.clean(d.name, false), detail: std.text.join(parts, " · "), running: d.running, url: move url, short: made_name(d.name) })
     }
     out.containers = container_view(list)
     let managers: Vec<str> = []

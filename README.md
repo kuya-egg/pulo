@@ -131,11 +131,13 @@ pulo k8s status
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
 
-One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make an island, open its app, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it, your tools, databases and containers, and installs what a project lacks once you have seen the command. **CI** (⌘3) and **Kubernetes** (⌘4) have a page each. The window follows whatever agents and the terminal do.
+One window for every agent. **Home** says whether everything is fine and what needs you. Add a project, approve its commands, make an island, open its app by its name, copy a connection string, see its logs and what it uses, and reset, restart, stop or remove it. Press ⌘K to go anywhere or run anything. **This Mac** lists every port in use and who holds it, your tools, databases and containers, and installs what a project lacks once you have seen the command. **CI** (⌘3), **Kubernetes** (⌘4) and **Databases** (⌘5) have a page each. The window follows whatever agents and the terminal do.
 
 **Map** (⌘2) shows what runs on each island and how islands connect, each in a colour of its own. Click a node or an island for its details, drag an app onto another island's app to link them, click a link's name to take it away, and drag an island to where you want it. The arrow keys walk it too, and VoiceOver reads it as a list.
 
 ![The map: four islands, each with its apps and databases. One app is linked to another island's, and one island is still being made.](docs/images/map.png)
+
+**Databases** (⌘5) shows the tables and rows of every island's Postgres and the keys of its Redis or Valkey: sort, filter, see a table's structure, and click a cell to see its whole value and copy it. **Query** runs SQL (or one Redis command) with ⌘↩, can be stopped, and keeps the queries of the session. It only reads until you turn on **Allow Changes**, which shows plainly and goes off with another database; then you can change cells, add and delete rows of tables with a primary key, and save or discard it all together. A database on this Mac can be added by pasting its address, or from This Mac.
 
 When something is wrong, it says what, and offers what usually helps:
 

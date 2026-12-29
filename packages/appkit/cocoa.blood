@@ -254,6 +254,11 @@ pub extern service Cocoa {
     @objc("setIncrementalSearchingEnabled:") fn set_incremental(view: Obj, yes: bool)
     @objc("setAllowsUndo:") fn set_undo(view: Obj, yes: bool)
     @objc("setRichText:") fn set_rich(view: Obj, yes: bool)
+    @objc("setAutomaticQuoteSubstitutionEnabled:") fn set_auto_quotes(view: Obj, yes: bool)
+    @objc("setAutomaticDashSubstitutionEnabled:") fn set_auto_dashes(view: Obj, yes: bool)
+    @objc("setAutomaticTextReplacementEnabled:") fn set_auto_replace(view: Obj, yes: bool)
+    @objc("setAutomaticSpellingCorrectionEnabled:") fn set_auto_correct(view: Obj, yes: bool)
+    @objc("setContinuousSpellCheckingEnabled:") fn set_spell_check(view: Obj, yes: bool)
 
     // Toolbar and menus.
     @objc("setBordered:") fn set_bordered(o: Obj, yes: bool)
@@ -396,6 +401,13 @@ pub extern service Cocoa {
     @objc("noteHeightOfRowsWithIndexesChanged:") fn heights_changed(table: Obj, indexes: Obj)
     @objc("addSubview:positioned:relativeTo:") fn add_subview_below(v: Obj, child: Obj, place: i64, of: Option<Obj>)
     @objc("tableView") fn table_of(header: Obj) -> Obj
+    @objc("displayIfNeeded") fn display_now(v: Obj)
+    @objc("setGridStyleMask:") fn set_grid_style(table: Obj, mask: u64)
+    @objc("setGridColor:") fn set_grid_color(table: Obj, color: Obj)
+    @objc("removeTableColumn:") fn remove_column(table: Obj, column: Obj)
+    @objc("clickedColumn") fn clicked_column(table: Obj) -> i64
+    @objc("scrollColumnToVisible:") fn scroll_column_to_visible(table: Obj, column: i64)
+    @objc("frameOfCellAtColumn:row:") fn cell_frame(table: Obj, column: i64, row: i64) -> objc.CgRect
     @objc("headerRectOfColumn:") fn header_rect(header: Obj, column: i64) -> objc.CgRect
     @objc("title") fn title_of(column: Obj) -> Obj
     @objc("key") fn sort_key(descriptor: Obj) -> Obj
@@ -592,6 +604,9 @@ pub extern service Cocoa {
     @c_symbol("appkit_chose") fn chose_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, u64) -> bool>
     @c_symbol("appkit_terminate") fn terminate_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>
     @c_symbol("appkit_reopen") fn reopen_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, bool) -> bool>
+    @c_symbol("appkit_text_changed") fn text_changed_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_grid_key") fn grid_key_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("appkit_grid_copy") fn grid_copy_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>
     @c_symbol("appkit_copy") fn copy_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>
     @c_symbol("appkit_menu") fn menu_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> Option<Obj>>
     @c_symbol("appkit_flipped") fn flipped_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>

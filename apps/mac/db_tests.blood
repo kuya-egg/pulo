@@ -1,0 +1,185 @@
+namespace pulo_mac
+
+fn cell(text: str) -> client.DbValue { client.DbValue { text: text.clone(), null: false, cut: false } }
+
+fn col(name: str, key: bool) -> client.DbColumn { client.DbColumn { name: name.clone(), kind: "text", null: !key, key: key, refers: "", default: "" } }
+
+fn table(name: str, kind: str, key: bool) -> client.DbTable {
+    client.DbTable { schema: "public", name: name.clone(), kind: kind.clone(), rows: 2, columns: [col("id", key), col("email", false)], indexes: [] }
+}
+
+fn job(status: str, move columns: Vec<client.DbColumn>, move rows: Vec<Vec<client.DbValue>>, move tables: Vec<client.DbTable>) -> str {
+    std.json.encode(client.DbJob { id: 7, status: status.clone(), columns: columns, rows: rows, more: false, next: "", affected: 0, ms: 3, tables: tables, error: "", hint: "" })
+}
+
+fn failed(error: str, hint: str) -> str {
+    std.json.encode(client.DbJob { id: 7, status: "failed", columns: [], rows: [], more: false, next: "", affected: 0, ms: 3, tables: [], error: error.clone(), hint: hint.clone() })
+}
+
+fn db(workspace: i64, service: str, kind: str, running: bool) -> client.Db {
+    client.Db { workspace: workspace, island: "ant", project: "notes", service: service.clone(), kind: kind.clone(), port: 41010, running: running, note: "" }
+}
+
+/// The id and body of the job of this kind that was asked for.
+fn job_of_kind(todo: Vec<Do>, kind: str) -> (u64, str) {
+    for d in todo { if d is .Send { id, method, body, .. } && method == "POST" && body.contains("\"kind\":\"$kind\"") { return (id, body.clone()) } }
+    assert false
+    (0, "")
+}
+
+fn has_kind(todo: Vec<Do>, kind: str) -> bool { (todo.any { d => if d is .Send { body, .. } { body.contains("\"kind\":\"$kind\"") } else { false } }) }
+
+fn answer_kind(mut m: Model, todo: Vec<Do>, kind: str, body: str) -> Vec<Do> {
+    let (id, _) = job_of_kind(todo, kind)
+    answered(mut m, id, 202, body, S)
+}
+
+/// The Databases page on island 1's Postgres, its `users` table read.
+fn browsing() -> Model {
+    let m = loaded()
+    let _ = asked(mut m, .Go { page: .Databases }, S)
+    let list = the(tick(mut m, 3 * S), "/v1/dbs")
+    let todo = answered(mut m, list, 200, std.json.encode(client.DbList { dbs: [db(1, "cache", "redis", true), db(1, "db", "postgres", true), db(2, "db", "postgres", false)] }), 3 * S)
+    let first = answer_kind(mut m, todo, "schema", job("done", [], [], [table("users", "table", true), table("log", "table", false)]))
+    let picked = asked(mut m, .DbTable { name: "public.users" }, S)
+    // The rows of the table opened first are answered late, and not wanted any more.
+    let _ = answer_kind(mut m, first, "rows", job("done", [], [], []))
+    let _ = answer_kind(mut m, picked, "rows", job("done", [col("id", true), col("email", false)], [[cell("1"), cell("a@x")], [cell("2"), cell("b@x")]], []))
+    m
+}
+
+fn db_seen(m: Model) -> DbScreen {
+    let s = screen(m, 4 * S)
+    assert s.db is .Some(_)
+    let .Some(d) = s.db else { return db_seen(m) }
+    d.clone()
+}
+
+test "the first Postgres that runs is opened, read only, and a cell can be looked at and copied" {
+    let m = browsing()
+    let d = db_seen(m)
+    assert d.body == .Grid && !d.write && d.mode == "Read only" && !d.editable
+    let todo = asked(mut m, .DbCell { grid: GRID_ROWS, row: 1, column: 1, copy: true }, S)
+    assert (todo.any { x => if x is .Copy { text } { text == "b@x" } else { false } })
+    assert db_seen(m).value is .Some(v) && v.text == "b@x" && !v.editable
+}
+
+test "changes are collected, then saved together as one job" {
+    let m = browsing()
+    let _ = asked(mut m, .DbWrite { on: true }, S)
+    assert db_seen(m).mode == "Changes are on" && db_seen(m).editable
+    let _ = asked(mut m, .DbCell { grid: GRID_ROWS, row: 0, column: 1, copy: false }, S)
+    let _ = asked(mut m, .DbDraft { text: "new@x" }, S)
+    let _ = asked(mut m, .DbSetValue, S)
+    let _ = asked(mut m, .DbCell { grid: GRID_ROWS, row: 1, column: 0, copy: false }, S)
+    let _ = asked(mut m, .DbDeleteRow, S)
+    let _ = asked(mut m, .DbAddRow, S)
+    assert db_seen(m).pending == ["Change users where id = '1': email = 'new@x'", "Delete from users where id = '2'", "Add to users: a row of defaults"]
+    let todo = asked(mut m, .DbSave, S)
+    let (id, body) = job_of_kind(todo, "change")
+    assert body.contains("\"write\":true") && body.contains("\"update\"") && body.contains("\"delete\"") && body.contains("\"insert\"")
+    let after = answered(mut m, id, 202, job("done", [], [], []), S)
+    assert db_seen(m).pending.is_empty() && db_seen(m).remark == "Saved 3 changes." && has_kind(after, "rows")
+}
+
+test "a value put back to what it was is no change, and a failed save keeps what is pending" {
+    let m = browsing()
+    let _ = asked(mut m, .DbWrite { on: true }, S)
+    let _ = asked(mut m, .DbCell { grid: GRID_ROWS, row: 0, column: 1, copy: false }, S)
+    let _ = asked(mut m, .DbDraft { text: "z" }, S)
+    let _ = asked(mut m, .DbSetValue, S)
+    let _ = asked(mut m, .DbDraft { text: "a@x" }, S)
+    let _ = asked(mut m, .DbSetValue, S)
+    assert db_seen(m).pending.is_empty()
+    let _ = asked(mut m, .DbSetNull, S)
+    let todo = asked(mut m, .DbSave, S)
+    let (id, _) = job_of_kind(todo, "change")
+    let _ = answered(mut m, id, 202, failed("not null", "Give a value."), S)
+    let d = db_seen(m)
+    assert d.pending.len() == 1 && d.save_error == "not null\nGive a value."
+}
+
+test "leaving a table or letting go of Allow Changes asks before pending changes go" {
+    let m = browsing()
+    let _ = asked(mut m, .DbWrite { on: true }, S)
+    let _ = asked(mut m, .DbCell { grid: GRID_ROWS, row: 0, column: 1, copy: false }, S)
+    let _ = asked(mut m, .DbSetNull, S)
+    let todo = asked(mut m, .DbTable { name: "public.log" }, S)
+    assert (todo.any { x => x is .Confirm { .. } }) && db_seen(m).pending.len() == 1
+    let off = asked(mut m, .DbWrite { on: false }, S)
+    assert (off.any { x => x is .Confirm { .. } }) && db_seen(m).write
+    let _ = asked(mut m, .DbDiscardSure, S)
+    assert !db_seen(m).write && db_seen(m).pending.is_empty()
+}
+
+test "a table without a primary key says why it can't be edited" {
+    let m = browsing()
+    let todo = asked(mut m, .DbTable { name: "public.log" }, S)
+    let _ = answer_kind(mut m, todo, "rows", job("done", [col("id", false)], [[cell("1")]], []))
+    let _ = asked(mut m, .DbWrite { on: true }, S)
+    let d = db_seen(m)
+    assert !d.editable && d.remark.contains("log has no primary key")
+}
+
+test "another database is only read again" {
+    let m = browsing()
+    let _ = asked(mut m, .DbWrite { on: true }, S)
+    let _ = asked(mut m, .DbPick { workspace: 1, service: "cache" }, S)
+    assert !db_seen(m).write
+}
+
+test "a query runs, is stopped, is kept, and says how to write" {
+    let m = browsing()
+    let _ = asked(mut m, .DbShow { tab: .Query }, S)
+    let _ = asked(mut m, .DbSql { text: "delete from users" }, S)
+    let todo = asked(mut m, .DbRun, S)
+    let (id, body) = job_of_kind(todo, "query")
+    assert body.contains("\"write\":false") && db_seen(m).running
+    let _ = answered(mut m, id, 202, failed("Without writing only SELECT runs.", "Turn on writing to run anything else."), S)
+    let d = db_seen(m)
+    assert d.bad && d.status.ends_with("Turn on Allow Changes to run anything else.") && d.history.len() == 1
+    let again = asked(mut m, .DbRun, S)
+    let (next, _) = job_of_kind(again, "query")
+    let _ = answered(mut m, next, 202, job("running", [], [], []), S)
+    let stop = asked(mut m, .DbStopQuery, S)
+    assert (stop.any { x => if x is .Send { target, .. } { target == "/v1/dbs/jobs/7/stop" } else { false } })
+}
+
+test "keys are read a page at a time and a key's value by its type" {
+    let m = browsing()
+    let todo = asked(mut m, .DbPick { workspace: 1, service: "cache" }, S)
+    let (id, _) = job_of_kind(todo, "keys")
+    let page = std.json.encode(client.DbJob { id: 8, status: "done", columns: [col("key", false), col("type", false), col("ttl", false)], rows: [[cell("user:1"), cell("hash"), cell("-1")]], more: false, next: "200", affected: 0, ms: 1, tables: [], error: "", hint: "" })
+    let _ = answered(mut m, id, 202, page, S)
+    assert db_seen(m).count == "1 key so far" || db_seen(m).count == "1 keys so far"
+    let more = asked(mut m, .DbMoreKeys, S)
+    let (_, body) = job_of_kind(more, "keys")
+    assert body.contains("\"table\":\"200\"")
+    let open = asked(mut m, .DbCell { grid: GRID_KEYS, row: 0, column: 0, copy: false }, S)
+    let (key, asking) = job_of_kind(open, "key")
+    assert asking.contains("\"table\":\"user:1\"")
+    let value = std.json.encode(client.DbJob { id: 9, status: "done", columns: [client.DbColumn { name: "field", kind: "hash", null: false, key: false, refers: "", default: "" }], rows: [[cell("name")]], more: false, next: "", affected: 0, ms: 1, tables: [], error: "", hint: "" })
+    let _ = answered(mut m, key, 202, value, S)
+    assert db_seen(m).key_title == "user:1 · hash"
+}
+
+test "a connection's name is made of what the database is called, and a bad one is refused" {
+    assert made_name("PostgreSQL 18") == "postgresql-18" && made_name("Redis (Docker)") == "redis-docker"
+    let m = browsing()
+    let todo = asked(mut m, .DbAddSaved { name: "Bad Name", url: "redis://localhost:1" }, S)
+    assert alerted(todo).contains("small letters")
+    let good = asked(mut m, .DbAddSaved { name: "local", url: "redis://localhost:1" }, S)
+    assert asked_for(good, "/v1/dbs/saved") is .Some(_)
+}
+
+test "an app with a name is opened and copied by it" {
+    let m = new()
+    let w = ws(1, 1, "ant", "ready")
+    w.apps[0].name_url = "http://web.ant.notes.localhost:7700"
+    let _ = look(mut m, [project(1, "notes")], [w], S)
+    let _ = pick(mut m, "ant")
+    let open = asked(mut m, .Open { app: "web" }, S)
+    assert (open.any { x => if x is .OpenUrl { url } { url == "http://web.ant.notes.localhost:7700" } else { false } })
+    let copy = asked(mut m, .CopyAddress { app: "web" }, S)
+    assert (copy.any { x => if x is .Copy { text } { text == "http://web.ant.notes.localhost:7700" } else { false } })
+}

@@ -34,7 +34,7 @@ fn carry_out(mut m: Model, socket: str, move todo: Vec<Do>) needs { std.os.Libc,
 fn items(title: str, list: Vec<Item>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if list.is_empty() { return }
     say("$title\n")?
-    for x in list { say("  ${x.name}  ${x.value}  ${x.status}  ${x.note}\n")? }
+    for x in list { say("  ${x.name}  ${x.value}  ${x.status}  ${x.note}${if x.named == "" { "" } else { "  at ${x.named}" }}\n")? }
 }
 
 fn print_run(v: RunView, open: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -81,6 +81,40 @@ fn print_kube(k: KubeView) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !k.log.is_empty() { say("Log of pod ${k.log}\n")? }
 }
 
+fn print_db(d: DbScreen) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..d.dbs.len() {
+        let e = d.dbs[i].clone()
+        if e.header { say("Island: ${e.title}\n")? }
+        else { say("${if i.to_i64() == d.picked { "*" } else { "-" }} Db: ${e.title}  ${e.detail}\n")? }
+    }
+    for i in 0..d.tables.len() {
+        let t = d.tables[i].clone()
+        if t.header { say("Schema: ${t.title}\n")? }
+        else { say("${if i.to_i64() == d.table { "*" } else { "-" }} Table: ${t.title}  ${t.detail}\n")? }
+    }
+    if d.picked >= 0 { say("View: ${match d.tab { .Rows => if d.redis { "keys" } else { "rows" }, .Structure => "structure", .Query => if d.redis { "command" } else { "query" } }}\n")? }
+    if d.switch { say("Mode: ${d.mode}${if d.editable { "  editable" } else { "" }}${if d.can_delete { "  [${d.delete_word}]" } else { "" }}\n")? }
+    if d.note is .Some(n) { say("Note: ${n.title}  ${n.detail}\n")? }
+    for c in d.columns { say("Column: ${c.name}  ${c.detail}\n")? }
+    for x in d.indexes { say("Index: $x\n")? }
+    if !d.remark.is_empty() { say("Remark: ${d.remark}\n")? }
+    if d.sort >= 0 { say("Sorted: column ${d.sort} ${if d.down { "down" } else { "up" }}\n")? }
+    if !d.count.is_empty() { say("Count: ${d.count}${if d.prev { " <" } else { "" }}${if d.next { " >" } else { "" }}${if d.more_keys { " +" } else { "" }}\n")? }
+    if d.body == .Query {
+        say("Editor: ${d.sql}\n")?
+        for h in d.history { say("Earlier: $h\n")? }
+        if d.running { say("Running\n")? }
+        if !d.status.is_empty() { say("${if d.bad { "Error" } else { "Status" }}: ${d.status}\n")? }
+        if !d.result_words.is_empty() { say("Result: ${d.result_words}\n")? }
+    }
+    if d.body == .Keys { say("Key: ${d.key_title}\n")? }
+    if d.value is .Some(v) { say("Value: ${v.title} = ${v.text}  (${v.note})${if v.editable { "  editable" } else { "" }}\n")? }
+    for x in d.pending { say("Pending: $x\n")? }
+    if d.saving { say("Saving\n")? }
+    if !d.save_error.is_empty() { say("Couldn't save: ${d.save_error}\n")? }
+    if !d.typed.is_empty() || !d.tables_filter.is_empty() { say("Fields: ${d.tables_filter} | ${d.typed}\n")? }
+}
+
 fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for i in 0..s.rows.len() {
         let r = s.rows[i].title.clone()
@@ -104,6 +138,7 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         if !j.failed.is_empty() { say("The last setup didn't finish: ${j.failed}\n")? }
     }
     if s.kube is .Some(k) { print_kube(k)? }
+    if s.db is .Some(d) { print_db(d)? }
     if s.prefs is .Some(x) {
         say("Memory for all islands: ${memory_text(x.memory * MIB)}\nCores for each island: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?
         say("Stop idle islands after: ${if x.idle == 0 { "Never" } else { "${x.idle} minutes" }}\n")?

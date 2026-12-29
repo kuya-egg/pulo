@@ -148,6 +148,10 @@ Package {
             "CGPathCreateWithRoundedRect", "CGPathAddCurveToPoint", "CGPathAddArcToPoint",
             "setAllowsMagnification:", "setMinMagnification:", "setMaxMagnification:", "setMagnification:", "magnification",
             "setBoundsSize:", "begin", "commit", "setDisableActions:",
+            "setGridStyleMask:", "setGridColor:", "removeTableColumn:", "clickedColumn", "scrollColumnToVisible:",
+            "frameOfCellAtColumn:row:", "appkit_grid_key", "setAutomaticQuoteSubstitutionEnabled:", "setAutomaticDashSubstitutionEnabled:",
+            "setAutomaticTextReplacementEnabled:", "setAutomaticSpellingCorrectionEnabled:", "setContinuousSpellCheckingEnabled:",
+            "appkit_text_changed", "displayIfNeeded", "textDidChange:", "appkit_grid_copy",
             "widthAnchor", "window", "windowNumber", "wrappingLabelWithString:", "writeToFile:atomically:",
         ]
         macos: Link { frameworks: ["AppKit", "CoreGraphics", "QuartzCore"] }
