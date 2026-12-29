@@ -113,8 +113,9 @@ namespace client
 /// What this Mac has ready for CI. `making` names the project whose warm disk is being made, or "";
 /// `mac_ready` says whether there is a macOS base, for `runs-on: macos-*` jobs, and `mac_bytes` what it
 /// takes. `mac_setup` is what making it would do (`ready`, `resume`, `reuse` or `download`), needing
-/// `mac_need_mb` of free disk, of which `mac_free_mb` is free.
-@derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "", pub mac_ready: bool = false, pub mac_bytes: i64 = 0, pub mac_setup: str = "", pub mac_need_mb: i64 = 0, pub mac_free_mb: i64 = 0 }
+/// `mac_need_mb` of free disk, of which `mac_free_mb` is free. `setup_run` is the number of the run
+/// that prepares the machine while one is under way or waiting, else 0.
+@derive(std.Json) pub struct CiMachine { pub ready: bool, pub base_bytes: i64, pub warm: Vec<CiWarm>, pub making: str = "", pub mac_ready: bool = false, pub mac_bytes: i64 = 0, pub mac_setup: str = "", pub mac_need_mb: i64 = 0, pub mac_free_mb: i64 = 0, pub setup_run: i64 = 0 }
 
 // What this Mac has, and what projects lack (`GET /v1/tools`). "" or 0 is what isn't known.
 @derive(std.Json) pub struct ToolManager { pub name: str, pub version: str = "", pub path: str = "" }
@@ -127,6 +128,8 @@ namespace client
 /// The command that would install it; both "" when Pulo has none that fits.
 @derive(std.Json) pub struct ToolHow { pub command: str = "", pub by: str = "" }
 @derive(std.Json) pub struct ToolMissing { pub tool: str, pub wanted: str = "", pub why: str = "", pub project: str, pub have: str = "", pub how: ToolHow }
+/// The install under way, so that one asked for by a client that was closed can be followed again.
+@derive(std.Json) pub struct ToolInstalling { pub id: i64, pub tool: str, pub project: str, pub command: str }
 @derive(std.Json) pub struct ToolList {
     pub at_ms: i64
     pub looking: bool
@@ -135,6 +138,7 @@ namespace client
     pub databases: Vec<ToolDb>
     pub containers: ToolContainers
     pub missing: Vec<ToolMissing>
+    pub install: Option<ToolInstalling> = .None
 }
 @derive(std.Json) pub struct InstallOrder { pub tool: str, pub project: str }
 /// `status` is running, done, failed or stopped; `lines` the last it said.

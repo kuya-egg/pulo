@@ -72,7 +72,16 @@ fn tools_shown(home: str, lib: str) -> http.Response
     http.Response.json(200, client.ToolList {
         at_ms: looked.at_ms, looking: looking, managers: looked.managers.clone(), tools: looked.tools.clone()
         databases: looked.databases.clone(), containers: looked.containers.clone(), missing: move missing
+        install: install_under_way(home)?
     })
+}
+
+fn install_under_way(home: str) -> Option<client.ToolInstalling> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in installs(home, "WHERE status = 'running'", [])? {
+        // One whose worker has gone is marked as failed here.
+        if install_of(home, r.id)?.status == "running" { return .Some(client.ToolInstalling { id: r.id, tool: r.tool.clone(), project: r.project.clone(), command: r.command.clone() }) }
+    }
+    .None
 }
 
 struct Installing { id: i64, tool: str, project: str, command: str, status: str, at_ms: i64, pid: i64, started: i64 }

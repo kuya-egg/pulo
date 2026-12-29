@@ -111,6 +111,19 @@ const JOBS_REMOVE: i64 = 86
 const SET_CI_MEMORY: i64 = 87
 const TYPE_CI_MEMORY: i64 = 88
 const USUAL_CI_MEMORY: i64 = 89
+// Kubernetes'.
+const KUBE_PAGE: i64 = 90
+const KUBE_START: i64 = 91
+const KUBE_STOP: i64 = 92
+const KUBE_KEEP: i64 = 93
+const KUBE_COPY: i64 = 94
+const KUBE_RESET: i64 = 95
+const KUBE_REMOVE: i64 = 96
+/// Empty on a namespace, a port, Logs of a pod and Empty on a warning, by their places.
+const KUBE_EMPTY: i64 = 900_000_000
+const KUBE_PORT: i64 = 910_000_000
+const KUBE_POD: i64 = 920_000_000
+const KUBE_FREE: i64 = 930_000_000
 /// Install of a missing thing, by its place in the page's list.
 const INSTALL: i64 = 35000
 /// A run in the list, by its number; a job of the open run, to run alone, and a step of one, by
@@ -242,6 +255,7 @@ fn build(testing: bool) -> Ui needs { appkit.Ui } {
             item(HOME, "Home", "1")
             item(MAP, "Map", "2")
             item(CI_PAGE, "CI", "3")
+            item(KUBE_PAGE, "Kubernetes", "4")
             item(FIT, "Fit Map", "0")
             appkit.MenuItem.line()
             appkit.MenuItem { id: TAB_OVERVIEW, title: "Overview", key: "1", option: true }
@@ -322,6 +336,7 @@ fn side_rows(rows: Vec<Row>) -> Vec<appkit.SideRow> {
             .Workspace { id } => ("w$id", 1u64)
             .Map => ("map", 0u64)
             .Ci => ("ci", 0u64)
+            .Kubernetes => ("k8s", 0u64)
             .Project { id } => ("p$id", 0u64)
             .Home => ("home", 0u64)
             .Settings => ("settings", 0u64)
@@ -454,6 +469,7 @@ fn page(s: Screen) -> Vec<appkit.FormItem> {
             }
         }
         .Settings => settings_page(s, mut out)
+        .Kubernetes => kube_page(s, mut out)
         .Ci => ci_page(s, mut out)
         .Mac => if s.mac_tab == .Ports { project_page(s, mut out) } else { mac_page(s, mut out) }
         _ => project_page(s, mut out)
@@ -517,6 +533,8 @@ fn fix_words(n: Need) -> str {
         .Review => "Read Commands"
         .Look => "Show Logs"
         .Checks => "Show Run"
+        .KubeStart => "Try Again"
+        .KubeSee => "Show"
         .Install => "Install"
     }
 }
@@ -547,7 +565,7 @@ fn home_page(s: Screen, mut out: Vec<appkit.FormItem>) {
             let fix = NEED_FIX + i.to_i64()
             let buttons: Vec<appkit.Button> = if n.fix == .Install { install_buttons(s, n, fix) } else { [button(fix, fix_words(n), true)] }
             // Reading the commands is only a way there; anything else is kept apart from opening.
-            let opens = if n.fix == .Review { fix } else { buttons.push(chevron_open(go)); go }
+            let opens = if n.fix == .Review || n.fix == .KubeSee { fix } else { buttons.push(chevron_open(go)); go }
             rows.push(.Row(appkit.Line { symbol: mark_of(n.status), tint: status_tint(n.status), spoken: if n.fix == .Install { "Missing" } else { status_word(n.status) }, title: n.name.clone(), detail: n.detail.clone(), strong: true, buttons: move buttons, opens: opens, hue: n.hue }))
         }
         out.push(.Heading { text: "Needs you" })
@@ -578,7 +596,10 @@ fn home_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     }
     out.push(.Heading { text: "What Pulo takes from your Mac" })
     let detail = if h.used == "" { h.disk.clone() } else { "${h.used} · ${h.disk}" }
-    out.push(.Card([.Meter(appkit.Meter { label: "Set aside for islands", value: h.memory.clone(), part: h.held, detail: move detail, button: button(SETTINGS, "Change Limits", false) })]))
+    // Its share is part of what is set aside.
+    let label = if h.cluster == "" { "Set aside for islands" } else { "Set aside for islands and Kubernetes" }
+    if h.cluster != "" { detail = "Kubernetes counts ${h.cluster} of it · $detail" }
+    out.push(.Card([.Meter(appkit.Meter { label: label.clone(), value: h.memory.clone(), part: h.held, detail: move detail, button: button(SETTINGS, "Change Limits", false) })]))
 }
 
 /// The island as the map shows it.
@@ -635,6 +656,7 @@ fn overview_page(s: Screen, mut out: Vec<appkit.FormItem>) {
         out.push(.Heading { text: "Services" })
         out.push(.Card(move rows))
     }
+    if made { kube_part(s, mut out) }
     let running = programs(s, true)
     if !running.is_empty() {
         out.push(.Heading { text: "Started by agents" })
@@ -755,7 +777,7 @@ fn settings_page(s: Screen, mut out: Vec<appkit.FormItem>) {
     let memory = memory_text(x.memory * MIB)
     let usual = memory_text(x.usual_memory * MIB)
     let now = if x.aside < 0 { "" } else {
-        "Set aside for islands: ${memory_text(x.aside * MIB)} of the $memory you allow${if x.used < 0 { "" } else { " · ${memory_text(x.used * MIB)} really in use" }}. "
+        "Set aside for islands${if x.cluster { " and Kubernetes" } else { "" }}: ${memory_text(x.aside * MIB)} of the $memory you allow${if x.used < 0 { "" } else { " · ${memory_text(x.used * MIB)} really in use" }}. "
     }
     out.push(.Card([.Setting(appkit.Setting {
         label: "Memory for all islands", detail: "An island that would go over this is not started.", note: saved_note(x, "memory_mb")
@@ -939,7 +961,8 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     if mac { ui.mac_tabs.set(mac_tab_id(s.mac_tab)) }
     // The table and the log have no room for a message, so while there is one that stands in
     // their way the form is shown instead.
-    let content: Content = if at == .Mac && s.mac_tab == .Ports && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && logged_run(s) != 0 { .Run } else { .Form }
+    let pod = pod_of(s)
+    let content: Content = if at == .Mac && s.mac_tab == .Ports && s.message == "" { .Table } else if at == .Map && s.message == "" { .Map } else if tabbed && tab == .Logs && s.link is .Up { .Logs } else if s.link is .Up && (logged_run(s) != 0 || pod != "") { .Run } else { .Form }
     let swapped = content != ui.content
     if swapped {
         ui.content = content
@@ -972,8 +995,9 @@ fn render(mut ui: Ui, move s: Screen) needs { appkit.Ui } {
     // Opening a run, or going back to the list, is another page too.
     let other = turned || open_of(s) != open_of(old)
     if content == .Form || content == .Run { if other { ui.form.turn(page(s).view_of()) } else { ui.form.set(page(s).view_of()) } }
-    if (content == .Logs || content == .Run) && (swapped || turned || s.logs != old.logs || s.log_name != old.log_name || s.log_count != old.log_count || s.log_loaded != old.log_loaded) {
-        let names: Vec<str> = [if content == .Run { "All steps" } else { "All sources" }]
+    if (content == .Logs || content == .Run) && (swapped || turned || pod != pod_of(old) || s.logs != old.logs || s.log_name != old.log_name || s.log_count != old.log_count || s.log_loaded != old.log_loaded) {
+        // A pod's log has one source, named by the pod.
+        let names: Vec<str> = [if pod != "" { pod.clone() } else if content == .Run { "All steps" } else { "All sources" }]
         for name in s.logs { names.push(name.clone()) }
         let chosen = names.find_index { n => n == s.log_name } ?? 0
         ui.pick.set(names.view_of(), chosen)
@@ -1293,6 +1317,9 @@ fn destroys(a: Ask) -> bool {
         .Destroy { .. } => true
         .ResetCode { .. } => true
         .JobsRemoveSure => true
+        .KubeResetSure => true
+        .KubeRemoveSure => true
+        .KubeEmptySure { .. } => true
         _ => false
     }
 }
@@ -1381,6 +1408,7 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
     // Shortcuts work with the window closed. Nothing may be reset that can't be seen.
     if !ui.window.visible() { ui.window.show(); return .None }
     let s = ui.shown.clone()
+    if id >= KUBE_EMPTY { return kube_command(s, id) }
     if id >= CI_RUN { return .Some(.OpenRun { id: id - CI_RUN }) }
     if id >= CI_JOB && id < CI_RUN {
         let .Some(c) = s.ci else { return .None }
@@ -1510,6 +1538,13 @@ fn command(mut ui: Ui, id: i64) -> Option<Ask> needs { appkit.Ui } {
         JOBS_REMOVE => .Some(.JobsRemove)
         USUAL_CI_MEMORY => .Some(.Usual { name: "ci_mac_memory_mb" })
         CI_PAGE => .Some(.Go { page: .Ci })
+        KUBE_PAGE => .Some(.Go { page: .Kubernetes })
+        KUBE_START => .Some(.KubeStart)
+        KUBE_STOP => .Some(.KubeStop)
+        KUBE_KEEP => .Some(.KubeKeep { on: !(if s.kube is .Some(k) { k.kept } else { false }) })
+        KUBE_COPY => .Some(.KubeConfig)
+        KUBE_RESET => .Some(.KubeReset)
+        KUBE_REMOVE => .Some(.KubeRemove)
         RUN_CHECKS => {
             let island = shown_workspace(ui)
             if island != 0 { .Some(.RunChecks { id: island }) } else { .None }

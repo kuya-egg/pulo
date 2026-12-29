@@ -1,0 +1,402 @@
+/// Kubernetes: what the daemon says of the small cluster, what is asked of it, and its pods and a
+/// pod's log. No AppKit.
+namespace pulo_mac
+
+/// The cluster is asked about everywhere, for Home, the palette and the map; often only where one
+/// watches it change.
+const KUBE_NS: u64 = 5_000_000_000
+const KUBE_BUSY_NS: u64 = 1_000_000_000
+/// Listing pods runs a command in the cluster.
+const PODS_NS: u64 = 5_000_000_000
+const POD_LOG_NS: u64 = 2_000_000_000
+/// What `log_ws` holds while the log view shows a pod's.
+const POD_LOG: i64 = -1_000_000_000_000
+
+/// One pod of the listing: `state` in plain words, `tone` 0 fine, 1 not yet, 2 can't, 3 done.
+@derive(Eq) pub struct Pod { pub ns: str, pub name: str, pub state: str, pub tone: u64, pub why: str }
+
+pub struct Kube {
+    seen: Option<client.K8s> = .None
+    asked: Option<u64> = .None
+    pods: Vec<Pod> = []
+    /// What the listing says besides its table, such as that an image is for another computer.
+    notes: Vec<str> = []
+    pods_known: bool = false
+    asked_pods: Option<u64> = .None
+    /// The pod whose log is open, "" for none, and the island it is of, 0 for the owner's.
+    log: str = ""
+    log_island: i64 = 0
+    asked_log: Option<u64> = .None
+    /// The island whose namespace was asked to be emptied.
+    emptying: i64 = 0
+}
+
+@derive(Eq) pub struct KubePort { pub port: i64, pub label: str }
+@derive(Eq) pub struct KubeSpace {
+    /// The island's number, 0 for what is of no island.
+    pub id: i64
+    pub name: str
+    pub ns: str
+    pub hue: u64
+    pub ports: Vec<KubePort>
+    pub pods: Vec<Pod>
+    pub emptying: bool
+}
+/// A warning, with the island that emptying would help, 0 for none.
+@derive(Eq) pub struct KubeWarn { pub title: str, pub detail: str, pub id: i64, pub name: str }
+/// A step of a start: 0 to come, 1 done, 2 under way.
+@derive(Eq) pub struct KubeStep { pub name: str, pub detail: str, pub mark: u64 }
+
+/// The Kubernetes page, or an island's part of it.
+@derive(Eq) pub struct KubeView {
+    pub known: bool
+    /// off, stopped, starting, running or stopping.
+    pub state: str
+    pub job: str
+    pub kept: bool
+    /// What failed last, "" for nothing.
+    pub failed: str
+    pub steps: Vec<KubeStep>
+    pub usage: str
+    pub warnings: Vec<KubeWarn>
+    pub spaces: Vec<KubeSpace>
+    pub pods_known: bool
+    pub notes: Vec<str>
+    pub limits: str
+    /// Something can be asked of it now.
+    pub ready: bool
+    /// The pod whose log is under the page, "" for none.
+    pub log: str
+    /// On an island's page.
+    pub part: bool
+}
+
+/// What the palette offers of it, on every page.
+@derive(Eq) pub struct KubeOffers {
+    pub start: bool = false
+    pub stop: bool = false
+    /// (island's number, namespace, island's name).
+    pub spaces: Vec<(i64, str, str)> = []
+}
+
+fn kube_busy(k: client.K8s) -> bool { k.job != "" || k.state == "starting" || k.state == "stopping" }
+
+fn space_of(m: Model, island: i64) -> Option<str> {
+    let .Some(k) = m.kube.seen else { return .None }
+    for i in k.islands { if i.workspace == island { return .Some(i.ns.clone()) } }
+    .None
+}
+
+fn running_cluster(m: Model) -> bool { if m.kube.seen is .Some(k) { k.state == "running" } else { false } }
+
+/// Whether the page shows pods.
+fn wants_pods(m: Model) -> bool {
+    let any = if m.kube.seen is .Some(k) { !k.islands.is_empty() } else { false }
+    match m.selected {
+        .Kubernetes => true
+        .Map => any
+        .Workspace { id } => m.tab == .Overview && space_of(m, id) is .Some(_)
+        _ => false
+    }
+}
+
+fn kube_tick(mut m: Model, mut out: Vec<Do>, now_ns: u64) {
+    if !m.visible { return }
+    let every = if m.selected is .Kubernetes || (if m.kube.seen is .Some(k) { kube_busy(k) } else { false }) { KUBE_BUSY_NS } else { KUBE_NS }
+    if due(m.kube.asked, every, now_ns) && send(mut m, mut out, get(.KubeState, "/v1/k8s")) { m.kube.asked = .Some(now_ns) }
+    if !running_cluster(m) { return }
+    if wants_pods(m) && due(m.kube.asked_pods, PODS_NS, now_ns) && send(mut m, mut out, get(.KubePods, "/v1/k8s/pods")) { m.kube.asked_pods = .Some(now_ns) }
+    if m.kube.log == "" { return }
+    if m.log_ws != POD_LOG { read_pod(mut m) }
+    if due(m.kube.asked_log, POD_LOG_NS, now_ns) {
+        let base = if m.kube.log_island == 0 { "/v1/k8s" } else { "/v1/workspaces/${m.kube.log_island}/k8s" }
+        let f = get(.KubeLog, "$base/logs?pod=${m.kube.log}")
+        f.from = "${m.log_gen}"
+        if send(mut m, mut out, f) { m.kube.asked_log = .Some(now_ns) }
+    }
+}
+
+fn read_pod(mut m: Model) {
+    reset_log(mut m, POD_LOG)
+    m.log_source = ""
+    m.kube.asked_log = .None
+}
+
+fn close_pod(mut m: Model) {
+    if m.kube.log == "" { return }
+    m.kube.log = ""
+    m.kube.log_island = 0
+    if m.log_ws == POD_LOG { reset_log(mut m, 0) }
+}
+
+// What the person did.
+
+/// Sends what changes the cluster. What was asked before says how it was.
+fn kube_send(mut m: Model, mut out: Vec<Do>, move method: str, move target: str, move body: str, move what: str) {
+    let what_it_was = what.clone()
+    if !(m.link is .Up) { alert(mut out, "Couldn't $what_it_was", "Pulo's daemon can't be reached. Try again once it answers."); return }
+    let f = Flight { id: 0, call: .KubeAct, method: method, target: target, body: body }
+    f.name = what
+    if send(mut m, mut out, f) {
+        for i in 0..m.flights.len() { if m.flights[i].call is .KubeState { m.flights[i].stale = true } }
+    }
+}
+
+fn kube_start(mut m: Model, mut out: Vec<Do>) {
+    // Whether it is kept running is the switch's to say.
+    kube_send(mut m, mut out, "POST", "/v1/k8s/start", std.json.encode(client.K8sStartOrder { kept: false }), "start Kubernetes")
+}
+
+fn island_called(m: Model, id: i64) -> str { if ws_at(m, id) is .Some(i) { client.clean(m.workspaces[i].name, false) } else { "the island" } }
+
+fn kube_asked(mut m: Model, mut out: Vec<Do>, a: Ask) {
+    match a {
+        .KubeStart => kube_start(mut m, mut out)
+        .KubeStop => kube_send(mut m, mut out, "POST", "/v1/k8s/stop", "", "stop Kubernetes")
+        .KubeKeep { on } => {
+            if m.link is .Up && m.kube.seen.clone() is .Some(y) {
+                let k = y
+                k.kept = on
+                m.kube.seen = .Some(move k)
+            }
+            kube_send(mut m, mut out, "PUT", "/v1/k8s", "{\"kept\":$on}", "keep Kubernetes running")
+        }
+        .KubeConfig => {
+            if m.link is .Up { let _ = send(mut m, mut out, get(.KubeKey, "/v1/k8s/kubeconfig")) }
+        }
+        .KubeReset => out.push(.Confirm {
+            title: "Empty Kubernetes?"
+            text: "Everything in it is deleted: every island's namespace, with what runs there and the data it keeps. The islands' own code and databases aren't touched."
+            button: "Empty", then: .KubeResetSure
+        })
+        .KubeResetSure => kube_send(mut m, mut out, "POST", "/v1/k8s/reset", "", "empty Kubernetes")
+        .KubeRemove => out.push(.Confirm {
+            title: "Remove Kubernetes?"
+            text: "The cluster and its disk are deleted, with every island's namespace and its data. The islands' own code and databases aren't touched. Kubernetes is made again, empty, the next time something uses it."
+            button: "Remove", then: .KubeRemoveSure
+        })
+        .KubeRemoveSure => kube_send(mut m, mut out, "DELETE", "/v1/k8s", "", "remove Kubernetes")
+        .KubeEmpty { id } => {
+            if ws_at(m, id) is .Some(_) {
+                let name = island_called(m, id)
+                out.push(.Confirm {
+                    title: "Empty the namespace of $name?"
+                    text: "Everything $name runs in Kubernetes is deleted, with the data it keeps there, and the namespace gets new credentials. Its code and databases aren't touched."
+                    button: "Empty", then: .KubeEmptySure { id: id }
+                })
+            }
+        }
+        .KubeEmptySure { id } => {
+            m.kube.emptying = id
+            kube_send(mut m, mut out, "POST", "/v1/workspaces/$id/k8s/reset", "", "empty the namespace of ${island_called(m, id)}")
+        }
+        .KubeLogs { id, pod } => {
+            // The name goes into the address of the request.
+            if plain_name(pod) {
+                close_pod(mut m)
+                m.kube.log = pod.clone()
+                m.kube.log_island = id
+                read_pod(mut m)
+            }
+        }
+        .KubePort { port } => out.push(.OpenUrl { url: "http://localhost:$port" })
+        _ => {}
+    }
+}
+
+// What the daemon answered.
+
+fn kube_answer(mut m: Model, got: client.K8s) {
+    if got.state != "running" {
+        m.kube.pods = []
+        m.kube.notes = []
+        m.kube.pods_known = false
+        m.kube.asked_pods = .None
+        close_pod(mut m)
+    }
+    if got.job != "reset-island" { m.kube.emptying = 0 }
+    m.kube.seen = .Some(got.clone())
+}
+
+/// What a pod's line of `kubectl get pods` means.
+fn pod_words(ready: str, status: str) -> (str, u64, str) {
+    let count = ready.split("/")
+    let all = count.len() == 2 && count[0] == count[1]
+    let plain = if status.starts_with("Init:") { status[5..status.len()].clone() } else { status.clone() }
+    match plain {
+        "Running" => if all { ("Running", 0u64, "") } else { ("Not ready", 1u64, "It runs, but doesn't answer as ready yet.") }
+        "Completed" => ("Done", 3u64, "")
+        "Pending" => ("Waiting", 1u64, "It waits for room or for its disk.")
+        "ContainerCreating" | "PodInitializing" => ("Starting", 1u64, "")
+        "Terminating" => ("Stopping", 1u64, "")
+        "ImagePullBackOff" | "ErrImagePull" | "InvalidImageName" => ("Can't run", 2u64, "Its image can't be downloaded. Check the image's name; it must be one made for arm64.")
+        "CrashLoopBackOff" => ("Can't run", 2u64, "It stops soon after it starts, again and again. Its logs say why.")
+        "Error" => ("Failed", 2u64, "It ended with an error. Its logs say why.")
+        "OOMKilled" => ("Can't run", 2u64, "It used more memory than it may.")
+        "CreateContainerConfigError" => ("Can't run", 2u64, "Something it names, such as a secret or a setting, is missing.")
+        "Evicted" => ("Can't run", 2u64, "It was put out to make room.")
+        _ => if status.starts_with("Init:") { ("Starting", 1u64, "") } else { ("Can't run", 2u64, client.clean(plain, false)) }
+    }
+}
+
+/// The table of `kubectl get pods -A -o wide`, and what is said under it.
+fn parse_pods(output: str, limits: str) -> (Vec<Pod>, Vec<str>) {
+    let pods: Vec<Pod> = []
+    let notes: Vec<str> = []
+    for line in output.split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() == 0 || words[0] == "NAMESPACE" || line.starts_with("No resources") || line == limits { continue }
+        if words.len() >= 5 && words[2].contains("/") && std.text.is_ascii_digit(words[2].byte(0)) {
+            // Kubernetes' own are not the person's business.
+            if words[0].starts_with("kube-") { continue }
+            let (state, tone, why) = pod_words(words[2], words[3])
+            pods.push(Pod { ns: client.clean(words[0], false), name: client.clean(words[1], false), state: move state, tone: tone, why: move why })
+        } else {
+            notes.push(client.clean(line, false))
+        }
+    }
+    (move pods, move notes)
+}
+
+// The screen.
+
+const START_STEPS: [str; 5] = ["Download Kubernetes", "Start a small virtual machine", "Start Kubernetes", "Start its network and storage", "Check that islands are kept apart"]
+
+/// Where a start is, by what the daemon says it does.
+fn start_at(note: str) -> u64 {
+    if note.starts_with("Starting the virtual") { 1 }
+    else if note.starts_with("Starting Kubernetes") { 2 }
+    else if note.starts_with("Waiting for") { 3 }
+    else if note.starts_with("Checking") || note.starts_with("Removing") { 4 }
+    else { 0 }
+}
+
+fn start_steps(note: str) -> Vec<KubeStep> {
+    let at = start_at(note)
+    let out: Vec<KubeStep> = []
+    for i in 0..5u64 {
+        let detail = if i == at && (i == 0 && note.starts_with("Downloading")) { client.clean(note, false) } else { "" }
+        out.push(KubeStep { name: START_STEPS[i].clone(), detail: move detail, mark: if i < at { 1 } else if i == at { 2 } else { 0 } })
+    }
+    out
+}
+
+fn mb_text(mb: i64) -> str { memory_text(mb * MIB) }
+
+/// The daemon's warning without the commands of a terminal.
+fn plain_warning(text: str) -> str {
+    let out = client.clean(text, false)
+    while true {
+        let at = out.find("; 'pulo k8s reset ") catch { std.NotFound { .. } => { break } }
+        let end = out.find_from(" it.", at) catch { std.NotFound { .. } => { break } }
+        out = "${out[0..at]}. Emptying it frees that room.${out[end + 4..out.len()]}"
+    }
+    out
+}
+
+/// The number of the island called `name` that has a namespace, 0 for none.
+fn island_in(k: client.K8s, name: str) -> i64 {
+    for i in k.islands { if i.island == name { return i.workspace } }
+    0
+}
+
+fn kube_warnings(m: Model, k: client.K8s) -> Vec<KubeWarn> {
+    let out: Vec<KubeWarn> = []
+    if k.disk is .Some(d) && !d.paused.is_empty() {
+        for name in d.paused {
+            let said = client.clean(name, false)
+            let id = island_in(k, name)
+            out.push(KubeWarn { title: "$said is paused", detail: "Kubernetes' disk is nearly full, so the pods of $said are paused. ${if id != 0 { "Emptying $said frees it." } else { "Emptying Kubernetes frees it." }}", id: id, name: move said })
+        }
+        if !k.warning.starts_with("The Mac's disk") { return move out }
+    }
+    if k.warning == "" { return move out }
+    let detail = plain_warning(k.warning)
+    let id: i64 = 0
+    let name = ""
+    if k.disk is .Some(d) && d.used_by.len() > 0 && k.warning.contains("cluster's disk is") {
+        id = island_in(k, d.used_by[0].island)
+        name = client.clean(d.used_by[0].island, false)
+    }
+    out.push(KubeWarn { title: "Disk space is running low", detail: move detail, id: id, name: move name })
+    out
+}
+
+fn space(m: Model, k: client.K8s, id: i64, name: str, ns: str) -> KubeSpace {
+    let ports: Vec<KubePort> = []
+    for p in k.ports { if p.ns == ns { ports.push(KubePort { port: p.port, label: "${client.clean(p.service, false)}, port ${p.service_port}" }) } }
+    let pods: Vec<Pod> = []
+    for p in m.kube.pods { if p.ns == ns { pods.push(p.clone()) } }
+    KubeSpace {
+        id: id, name: client.clean(name, false), ns: client.clean(ns, false), hue: hue_of(m, id), ports: move ports, pods: move pods
+        emptying: id != 0 && m.kube.emptying == id
+    }
+}
+
+/// The page, or with `only` the island's part of it, which there is none of without a namespace.
+fn kube_view(m: Model, only: i64) -> Option<KubeView> {
+    let part = only != 0
+    let out = KubeView {
+        known: false, state: "", job: "", kept: false, failed: "", steps: [], usage: "", warnings: [], spaces: [], pods_known: m.kube.pods_known
+        notes: m.kube.notes.clone(), limits: "", ready: false, log: m.kube.log.clone(), part: part
+    }
+    let .Some(k) = m.kube.seen else { return if part { .None } else { .Some(move out) } }
+    out.known = true
+    out.state = k.state.clone()
+    out.job = k.job.clone()
+    out.kept = k.kept
+    out.limits = client.clean(k.limits, false)
+    out.ready = m.link is .Up && k.job == "" && !(m.flights.any { f => f.call is .KubeAct })
+    if part {
+        for i in k.islands { if i.workspace == only { out.spaces.push(space(m, k, only, i.island, i.ns)) } }
+        return if out.spaces.is_empty() { .None } else { .Some(move out) }
+    }
+    out.failed = client.clean(k.error, true)
+    if k.state == "starting" { out.steps = start_steps(k.note) }
+    out.warnings = kube_warnings(m, k)
+    let usage = "Takes up to ${mb_text(k.memory_mb)} of memory"
+    if k.disk is .Some(d) { usage = "$usage · ${mb_text(d.total_mb - d.free_mb)} of its ${mb_text(d.total_mb)} disk used" }
+    out.usage = move usage
+    for i in k.islands { out.spaces.push(space(m, k, i.workspace, i.island, i.ns)) }
+    // What the owner put there beside the islands'.
+    let others: Vec<str> = []
+    for p in m.kube.pods { if !(k.islands.any { i => i.ns == p.ns }) && !others.contains(p.ns) { others.push(p.ns.clone()) } }
+    for p in k.ports { if !(k.islands.any { i => i.ns == p.ns }) && !others.contains(p.ns) && !p.ns.starts_with("kube-") { others.push(p.ns.clone()) } }
+    for ns in others { out.spaces.push(space(m, k, 0, "", ns)) }
+    .Some(move out)
+}
+
+fn kube_offers(m: Model) -> KubeOffers {
+    let out = KubeOffers {}
+    let .Some(k) = m.kube.seen else { return move out }
+    let free = m.link is .Up && k.job == ""
+    out.start = free && (k.state == "off" || k.state == "stopped")
+    out.stop = m.link is .Up && (k.state == "running" || k.state == "starting")
+    for i in k.islands { out.spaces.push((i.workspace, client.clean(i.ns, false), client.clean(i.island, false))) }
+    move out
+}
+
+/// How many pods an island has, -1 when it has no namespace or they aren't known.
+fn pods_of(m: Model, island: i64) -> i64 {
+    if !m.kube.pods_known { return -1 }
+    let .Some(ns) = space_of(m, island) else { return -1 }
+    let n: i64 = 0
+    for p in m.kube.pods { if p.ns == ns { n += 1 } }
+    n
+}
+
+/// Home's rows about the cluster.
+fn kube_needs(m: Model, mut needs: Vec<Need>) {
+    let .Some(k) = m.kube.seen else { return }
+    if k.error != "" && k.job == "" {
+        let down = k.state == "off" || k.state == "stopped"
+        needs.push(Need {
+            page: .Kubernetes, name: "Kubernetes", detail: "${if down { "It didn't start" } else { "Something it was asked to do failed" }}: ${client.clean(k.error, false)}"
+            status: "failed", fix: if down { .KubeStart } else { .KubeSee }
+        })
+    }
+    for w in kube_warnings(m, k) {
+        needs.push(Need { page: .Kubernetes, name: "Kubernetes", detail: "${w.title}. ${w.detail}", status: "degraded", fix: .KubeSee })
+    }
+}

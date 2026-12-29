@@ -168,7 +168,7 @@ fn ci_machine(home: str) -> http.Response needs { Sys, std.sys.Clock, std.sys.En
     if warm_maker(home)? is .Some((id, _, _)) { for p in owners { if p.id == id { making = p.name.clone() } } }
     let mac = mac_plan(home)?
     http.Response.json(200, client.CiMachine { ready: ready, base_bytes: if ready { disk_bytes(base) } else { 0 }, warm: move warm, making: move making
-        mac_ready: mac.how == "ready", mac_setup: mac.how.clone(), mac_need_mb: mac.need_mb.to_i64(), mac_free_mb: free_bytes(home) / MIB
+        setup_run: setup_run(home)?, mac_ready: mac.how == "ready", mac_setup: mac.how.clone(), mac_need_mb: mac.need_mb.to_i64(), mac_free_mb: free_bytes(home) / MIB
         mac_bytes: if mac.how == "ready" { disk_bytes("${ci.mac_dir("$home/ci")}/base") } else { 0 }
     })
 }

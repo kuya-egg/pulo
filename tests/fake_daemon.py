@@ -94,7 +94,9 @@ class Fake:
         self.k8s = {"state": "off", "note": "", "error": "", "job": "", "kept": False, "memory_mb": 2048, "api_port": 0,
                     "ports": [], "islands": [], "disk": None, "warning": "",
                     "limits": "An island's pods get 256 MB of memory each unless they ask for more, and 1 GB and 20 pods in all."}
-        self.pods = "NAME    READY   STATUS    RESTARTS   AGE\nweb-1   1/1     Running   0          1m\n"
+        self.pods = {"default": [("web-1", "1/1", "Running")]}  # namespace -> [(name, ready, status)]
+        self.pod_notes = []         # what the listing says under its table
+        self.k8s_holds = False      # a start stays under way until `cluster_up`
         self.lock = threading.RLock()
         self.server = None
         self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
@@ -315,7 +317,9 @@ class Fake:
     def tool_route(self, method, path, body):
         if (method, path) == ("GET", "/v1/tools"):
             looking, self.still_looking = self.still_looking > 0, max(0, self.still_looking - 1)
-            return 200, dict(self.tools, looking=looking)
+            under_way = next(({"id": j["id"], "tool": j["missing"]["tool"], "project": j["missing"]["project"],
+                               "command": j["missing"]["how"]["command"]} for j in self.installs if j["status"] == "running"), None)
+            return 200, dict(self.tools, looking=looking, install=under_way)
         if (method, path) == ("POST", "/v1/tools/install"):
             order = self.want(body, tool=str, project=str)
             found = [m for m in self.tools["missing"] if (m["tool"], m["project"]) == (order["tool"], order["project"])]
@@ -349,7 +353,9 @@ class Fake:
     def machine(self):
         return {"ready": self.ci_ready, "base_bytes": 512000000 if self.ci_ready else 0, "warm": self.warm, "making": "",
                 "mac_ready": self.mac == "ready", "mac_setup": self.mac, "mac_bytes": 36000000000 if self.mac == "ready" else 0,
-                "mac_need_mb": 62240, "mac_free_mb": 81920}
+                "mac_need_mb": 62240, "mac_free_mb": 81920,
+                "setup_run": next((r["id"] for r in reversed(self.runs) if not r["project"]
+                                   and r["status"] in ("waiting", "preparing", "running")), 0)}
 
     def ci_ask(self, workspace, order):
         steps = [{"name": "Set up job", "status": "passed", "ms": 900}, {"name": "Test", "status": "running", "ms": 0}]
@@ -401,7 +407,17 @@ class Fake:
         return 200, run
 
     def cluster_up(self):
-        self.k8s.update(state="running", api_port=45000)
+        self.k8s.update(state="running", api_port=45000, job="", note="", error="")
+
+    def pod_table(self, ns):
+        """`kubectl get pods -o wide`, of one namespace or, with "", of all."""
+        rows = [] if ns else ["NAMESPACE   NAME   READY   STATUS   RESTARTS   AGE"]
+        if ns:
+            rows = ["NAME   READY   STATUS   RESTARTS   AGE"]
+        for space, pods in self.pods.items():
+            if not ns or space == ns:
+                rows += [("" if ns else space + "   ") + "%s   %s   %s   2 (5m ago)   1m" % p for p in pods]
+        return "\n".join(rows + self.pod_notes) + "\n"
 
     def cluster(self, method, number, rest, query, body):
         """`/v1/k8s` (number 0) and `/v1/workspaces/{id}/k8s`. What takes a while is done at once."""
@@ -409,14 +425,23 @@ class Fake:
         if method == "GET" and rest == "" and not number:
             return 200, k
         if method == "DELETE" and rest == "" and not number:
-            k.update(state="off", kept=False, api_port=0, ports=[], islands=[], disk=None)
+            k.update(state="off", kept=False, api_port=0, ports=[], islands=[], disk=None, job="", error="", warning="")
+            self.pods = {}
             return 202, k
+        if method == "PUT" and rest == "" and not number:
+            k["kept"] = self.want(body, kept=bool)["kept"]
+            return 200, k
         if method == "POST" and not number and rest in ("/start", "/stop", "/reset"):
             if rest == "/start":
                 k["kept"] = self.want(body, kept=bool)["kept"] or k["kept"]
-                self.cluster_up()
+                if self.k8s_holds:
+                    k.update(state="starting", job="start", error="")
+                else:
+                    self.cluster_up()
             elif rest == "/stop":
-                k.update(state="stopped", kept=False, api_port=0, ports=[])
+                k.update(state="stopped", kept=False, api_port=0, ports=[], job="", note="")
+            else:
+                self.pods = {}
             return 202, k
         if k["state"] != "running":
             raise Refused("workspace_busy", "Kubernetes isn't running yet.", "Start it with 'pulo k8s start'; then try again.")
@@ -427,14 +452,16 @@ class Fake:
             namespace = "%s-%s" % (self.name, w["name"])
             if not any(i["workspace"] == number for i in k["islands"]):
                 k["islands"].append({"workspace": number, "island": w["name"], "ns": namespace})
+                self.pods.setdefault(namespace, [("web-1", "1/1", "Running")])
             if method == "POST" and rest == "":
                 return 200, {"ns": namespace, "kubeconfig": "%s/k8s/kubeconfigs/%s" % (os.path.dirname(self.sock), namespace)}
             if method == "POST" and rest == "/reset":
+                self.pods.pop(namespace, None)
                 return 202, k
         if method == "GET" and rest == "/kubeconfig" and not number:
             return 200, {"kubeconfig": "apiVersion: v1\nkind: Config\n"}
         if method == "GET" and rest == "/pods":
-            return 200, {"code": 0, "output": self.pods}
+            return 200, {"code": 0, "output": self.pod_table("%s-%s" % (self.name, w["name"]) if number else "")}
         if method == "GET" and rest == "/logs":
             return 200, {"code": 0, "output": "%s: ready\n" % query.get("pod", [""])[0]}
         if method == "POST" and rest == "/apply":

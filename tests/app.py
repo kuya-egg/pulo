@@ -36,6 +36,8 @@ CI_RUN, CI_JOB, CI_STEP, STEPS = 1000000, 40000, 50000, 200
 MAC_PORTS, MAC_TOOLS, MAC_DATABASES, MAC_CONTAINERS, INSTALL_STOP, INSTALL_COPY, INSTALL_CLOSE = range(73, 80)
 JOBS_SETUP, JOBS_CANCEL, JOBS_AGREE, JOBS_XCODE_LICENCE, JOBS_MAC_LICENCE, JOBS_STOP, JOBS_REMOVE = range(80, 87)
 SET_CI_MEMORY, USUAL_CI_MEMORY, INSTALL = 87, 89, 35000
+KUBE_PAGE, KUBE_START, KUBE_STOP, KUBE_KEEP, KUBE_COPY, KUBE_RESET, KUBE_REMOVE = range(90, 97)
+KUBE_EMPTY, KUBE_PORT, KUBE_POD, KUBE_FREE = 900000000, 910000000, 920000000, 930000000
 
 
 class App:
@@ -947,10 +949,11 @@ class ToolsFake(CiFake):
     tools = None
     install = None
     install_ends = ""
+    tool_under_way = None
 
     def route(self, method, path, query, body):
         if (method, path) == ("GET", "/v1/tools"):
-            return 200, self.tools
+            return 200, dict(self.tools, install=self.tool_under_way)
         if (method, path) == ("POST", "/v1/tools/install"):
             self.install = {"id": 1, "status": "running", "lines": ["==> Fetching " + body["tool"]]}
             self.install_ends, self.installed = "", (body["tool"], body["project"])
@@ -1086,6 +1089,25 @@ def tools_story():
         fake.tools = made_up_tools()
         W.say("an island that failed for want of a program says which and offers it")
 
+        def reopened():
+            app.p.stdin.write("quit\n")
+            app.p.wait(5)
+            return App(home)
+
+        fake.tool_under_way = {"id": 1, "tool": "pnpm", "project": "notes", "command": "brew install pnpm"}
+        fake.install = {"id": 1, "status": "running", "lines": ["==> Fetching pnpm"]}
+        fake.install_ends, fake.installed = "", ("pnpm", "notes")
+        app = reopened()
+        app.see("Install: Installing pnpm for notes…", seconds=30)
+        app.shot("home-install-reopened")
+        fake.tool_under_way = None
+        fake.install_ends = "done"
+        app.see("pnpm is installed", seconds=20)
+        app.do("click %d" % INSTALL_CLOSE)
+        app.see(without=["Install: "])
+        fake.tools = made_up_tools()
+        W.say("an install under way shows again after the app is closed and opened")
+
         app.do("menu %d" % SETTINGS)
         app.see("macOS jobs: macOS jobs aren't set up", "about 26 GB", "about an hour")
         app.shot("jobs-off")
@@ -1105,6 +1127,12 @@ def tools_story():
         app.see("Setting up macOS jobs…", "4.1 of 26.0 GB")
         assert [b for m, p, b in fake.requests if (m, p) == ("POST", "/v1/ci-setup")] == [{"mac": True, "xcode_license": True}]
         app.shot("jobs-busy")
+        app = reopened()
+        app.see("things need you.", seconds=30)
+        app.do("menu %d" % SETTINGS)
+        app.see("Setting up macOS jobs…", "4.1 of 26.0 GB", seconds=15)
+        app.shot("jobs-busy-reopened")
+        app.front()
         app.do("click %d" % JOBS_STOP)
         asked("POST", "/v1/ci/%d/stop" % len(fake.runs))
         app.see("macOS jobs aren't set up")
@@ -1123,6 +1151,7 @@ def tools_story():
         app.do("click %d" % JOBS_REMOVE)
         app.see("Sheet: Remove the macOS base?")
         app.shot("jobs-remove")
+        app.front()
         app.do("click 0")
         asked("DELETE", "/v1/ci-setup/mac")
         app.see("macOS jobs aren't set up", "already on this Mac")
@@ -1147,6 +1176,177 @@ def tools_story():
         app.p.stdin.write("quit\n")
         app.p.wait(5)
     W.shutil.rmtree(home)
+
+
+def kube_story():
+    """The Kubernetes page from off to running and back, what Home, the map and an island say of it,
+    against a pretend daemon."""
+    home = tempfile.mkdtemp(prefix="pulo-fake.", dir="/tmp")
+    os.makedirs(home + "/notes")
+    with Fake(home + "/pulo.sock", home + "/notes") as fake:
+        fake.tools["missing"] = []
+        fake.add("agent-1")
+        fake.add("agent-2")
+
+        def asked(method, path):
+            end = time.time() + 5
+            while not any(m == method and p == path for m, p, _ in fake.requests):
+                assert time.time() < end, "nothing was asked for %s %s:\n%s" % (method, path, app.tell("screen"))
+                time.sleep(0.05)
+
+        def count(method, path):
+            return sum(1 for m, p, _ in fake.requests if (m, p) == (method, path))
+
+        def click(number):
+            app.front()
+            app.do("click %d" % number)
+
+        app = App(home)
+        app.see("Everything is running.", seconds=30)
+        app.do("menu %d" % KUBE_PAGE)
+        app.see("Kubernetes: off")
+        app.shot("k8s-off")
+        click(KUBE_KEEP)
+        app.see("Kubernetes: off kept")
+        assert fake.k8s["kept"]
+        app.shot("k8s-off-kept")
+        click(KUBE_KEEP)
+        app.see("Kubernetes: off\n")
+        assert not fake.k8s["kept"]
+        assert not count("GET", "/v1/k8s/pods"), "pods were asked for while nothing runs"
+
+        fake.k8s_holds = True
+        click(KUBE_START)
+        app.see("Kubernetes: starting")
+        fake.k8s["note"] = "Downloading Kubernetes (K3s v1.33), k3s-arm64: 40 of 70 MB"
+        app.see("[running] Download Kubernetes  Downloading Kubernetes")
+        app.shot("k8s-downloading")
+        fake.k8s["note"] = "Waiting for DNS and storage"
+        app.see("[running] Start its network and storage", "[done] Start Kubernetes")
+        app.shot("k8s-starting")
+        click(KUBE_STOP)  # Cancel
+        app.see("Kubernetes: stopped")
+
+        fake.k8s.update(error="Kubernetes did not become ready: only 300 MB of disk is free.")
+        app.see("Failed: Kubernetes did not become ready")
+        app.shot("k8s-failed")
+        app.do("menu %d" % HOME)
+        app.see("Needs you: Kubernetes  It didn't start:", "Kubernetes needs you.")
+        app.shot("k8s-home-failed")
+        fake.k8s_holds = False
+        click(NEED_FIX)  # Try Again
+        app.see(without=["Needs you: Kubernetes"])
+        app.see("Kubernetes counts 2 GB")
+        app.shot("k8s-home-running")
+
+        for n in (1, 2):
+            fake.cluster("POST", n, "", {}, None)
+        fake.pods = {"notes-agent-1": [("web-7d9c8b6f5-x2k4j", "1/1", "Running"), ("worker-1", "0/1", "ImagePullBackOff")],
+                     "notes-agent-2": [("api-0", "0/1", "CrashLoopBackOff"), ("db-0", "0/1", "Pending")],
+                     "default": [("web-1", "1/1", "Running")]}
+        fake.k8s.update(ports=[{"port": 45011, "ns": "notes-agent-1", "service": "web", "service_port": 80, "workspace": 1, "island": "agent-1"}],
+                        disk={"total_mb": 64391, "free_mb": 62564, "used_by": [], "paused": []})
+        app.do("menu %d" % KUBE_PAGE)
+        app.see("localhost:45011  web, port 80", "Pod worker-1  Can't run  Its image can't be downloaded", "Pod api-0  Can't run", "Space:  default",
+                "1.8 GB of its 62.9 GB disk used", seconds=15)
+        app.shot("k8s-running")
+        click(KUBE_PORT)
+        app.see("Kubernetes: running")
+        assert app.tell("opened").strip() == "http://localhost:45011"
+        click(KUBE_POD + 1)
+        app.see("Log of pod worker-1")
+        app.logged("worker-1: ready")
+        app.shot("k8s-pod-log")
+        click(CI_CLOSE_LOG)
+        app.see(without=["Log of pod"])
+        click(KUBE_COPY)
+        asked("GET", "/v1/k8s/kubeconfig")
+        end = time.time() + 5
+        while not app.tell("clipboard").startswith("apiVersion"):
+            assert time.time() < end, "the kubeconfig wasn't copied"
+            time.sleep(0.05)
+        app.front()
+        resting(app, "Kubernetes")
+        before = count("GET", "/v1/k8s/pods")
+        time.sleep(11)
+        app.tell("screen")
+        assert count("GET", "/v1/k8s/pods") - before <= 3, "pods asked for too often"
+
+        click(KUBE_EMPTY)
+        app.see("Sheet: Empty the namespace of agent-1?")
+        app.shot("k8s-empty-island")
+        app.do("key escape")
+        app.see("Sheet: \n")
+        assert not count("POST", "/v1/workspaces/1/k8s/reset")
+        click(KUBE_EMPTY)
+        app.see("Sheet: Empty the namespace of agent-1?")
+        app.do("answer 0")
+        asked("POST", "/v1/workspaces/1/k8s/reset")
+        app.see(without=["Pod worker-1"], seconds=10)
+        fake.pods["notes-agent-1"] = [("web-7d9c8b6f5-x2k4j", "1/1", "Running")]
+
+        app.do("row agent-1")
+        app.see("Space: agent-1 notes-agent-1", "localhost:45011", "Pod web-7d9c8b6f5-x2k4j  Running", without=["Pod api-0"], seconds=10)
+        app.shot("k8s-island")
+        click(KUBE_POD)
+        app.see("Log of pod web-7d9c8b6f5-x2k4j")
+        app.shot("k8s-island-log")
+        click(CI_CLOSE_LOG)
+        app.see(without=["Log of pod"])
+        click(KUBE_PAGE)
+        app.see("Space: agent-2 notes-agent-2")
+
+        app.do("menu %d" % MAP)
+        end = time.time() + 10
+        while "2 pods in Kubernetes" not in app.tell("ax"):
+            assert time.time() < end, "the map doesn't say how many pods:\n%s" % app.tell("ax")
+            time.sleep(0.2)
+        app.shot("k8s-map")
+
+        app.do("menu %d" % PALETTE)
+        app.do("search kubernetes")
+        app.see("Stop Kubernetes", "Namespace notes-agent-1")
+        app.shot("k8s-palette")
+        app.do("key escape")
+
+        fake.k8s["disk"] = {"total_mb": 64391, "free_mb": 3000, "used_by": [{"ns": "notes-agent-2", "island": "agent-2", "mb": 40000}], "paused": ["agent-2"]}
+        fake.k8s["warning"] = "The cluster's disk is nearly full, so agent-2's pods are paused; 'pulo k8s reset agent-2' frees it."
+        app.do("menu %d" % KUBE_PAGE)
+        app.see("Warning: agent-2 is paused.", "Emptying agent-2 frees it", without=["pulo k8s"])
+        app.shot("k8s-paused")
+        click(KUBE_FREE)
+        app.see("Sheet: Empty the namespace of agent-2?")
+        app.do("key escape")
+        app.do("menu %d" % HOME)
+        app.see("Needs you: Kubernetes  agent-2 is paused.")
+        app.shot("k8s-home-paused")
+        fake.k8s["disk"] = {"total_mb": 64391, "free_mb": 9000, "used_by": [{"ns": "notes-agent-1", "island": "agent-1", "mb": 40000}], "paused": []}
+        fake.k8s["warning"] = "The cluster's disk is 86% full. agent-1 takes the most (39.1 GB); 'pulo k8s reset agent-1' empties it."
+        app.see("Needs you: Kubernetes  Disk space is running low.", "Emptying it frees that room.", without=["pulo k8s"], seconds=15)
+        app.shot("k8s-home-warning")
+        fake.k8s.update(warning="", disk={"total_mb": 64391, "free_mb": 62564, "used_by": [], "paused": []})
+
+        app.do("menu %d" % KUBE_PAGE)
+        app.see("Kubernetes: running", without=["Warning:"], seconds=10)
+        click(KUBE_STOP)
+        app.see("Kubernetes: stopped")
+        app.shot("k8s-stopped")
+        click(KUBE_RESET)
+        app.see("Sheet: Empty Kubernetes?")
+        app.shot("k8s-empty")
+        app.do("answer 0")
+        asked("POST", "/v1/k8s/reset")
+        app.see("Sheet: \n")
+        click(KUBE_REMOVE)
+        app.see("Sheet: Remove Kubernetes?")
+        app.shot("k8s-remove")
+        app.do("answer 0")
+        asked("DELETE", "/v1/k8s")
+        app.see("Kubernetes: off")
+        app.p.stdin.write("quit\n")
+        app.p.wait(5)
+    W.shutil.rmtree(home)
+    W.say("Kubernetes starts, shows its islands, pods and logs, warns, empties, stops and goes (pretend daemon)")
 
 
 def story():
@@ -1185,7 +1385,7 @@ def story():
     began = time.time()
     app.motions()
     app.do("answer 0")
-    app.see("Creating", "Copy the code", ">4   agent-1")
+    app.see("Creating", "Copy the code", ">5   agent-1")
     app.shot("creating")
     app.see("agent-1  notes · Ready", "web  http://localhost:45", seconds=60)
     W.times.append(("a workspace made in the app", time.time() - began))
@@ -1379,7 +1579,7 @@ def story():
     app.see("Sheet: Remove agent-1?")
     app.motions()
     app.pointed("click 0", "Sheet: \n")  # Remove, in red; a window behind takes the first click to come forward
-    app.see("No islands in notes yet.", ">3 notes")
+    app.see("No islands in notes yet.", ">4 notes")
     assert subprocess.run(["pgrep", "-P", str(app.p.pid)], capture_output=True, text=True).stdout == "", "a finished helper was left as a zombie"
     assert not os.path.exists(w["path"]) and not W.open_port(port)
     W.git("rev-parse", "--verify", "refs/heads/pulo/agent-1")
@@ -1414,6 +1614,7 @@ def story():
 
 
 def pretend():
+    kube_story()
     fake_story()
     ci_story()
     tools_story()
@@ -1423,4 +1624,4 @@ if __name__ == "__main__":
     if not os.path.exists(APP):
         W.shutil.rmtree(W.HOME)
         sys.exit("%s is missing; run tools/build-app.sh first" % APP)
-    W.main(pretend if "--pretend" in sys.argv else story, 360)
+    W.main(pretend if "--pretend" in sys.argv else story, 480)

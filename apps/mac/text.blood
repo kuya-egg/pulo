@@ -65,6 +65,22 @@ fn print_tools(s: Screen, t: ToolsScreen) needs { std.sys.Stdio } fails { std.sy
     }
 }
 
+fn print_kube(k: KubeView) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !k.known { say("Kubernetes: asking\n")?; return }
+    say("Kubernetes: ${k.state}${if k.job == "" { "" } else { " (${k.job})" }}${if k.kept { " kept" } else { "" }}\n")?
+    for w in k.warnings { say("Warning: ${w.title}. ${w.detail}\n")? }
+    if !k.failed.is_empty() { say("Failed: ${k.failed}\n")? }
+    for x in k.steps { say("  [${if x.mark == 1 { "done" } else if x.mark == 2 { "running" } else { "waiting" }}] ${x.name}  ${x.detail}\n")? }
+    if k.state == "running" { say("${k.usage}\n")? }
+    for x in k.spaces {
+        say("Space: ${x.name} ${x.ns}${if x.emptying { " (emptying)" } else { "" }}\n")?
+        for p in x.ports { say("  localhost:${p.port}  ${p.label}\n")? }
+        for p in x.pods { say("  Pod ${p.name}  ${p.state}  ${p.why}\n")? }
+    }
+    for note in k.notes { say("Note: $note\n")? }
+    if !k.log.is_empty() { say("Log of pod ${k.log}\n")? }
+}
+
 fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for i in 0..s.rows.len() {
         let r = s.rows[i].title.clone()
@@ -79,6 +95,7 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         for n in h.needs { say("  Needs you: ${n.name}  ${n.detail}\n")? }
         for w in h.rows { say("  ${w.name}  ${w.project}  ${w.status}  ${w.url}  ${w.cpu} CPU  ${w.memory}\n")? }
         say("Memory: ${h.memory}\nUsed: ${h.used}\nDisk: ${h.disk}\n")?
+        if h.cluster != "" { say("Kubernetes counts ${h.cluster}\n")? }
     }
     if s.mac_tab != .Ports { say("Tab: ${match s.mac_tab { .Tools => "Tools", .Databases => "Databases", _ => "Containers" }}\n")? }
     if s.tools is .Some(t) { print_tools(s, t)? }
@@ -86,6 +103,7 @@ fn print(s: Screen) needs { std.sys.Stdio } fails { std.sys.IoError } {
         say("macOS jobs: ${j.title}  ${j.detail}${if j.agreeing { "  [agree]" } else { "" }}\n")?
         if !j.failed.is_empty() { say("The last setup didn't finish: ${j.failed}\n")? }
     }
+    if s.kube is .Some(k) { print_kube(k)? }
     if s.prefs is .Some(x) {
         say("Memory for all islands: ${memory_text(x.memory * MIB)}\nCores for each island: ${x.cpus}\nKeep free on disk: ${memory_text(x.keep * MIB)}\n")?
         say("Stop idle islands after: ${if x.idle == 0 { "Never" } else { "${x.idle} minutes" }}\n")?

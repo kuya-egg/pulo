@@ -243,6 +243,12 @@ fn ask_run(home: str, lib: str, p: Project, w: Option<Ws>, b: CiBody) -> http.Re
     queue_run(home, lib, p.id, ws, b.job, file, mb)?
 }
 
+/// The run that prepares the machine, while it is under way or waiting, else 0.
+fn setup_run(home: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in ci_rows(home, "WHERE project = 0 AND $ACTIVE ORDER BY id DESC LIMIT 1", [])? { return r.id }
+    0
+}
+
 /// `POST /v1/ci-setup`: preparing the machine takes its turn like a run, of project 0.
 fn ask_setup(home: str, lib: str, b: SetupBody) -> http.Response
     needs { Sys, boxes.Sys, engine.Posix, ci.CiPosix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {

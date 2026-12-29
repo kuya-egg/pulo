@@ -70,6 +70,8 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
         out.push(Entry { id: LOG_COPY, title: "Copy Logs", symbol: "doc.on.doc" })
         out.push(Entry { id: LOG_REVEAL, title: "Show Log in Finder", symbol: "folder" })
     }
+    if s.offers.start { out.push(Entry { id: KUBE_START, title: "Start Kubernetes", symbol: "play" }) }
+    if s.offers.stop { out.push(Entry { id: KUBE_STOP, title: "Stop Kubernetes", symbol: "stop" }) }
     offer(mut out, can, NEW, "New Island…", "plus", "⌘N")
     offer(mut out, can, CONNECT, "Connect…", "point.3.connected.trianglepath.dotted", "⌘J")
     if can.connect || !s.links.is_empty() {
@@ -112,8 +114,11 @@ fn entries(s: Screen, sidebar: bool) -> Vec<Entry> {
     for r in s.rows {
         if r.page is .Project { project = r.title.clone() }
         let detail = if r.page is .Workspace { project.clone() } else if r.page is .Project { "Project" } else { "" }
-        let shortcut = if r.page == .Home { "⌘1" } else if r.page == .Map { "⌘2" } else if r.page == .Ci { "⌘3" } else if r.page == .Settings { "⌘," } else { "" }
+        let shortcut = if r.page == .Home { "⌘1" } else if r.page == .Map { "⌘2" } else if r.page == .Ci { "⌘3" } else if r.page == .Kubernetes { "⌘4" } else if r.page == .Settings { "⌘," } else { "" }
         out.push(Entry { page: r.page, title: r.title.clone(), detail: move detail, symbol: r.symbol.clone(), status: r.status.clone(), shortcut: move shortcut, hue: r.hue })
+    }
+    for (id, ns, island) in s.offers.spaces {
+        out.push(Entry { page: .Workspace { id: id }, title: "Namespace $ns", detail: "Kubernetes · $island", symbol: "square.stack.3d.up" })
     }
     out.push(Entry { id: ADD, title: "Add Project…", symbol: "folder.badge.plus", shortcut: "⌘O" })
     out.push(Entry { id: SIDEBAR, title: if sidebar { "Hide Sidebar" } else { "Show Sidebar" }, symbol: "sidebar.left", shortcut: "⌃⌘S" })

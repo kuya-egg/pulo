@@ -1,0 +1,17 @@
+namespace pulo_mac
+
+test "the pods of the cluster's listing" {
+    let limits = "An island's pods get 256 MB."
+    let text = "NAMESPACE     NAME     READY   STATUS             RESTARTS      AGE\nkube-system   dns-1    1/1     Running            0             1m\nshop-a        web-1    1/1     Running            2 (5m ago)    1m\nshop-a        web-2    0/2     Init:0/1           0             1m\nshop-a        old      0/1     ImagePullBackOff   0             1m\nSome images are made only for x86-64 computers.\n$limits\n"
+    let (pods, notes) = parse_pods(text, limits)
+    assert pods.len() == 3 && pods[0].name == "web-1" && pods[0].tone == 0
+    assert pods[1].state == "Starting" && pods[2].tone == 2 && pods[2].why.contains("image")
+    assert notes == ["Some images are made only for x86-64 computers."]
+    let (none, quiet) = parse_pods("No resources found\n", limits)
+    assert none.is_empty() && quiet.is_empty()
+}
+
+test "a warning without a terminal's commands" {
+    assert plain_warning("a takes the most; 'pulo k8s reset a' empties it.") == "a takes the most. Emptying it frees that room."
+    assert plain_warning("The Mac's disk has 1 GB free.") == "The Mac's disk has 1 GB free."
+}

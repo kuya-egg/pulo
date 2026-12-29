@@ -25,7 +25,7 @@ const HISTORY_MS: i64 = 300_000
 // What the screen is made of.
 
 /// What the right side shows.
-@derive(Copy, Eq) pub enum Page { Home, Map, Ci, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
+@derive(Copy, Eq) pub enum Page { Home, Map, Ci, Kubernetes, Workspace { id: i64 }, Project { id: i64 }, Mac, Settings, Nothing }
 /// A workspace's tabs.
 @derive(Copy, Eq) pub enum Tab { Overview, Logs, Stats, Ci }
 /// The daemon.
@@ -35,7 +35,7 @@ const HISTORY_MS: i64 = 300_000
 /// An app, service or program. `id` is a program's number, 0 for the others.
 @derive(Eq) pub struct Item { pub name: str, pub value: str, pub status: str, pub note: str, pub id: i64 = 0, pub cpu: str = "", pub memory: str = "", pub limit: str = "" }
 /// The one thing to do about something that needs the person.
-@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks, Install }
+@derive(Copy, Eq) pub enum Fix { Start, Reset, Restart, Review, Look, Checks, Install, KubeStart, KubeSee }
 /// What needs the person, on Home. `what` is the app or service to restart.
 @derive(Eq) pub struct Need { pub page: Page, pub name: str, pub detail: str, pub status: str, pub fix: Fix, pub what: str = "", pub hue: u64 = 0 }
 /// A workspace's line on Home.
@@ -81,6 +81,8 @@ const HISTORY_MS: i64 = 300_000
     /// What running workspaces have been given now, and what they really use; -1 when unknown.
     pub aside: i64
     pub used: i64
+    /// Whether Kubernetes' share is part of what is set aside.
+    pub cluster: bool
     /// The setting that was last saved, "" for none.
     pub saved: str
     /// Running workspaces that are over the new limits.
@@ -97,6 +99,8 @@ const HISTORY_MS: i64 = 300_000
     /// What the workspaces really use, and the disk.
     pub used: str
     pub disk: str
+    /// What Kubernetes counts of the memory given out, "" when it holds none.
+    pub cluster: str
 }
 @derive(Eq) pub struct StepLine { pub symbol: str, pub name: str, pub took: str, pub detail: str }
 /// What works right now. `trust` is on a project's page only.
@@ -174,6 +178,9 @@ const HISTORY_MS: i64 = 300_000
     pub only_ours: bool
     pub hidden: u64
     pub can: Can
+    /// The Kubernetes page, or an island's part of it.
+    pub kube: Option<KubeView>
+    pub offers: KubeOffers
 }
 /// What the person did.
 pub enum Ask {
@@ -267,6 +274,23 @@ pub enum Ask {
     JobsLicence { xcode: bool }
     JobsRemove
     JobsRemoveSure
+    /// Kubernetes: start it or stop it, and whether it stays up when unused.
+    KubeStart
+    KubeStop
+    KubeKeep { on: bool }
+    /// Copies the owner's kubeconfig.
+    KubeConfig
+    /// Each asks first; `..Sure` is the answer.
+    KubeReset
+    KubeResetSure
+    KubeRemove
+    KubeRemoveSure
+    KubeEmpty { id: i64 }
+    KubeEmptySure { id: i64 }
+    /// A pod's log, of island `id` or with 0 of the owner's `default`.
+    KubeLogs { id: i64, pod: str }
+    /// A port it holds, in the browser.
+    KubePort { port: i64 }
 }
 /// What must happen now.
 pub enum Do {
@@ -283,7 +307,7 @@ pub enum Do {
 
 // State.
 
-@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup, Tools, Install, InstallState, InstallStop, MacRemove }
+@derive(Copy, Eq) enum Call { Overview, Logs, Ports, Disk, Changes, Env, Create, AddProject, Trust, Start, Stop, Restart, Reset, Destroy, StopProgram, Notes, Stats, Settings, LogFile, Save, Connect, Disconnect, CiRuns, CiRun, CiLog, CiMachine, CiStart, CiStop, CiSetup, Tools, Install, InstallState, InstallStop, MacRemove, KubeState, KubePods, KubeLog, KubeKey, KubeAct }
 
 struct Flight {
     id: u64
@@ -371,6 +395,7 @@ pub struct Model {
     ci: Ci = Ci {}
     mac_tab: MacTab = .Ports
     tools: Tools = Tools {}
+    kube: Kube = Kube {}
 }
 
 pub fn new() -> Model { Model {} }
@@ -663,6 +688,7 @@ pub fn tick(mut m: Model, now_ns: u64) -> Vec<Do> {
         }
     }
     ci_tick(mut m, mut out, now_ns)
+    kube_tick(mut m, mut out, now_ns)
     out
 }
 
@@ -685,6 +711,8 @@ fn show(mut m: Model, page: Page) {
     m.ci.asked_machine = .None
     m.tools.asked = .None
     m.tools.agreeing = false
+    close_pod(mut m)
+    m.kube.asked = .None
 }
 
 /// The least and most of a setting.
@@ -774,6 +802,7 @@ fn set_tab(mut m: Model, tab: Tab) {
     m.asked_stats = .None
     m.ci.asked = .None
     close_run(mut m)
+    close_pod(mut m)
 }
 
 fn open(mut out: Vec<Do>, w: client.Workspace, app: str) {
@@ -792,6 +821,8 @@ fn fix(mut m: Model, mut out: Vec<Do>, page: Page, what: Fix, name: str) {
         if can { install(mut m, mut out, tool, project) } else { out.push(.OpenUrl { url: HOMEBREW.clone() }) }
         return
     }
+    if what == .KubeStart { kube_start(mut m, mut out); return }
+    if what == .KubeSee { go(mut m, page); return }
     if what == .Checks {
         ci_asked(mut m, mut out, .ShowRun { island: id, run: std.num.parse_i64(name) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } })
         return
@@ -1078,10 +1109,22 @@ pub fn asked(mut m: Model, a: Ask, now_ns: u64) -> Vec<Do> {
         .RunAgain { .. } => ci_asked(mut m, mut out, a),
         .StopRun { .. } => ci_asked(mut m, mut out, a),
         .ShowStep { .. } => ci_asked(mut m, mut out, a),
-        .CloseLog => ci_asked(mut m, mut out, a),
+        .CloseLog => if m.kube.log != "" { close_pod(mut m) } else { ci_asked(mut m, mut out, a) },
         .CiSetup => ci_asked(mut m, mut out, a),
         .CopyExample => ci_asked(mut m, mut out, a),
         .ShowRun { .. } => ci_asked(mut m, mut out, a),
+        .KubeStart => kube_asked(mut m, mut out, a),
+        .KubeStop => kube_asked(mut m, mut out, a),
+        .KubeKeep { .. } => kube_asked(mut m, mut out, a),
+        .KubeConfig => kube_asked(mut m, mut out, a),
+        .KubeReset => kube_asked(mut m, mut out, a),
+        .KubeResetSure => kube_asked(mut m, mut out, a),
+        .KubeRemove => kube_asked(mut m, mut out, a),
+        .KubeRemoveSure => kube_asked(mut m, mut out, a),
+        .KubeEmpty { .. } => kube_asked(mut m, mut out, a),
+        .KubeEmptySure { .. } => kube_asked(mut m, mut out, a),
+        .KubeLogs { .. } => kube_asked(mut m, mut out, a),
+        .KubePort { .. } => kube_asked(mut m, mut out, a),
     }
     out
 }
@@ -1136,6 +1179,8 @@ fn doing(f: Flight) -> str {
         .InstallStop => "stop installing $name"
         .MacRemove => "remove $name"
         .Env => "copy the connection string"
+        .KubeKey => "copy the kubeconfig"
+        .KubeAct => f.name.clone()
         _ => "do that"
     }
 }
@@ -1221,7 +1266,12 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
             }
         }
         .CiMachine => {
-            if ok && (try std.json.decode<client.CiMachine>(body)) is .Ok(got) { m.ci.machine = .Some(got.clone()) }
+            if ok && (try std.json.decode<client.CiMachine>(body)) is .Ok(got) {
+                m.ci.machine = .Some(got.clone())
+                // A setup under way that this window didn't ask for, as after it was closed.
+                let known = if m.ci.setup is .Some(r) { r.id == got.setup_run } else { false }
+                if got.setup_run > 0 && !known { let _ = send(mut m, mut out, get(.CiRun, "/v1/ci/${got.setup_run}")) }
+            }
         }
         .CiLog => { if ok { ci_log_answer(mut m, f, body) } }
         .CiStart => {
@@ -1346,6 +1396,51 @@ pub fn answered(mut m: Model, id: u64, status: u64, body: str, now_ns: u64) -> V
             else if (try std.json.decode<client.CiMachine>(body)) is .Ok(got) {
                 m.ci.machine = .Some(got.clone())
                 m.ci.setup = .None
+            }
+        }
+        .KubeState => {
+            if !f.stale && ok && (try std.json.decode<client.K8s>(body)) is .Ok(got) { kube_answer(mut m, got.clone()) }
+        }
+        .KubePods => {
+            let limits = if m.kube.seen is .Some(k) { k.limits.clone() } else { "" }
+            if running_cluster(m) && ok && (try std.json.decode<client.K8sText>(body)) is .Ok(got) && got.code == 0 {
+                let (pods, notes) = parse_pods(got.output, limits)
+                m.kube.pods = move pods
+                m.kube.notes = move notes
+                m.kube.pods_known = true
+            }
+        }
+        .KubeLog => {
+            if m.kube.log == "" || m.log_ws != POD_LOG || f.from != "${m.log_gen}" || !ok { return out }
+            if (try std.json.decode<client.K8sText>(body)) is .Ok(got) {
+                m.log_loaded = true
+                let lines = got.output.split("\n")
+                if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+                let pod = m.kube.log.clone()
+                own_lines(mut m, pod, lines)
+                // Kubernetes gives no times, so the lines are numbered.
+                for i in 0..m.log_rows.len() { m.log_rows[i].line = i + 1 }
+                trim_log(mut m)
+            }
+        }
+        .KubeKey => {
+            if status == 0 { unreachable(mut out, f, body) }
+            else if !ok { refused(mut out, f, status, body) }
+            else if (try std.json.decode<client.K8sConfig>(body)) is .Ok(got) { out.push(.Copy { text: got.kubeconfig.clone() }) }
+        }
+        .KubeAct => {
+            // What the next answers say is newer than what is shown.
+            for i in 0..m.flights.len() { if m.flights[i].call is .KubeState { m.flights[i].stale = true } }
+            m.kube.asked = .None
+            m.asked_stats = .None
+            if status == 0 { m.kube.emptying = 0; unreachable(mut out, f, body) }
+            else if !ok {
+                m.kube.emptying = 0
+                if refusal(body) is .Some(p) && p.code == "over_limit" { note_room(mut m, f, p.message, p.hint) }
+                else { refused(mut out, f, status, body) }
+            } else if (try std.json.decode<client.K8s>(body)) is .Ok(got) {
+                m.refusal = .None
+                kube_answer(mut m, got.clone())
             }
         }
         _ => {
@@ -1761,6 +1856,7 @@ fn rows(m: Model) -> Vec<Row> {
     out.push(Row { page: .Home, title: "Home", detail: "", symbol: "house", header: false })
     out.push(Row { page: .Map, title: "Map", detail: "", symbol: "square.grid.3x2", header: false })
     out.push(Row { page: .Ci, title: "CI", detail: "", symbol: "checkmark.seal", header: false })
+    out.push(Row { page: .Kubernetes, title: "Kubernetes", detail: "", symbol: "hexagon", header: false })
     for p in m.projects {
         out.push(Row {
             page: .Project { id: p.id }, title: client.clean(p.name, false), detail: if p.trusted { "" } else { "Not approved" }
@@ -1779,7 +1875,7 @@ fn rows(m: Model) -> Vec<Row> {
 fn blank(link: Link) -> Screen {
     Screen {
         link: link.clone(), rows: [], selected: -1, title: "Pulo", subtitle: "", status: "", message: "", message_hint: "", facts: [], apps: [], services: [], programs: []
-        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, mac_tab: .Ports, tools: .None, jobs: .None, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}
+        steps: [], steps_title: "", ports: [], logs: [], log_name: "", log_count: 0, log_loaded: false, tab: .Overview, details: false, home: .None, measured: .None, prefs: .None, room: .None, hue: 0, mac_tab: .Ports, tools: .None, jobs: .None, isles: [], targets: [], links: [], ci: .None, filter: "", only_ours: false, hidden: 0, can: Can {}, kube: .None, offers: KubeOffers {}
     }
 }
 
@@ -1794,7 +1890,10 @@ fn workspace_screen(m: Model, mut s: Screen, i: u64) {
     s.title = name.clone()
     s.status = w.status.clone()
     s.hue = hue_of(m, w.id)
-    if m.tab == .Overview { s.isles = isles(m, w.id) }
+    if m.tab == .Overview {
+        s.isles = isles(m, w.id)
+        s.kube = kube_view(m, w.id)
+    }
     let project = if project_at(m, w.project) is .Some(p) { client.clean(m.projects[p].name, false) } else { "" }
     s.subtitle = "$project · ${status_word(w.status)}"
     s.facts.push(("Branch", client.clean(w.branch, false)))
@@ -2134,7 +2233,7 @@ fn need(m: Model, w: client.Workspace, project: str) -> Option<Need> {
 
 fn home_screen(m: Model, mut s: Screen) {
     s.title = "Home"
-    let home = Home { headline: "", hint: "", needs: [], rows: [], held: -1, memory: "–", used: "", disk: "–" }
+    let home = Home { headline: "", hint: "", needs: [], rows: [], held: -1, memory: "–", used: "", disk: "–", cluster: "" }
     let running: u64 = 0
     let working: Vec<str> = []
     for p in m.projects {
@@ -2156,6 +2255,7 @@ fn home_screen(m: Model, mut s: Screen) {
         }
     }
     ci_needs(m, mut home.needs)
+    kube_needs(m, mut home.needs)
     missing_needs(m, mut home.needs)
     let total = home.rows.len()
     home.headline = if home.needs.len() == 1 { if home.needs[0].fix == .Install { "${home.needs[0].name}." } else { "${home.needs[0].name} needs you." } }
@@ -2173,6 +2273,7 @@ fn home_screen(m: Model, mut s: Screen) {
         let used = really_used(stats)
         if used >= 0 { home.used = "${memory_text(used)} really in use" }
     }
+    if m.kube.seen is .Some(k) && (k.state == "running" || k.state == "starting") { home.cluster = mb_text(k.memory_mb) }
     if m.disk is .Some(d) { home.disk = "Pulo uses ${human_bytes(d.bytes)} of disk · ${human_bytes(d.free)} free" }
     if m.loaded && m.projects.is_empty() { tell(mut s, "No projects yet.", "Choose Add Project and pick a folder that has a pulo.yaml.") }
     s.home = .Some(move home)
@@ -2211,6 +2312,7 @@ fn settings_screen(m: Model, mut s: Screen) {
         ci_mac: if m.draft is .Some(d) && d.0 == "ci_mac_memory_mb" { d.1 } else { x.ci_mac_memory_mb }, usual_ci_mac: x.usual.ci_mac_memory_mb
         most_memory: x.most.memory_mb, most_cpus: x.most.cpus
         aside: if reserved < 0 { -1 } else { reserved / MIB }, used: if in_use < 0 { -1 } else { in_use / MIB }
+        cluster: if m.kube.seen is .Some(k) { k.state == "running" || k.state == "starting" } else { false }
         saved: m.saved.clone(), over: move over
     })
 }
@@ -2246,9 +2348,16 @@ pub fn screen(m: Model, now_ns: u64) -> Screen {
         .Map => map_screen(m, mut s)
         .Ci => { s.title = "CI"; ci_screen(m, mut s, 0) }
         .Settings => { settings_screen(m, mut s); s.jobs = .Some(jobs_view(m)) }
+        .Kubernetes => { s.title = "Kubernetes"; s.kube = kube_view(m, 0) }
         .Nothing => {}
     }
+    // A pod's log stands under the page that lists it.
+    if s.kube is .Some(k) && k.log != "" && m.log_ws == POD_LOG {
+        s.log_count = log_count(m)
+        s.log_loaded = m.log_loaded
+    }
     s.targets = targets(m)
+    s.offers = kube_offers(m)
     s.links = link_refs(m)
     // Over a table there is no place for the card.
     if !(m.selected is .Mac) { s.room = room(m) }

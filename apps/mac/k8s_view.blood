@@ -1,0 +1,177 @@
+/// The Kubernetes page and an island's part of it, as they are drawn.
+namespace pulo_mac
+
+const WHAT: str = "Runs your project's containers the way a server would, on this Mac only. Each island gets a space of its own in it, called a namespace."
+const TAKES: str = "2 GB of memory while it runs · about 250 MB of download, once · 0.7 GB of disk."
+
+fn busy_line(title: str, detail: str, move buttons: Vec<appkit.Button>) -> appkit.FormItem {
+    .Row(appkit.Line { symbol: appkit.BUSY.clone(), tint: .Bright, strong: true, title: title.clone(), detail: detail.clone(), buttons: buttons })
+}
+
+/// How the cluster is, with the one thing to do about it.
+fn kube_state(k: KubeView, mut out: Vec<appkit.FormItem>) {
+    if k.state == "starting" {
+        let emptying = k.job == "reset"
+        let buttons: Vec<appkit.Button> = if emptying { [] } else { [button(KUBE_STOP, "Cancel", false)] }
+        out.push(.Card([busy_line(if emptying { "Emptying Kubernetes…" } else { "Starting Kubernetes…" }, "The first start downloads it, about 250 MB. Later ones take much less.", move buttons)]))
+        let rows: Vec<appkit.FormItem> = []
+        for i in 0..k.steps.len() {
+            let x = k.steps[i].clone()
+            let mark: appkit.Mark = if x.mark == 1 { .Done } else if x.mark == 2 { .Running } else { .Waiting }
+            rows.push(.Step(appkit.Step { mark: mark, name: x.name.clone(), detail: x.detail.clone(), after: i > 0 && k.steps[i - 1].mark == 1, first: i == 0, last: i + 1 == k.steps.len() }))
+        }
+        out.push(.Card(move rows))
+        return
+    }
+    if k.state == "stopping" {
+        out.push(.Card([busy_line(if k.job == "rm" { "Removing Kubernetes…" } else { "Stopping Kubernetes…" }, "", [])]))
+        return
+    }
+    let rows: Vec<appkit.FormItem> = []
+    if k.state == "running" {
+        if k.job == "reset" || k.job == "remove" || k.job == "reset-island" {
+            rows.push(busy_line(if k.job == "reset" { "Emptying Kubernetes…" } else { "Emptying a namespace…" }, k.usage, []))
+        } else {
+            rows.push(.Row(appkit.Line { symbol: "checkmark.circle", tint: .Good, spoken: "Running", strong: true, title: "Kubernetes is running", detail: k.usage.clone() }))
+        }
+    } else {
+        rows.push(.Row(appkit.Line {
+            symbol: "pause.circle", tint: .Quiet, spoken: "Not running", strong: true
+            title: if k.state == "off" { "Kubernetes is off" } else { "Kubernetes is stopped. What was in it is kept." }
+            detail: "It starts by itself the first time something uses it, and stops again when nothing does."
+            // After a failed start the card above has the one button.
+            buttons: if k.failed.is_empty() || !k.ready { [appkit.Button { id: KUBE_START, title: "Start Kubernetes", primary: true, enabled: k.ready }] } else { [] }
+        }))
+        rows.push(.Row(appkit.Line { symbol: "memorychip", tint: .Quiet, title: "What it takes", detail: TAKES.clone() }))
+    }
+    rows.push(.Row(appkit.Line {
+        symbol: "pin", tint: .Quiet, title: "Keep it running"
+        detail: if k.kept { "It runs until you press Stop, and holds its memory." } else { "Off: it stops when unused, which gives the memory back." }
+        buttons: [appkit.Button { id: KUBE_KEEP, label: "Keep Kubernetes running", switch: true, on: k.kept, enabled: k.ready }]
+    }))
+    out.push(.Card(move rows))
+}
+
+fn pod_tint(tone: u64) -> (str, appkit.Tint) {
+    match tone {
+        0 => ("checkmark.circle", .Good)
+        1 => ("clock", .Warning)
+        2 => ("xmark.octagon.fill", .Bad)
+        _ => ("checkmark.circle", .Quiet)
+    }
+}
+
+/// The ports and pods of one space. `port` and `pod` count on through the spaces, for their buttons.
+fn space_rows(k: KubeView, x: KubeSpace, mut port: i64, mut pod: i64, mut rows: Vec<appkit.FormItem>) {
+    for p in x.ports {
+        rows.push(.Row(appkit.Line {
+            symbol: "network", tint: .Quiet, title: "localhost:${p.port}", mono_title: true, detail: p.label.clone()
+            buttons: [appkit.Button { id: KUBE_PORT + port, title: "Open ↗", label: "Open http://localhost:${p.port}" }]
+        }))
+        port += 1
+    }
+    for p in x.pods {
+        let (symbol, tint) = pod_tint(p.tone)
+        // Only the owner's `default` has logs to show outside an island.
+        let buttons: Vec<appkit.Button> = if x.id != 0 || x.ns == "default" { [appkit.Button { id: KUBE_POD + pod, title: "Logs", label: "Logs of the pod ${p.name}" }] } else { [] }
+        rows.push(.Row(appkit.Line { symbol: move symbol, tint: tint, spoken: p.state.clone(), title: p.name.clone(), mono_title: true, detail: p.why.clone(), trailing: p.state.clone(), buttons: move buttons }))
+        pod += 1
+    }
+    if x.pods.is_empty() {
+        let said = if k.state != "running" { "Nothing of it runs while Kubernetes is stopped. What it keeps is safe." } else if !k.pods_known { "Asking what runs…" } else { "No pods yet: nothing runs in it." }
+        rows.push(.Row(appkit.Line { title: said }))
+    }
+}
+
+fn kube_spaces(k: KubeView, mut out: Vec<appkit.FormItem>) {
+    let port: i64 = 0
+    let pod: i64 = 0
+    if !k.spaces.is_empty() { out.push(.Heading { text: if k.part { "Kubernetes" } else { "Islands" } }) }
+    for i in 0..k.spaces.len() {
+        let x = k.spaces[i].clone()
+        let title = if x.id == 0 { "Outside the islands" } else if k.part { "Namespace ${x.ns}" } else { x.name.clone() }
+        let detail = if x.emptying { "Being emptied…" } else if k.part { "Its own space in the cluster. A pod is one running container, or a few that belong together." } else { "Namespace ${x.ns}" }
+        let buttons: Vec<appkit.Button> = if k.part {
+            [button(KUBE_PAGE, "All of Kubernetes", false)]
+        } else if x.id != 0 {
+            [appkit.Button { id: KUBE_EMPTY + i.to_i64(), title: "Empty…", label: "Empty the namespace of ${x.name}", enabled: k.ready && k.state == "running" }]
+        } else { [] }
+        let rows: Vec<appkit.FormItem> = [.Row(appkit.Line { symbol: if x.emptying { appkit.BUSY.clone() } else { "square.stack.3d.up" }, tint: .Quiet, title: move title, detail: move detail, buttons: move buttons, hue: x.hue })]
+        space_rows(k, x, mut port, mut pod, mut rows)
+        out.push(.Card(move rows))
+    }
+}
+
+fn more_row(symbol: str, title: str, detail: str, id: i64, word: str, enabled: bool) -> appkit.FormItem {
+    .Row(appkit.Line { symbol: symbol.clone(), tint: .Quiet, title: title.clone(), detail: detail.clone(), buttons: [appkit.Button { id: id, title: word.clone(), enabled: enabled }] })
+}
+
+fn kube_page(s: Screen, mut out: Vec<appkit.FormItem>) {
+    if !(s.link is .Up) && message(s) is .Some(line) { out.push(.Card([.Row(line.clone())])) }
+    out.push(.Title { text: "Kubernetes", detail: WHAT.clone() })
+    let .Some(k) = s.kube else { return }
+    if !k.known {
+        out.push(.Card([busy_line("Asking how it is…", "", [])]))
+        return
+    }
+    // What is wrong comes first.
+    for i in 0..k.warnings.len() {
+        let w = k.warnings[i].clone()
+        let buttons: Vec<appkit.Button> = if w.id != 0 { [appkit.Button { id: KUBE_FREE + i.to_i64(), title: "Empty ${w.name}…", primary: true, enabled: k.ready && k.state == "running" }] } else { [] }
+        out.push(.Card([.Row(appkit.Line { symbol: "exclamationmark.triangle.fill", tint: .Warning, spoken: "Warning", strong: true, title: w.title.clone(), detail: w.detail.clone(), buttons: move buttons })]))
+    }
+    if !k.failed.is_empty() && k.job == "" {
+        let down = k.state == "off" || k.state == "stopped"
+        let buttons: Vec<appkit.Button> = if down { [button(KUBE_START, "Try Again", true)] } else { [] }
+        out.push(.Card([.Row(appkit.Line { symbol: "xmark.octagon.fill", tint: .Bad, spoken: "Failed", strong: true, title: if down { "Kubernetes didn't start" } else { "That didn't work" }, detail: k.failed.clone(), buttons: move buttons })]))
+    }
+    kube_state(k, mut out)
+    if k.state == "running" || k.state == "stopped" {
+        for note in k.notes { out.push(.Paragraph { text: note.clone() }) }
+        kube_spaces(k, mut out)
+        if k.spaces.is_empty() { out.push(.Paragraph { text: "No island uses it yet. An island gets its namespace the first time its agent uses Kubernetes." }) }
+        out.push(.Heading { text: "More" })
+        let rows: Vec<appkit.FormItem> = []
+        if k.state == "running" {
+            rows.push(more_row("key", "Copy Kubeconfig", "The file kubectl needs to control this cluster. It is yours: full access to everything in it, so don't give it to an agent.", KUBE_COPY, "Copy Kubeconfig", k.ready))
+            rows.push(more_row("stop.circle", "Stop", "Gives the memory back. Everything in it is kept.", KUBE_STOP, "Stop", k.ready))
+        }
+        rows.push(more_row("arrow.counterclockwise", "Empty Kubernetes", "Deletes everything in it, every island's namespace with its data. The islands' code and databases stay.", KUBE_RESET, "Empty…", k.ready))
+        rows.push(more_row("trash", "Remove Kubernetes", "Deletes it and its disk. It is made again, empty, at the next use.", KUBE_REMOVE, "Remove…", k.ready))
+        out.push(.Card(move rows))
+    }
+    if !k.limits.is_empty() { out.push(.Paragraph { text: k.limits.clone() }) }
+}
+
+/// The island's services and pods, where it has a namespace.
+fn kube_part(s: Screen, mut out: Vec<appkit.FormItem>) {
+    let .Some(k) = s.kube else { return }
+    for note in k.notes { if k.state == "running" { out.push(.Paragraph { text: note.clone() }) } }
+    kube_spaces(k, mut out)
+}
+
+/// The pod whose log is under the page, "" for none.
+fn pod_of(s: Screen) -> str { if s.kube is .Some(k) { k.log.clone() } else { "" } }
+
+/// What a button of the Kubernetes page or an island's part of it means.
+fn kube_command(s: Screen, id: i64) -> Option<Ask> {
+    let .Some(k) = s.kube else { return .None }
+    if id >= KUBE_FREE {
+        let at = (id - KUBE_FREE).to_u64()
+        return if at < k.warnings.len() { .Some(.KubeEmpty { id: k.warnings[at].id }) } else { .None }
+    }
+    if id >= KUBE_POD {
+        let at = id - KUBE_POD
+        let n: i64 = 0
+        for x in k.spaces { for p in x.pods { if n == at { return .Some(.KubeLogs { id: x.id, pod: p.name.clone() }) }; n += 1 } }
+        return .None
+    }
+    if id >= KUBE_PORT {
+        let at = id - KUBE_PORT
+        let n: i64 = 0
+        for x in k.spaces { for p in x.ports { if n == at { return .Some(.KubePort { port: p.port }) }; n += 1 } }
+        return .None
+    }
+    let at = (id - KUBE_EMPTY).to_u64()
+    if at < k.spaces.len() { .Some(.KubeEmpty { id: k.spaces[at].id }) } else { .None }
+}

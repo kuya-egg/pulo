@@ -276,6 +276,10 @@ fn tools_answer(mut m: Model, body: str) {
         x.found = .Some(!(got.missing.any { n => n.tool == x.tool && n.project == x.project }))
         m.tools.install = .Some(move x)
     }
+    // One that was asked for before the app was closed goes on being followed.
+    if m.tools.install is .None && got.install is .Some(x) {
+        m.tools.install = .Some(Installing { tool: x.tool.clone(), project: x.project.clone(), command: client.visible(x.command), id: x.id, status: "running" })
+    }
     m.tools.list = .Some(got.clone())
 }
 

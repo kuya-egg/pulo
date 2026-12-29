@@ -17,6 +17,9 @@ pub struct Button {
     minor: bool = false,
     /// In the header's More menu only.
     menu_only: bool = false,
+    /// A switch, `on` or off, in a row; `label` says what it switches.
+    switch: bool = false,
+    on: bool = false,
 }
 
 /// What a symbol's colour says; `Bright` is for what is working. Never the only sign: the symbol
@@ -284,7 +287,8 @@ fn replace(f: Form, items: [FormItem], turned: bool) needs { Ui } {
         }
         place_headings(f.stack)
         Cocoa.layout_now(f.scroll)
-        scroll_back(f.scroll, at)
+        // Another page starts at its top, where what needs the person is.
+        scroll_back(f.scroll, if turned { objc.CgPoint.new(0.0, 0.0) } else { at })
         // What a page shows as it opens had already happened: a poll that follows at once only fills
         // that in.
         if turned { hang_str(f.stack, c"opened", "${std.perf.now_ns()}") }
@@ -405,6 +409,7 @@ fn set_aside(spare: Obj, shape: str) -> Obj needs { Raw } {
 
 /// How a button looks, which decides what it is made with.
 fn style_of(b: Button) -> str needs { Raw } {
+    if b.switch { return "w" }
     let drawn = symbol(b.symbol, "") is .Some(_)
     if !drawn { "t" } else if b.title.is_empty() { "i" } else { "b" }
 }
@@ -665,6 +670,11 @@ fn dress_button(button: Obj, b: Button, row_title: str) needs { Raw } {
     let title = if style_of(b) == "i" { "" } else if b.title.is_empty() { spoken.clone() } else { b.title.clone() }
     Cocoa.set_tag(button, b.id)
     Cocoa.set_enabled(button, b.enabled)
+    if b.switch {
+        Cocoa.set_state(button, if b.on { 1 } else { 0 })
+        Cocoa.set_accessibility(button, ns(spoken))
+        return
+    }
     label_button(button, title, b.symbol, spoken)
     // Which row the button belongs to, said as well as shown.
     Cocoa.set_accessibility(button, ns("$spoken, $row_title"))
@@ -729,7 +739,7 @@ fn sign_line(mut s: std.bytes.Bytes, line: Line) {
     add(mut s, "$shade ${line.strong} ${line.mono_title} ${line.mono_detail} ${line.inline}")
     for part in [line.symbol.clone(), line.spoken.clone(), line.title.clone(), line.detail.clone(), line.trailing.clone()] { add(mut s, part) }
     for b in line.buttons {
-        add(mut s, "${b.id} ${b.enabled} ${b.primary}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label)
+        add(mut s, "${b.id} ${b.enabled} ${b.primary} ${b.on}"); add(mut s, b.title); add(mut s, b.symbol); add(mut s, b.label)
     }
 }
 
@@ -1279,7 +1289,7 @@ fn add_buttons(me: Obj, parts: Obj, row: Obj, buttons: Vec<Button>, look: str) n
     let group = row_stack(10)
     Cocoa.set_spacing(group, if look == "ghost" { 2.0 } else { 8.0 })
     for b in buttons {
-        let button = new_button(me, if b.primary { "primary" } else { look })
+        let button = if b.switch { switch_view(me) } else { new_button(me, if b.primary { "primary" } else { look }) }
         Cocoa.add_arranged(group, button)
         Cocoa.push(parts, button)
     }
@@ -1287,6 +1297,13 @@ fn add_buttons(me: Obj, parts: Obj, row: Obj, buttons: Vec<Button>, look: str) n
     Cocoa.set_resistance(group, 1000.0, 0)
     Cocoa.set_stack_hugging(group, 750.0, 0)
     Cocoa.add_arranged(row, group)
+}
+
+fn switch_view(me: Obj) -> Obj needs { Raw } {
+    let v = make(Cocoa.switch_class())
+    Cocoa.set_target(v, .Some(me))
+    Cocoa.set_action(v, sel(c"act:"))
+    v
 }
 
 fn empty_page(me: Obj, parts: Obj, line: Line) -> Obj needs { Raw } {

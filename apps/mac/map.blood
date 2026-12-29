@@ -365,7 +365,9 @@ fn island(x: Isle, p: Placed, compact: bool, at: u64, fixable: bool, faded: bool
     if unchecked { symbol = "xmark.octagon.fill"; word = "CI failed" }
     let fixed = fixable && x.fix is .Some(_)
     let note = if fixed || compact || x.agents == 0 { "" } else { count_word(x.agents, "agent") }
-    let spoken = "Island ${x.name}, project ${x.project}, ${status_word(x.status)}${if x.agents > 0 { ", ${count_word(x.agents, "agent")}" } else { "" }}${if x.ci_failed { ", checks failed" } else { "" }}"
+    let pods = if x.pods < 0 { "" } else { count_word(x.pods, "pod") }
+    if !fixed && !compact && pods != "" { note = if note == "" { pods.clone() } else { "$note · $pods" } }
+    let spoken = "Island ${x.name}, project ${x.project}, ${status_word(x.status)}${if x.agents > 0 { ", ${count_word(x.agents, "agent")}" } else { "" }}${if x.ci_failed { ", checks failed" } else { "" }}${if pods == "" { "" } else { ", $pods in Kubernetes" }}"
     let box = appkit.MapIsle {
         key: "${x.id}", x: p.x, y: p.y, w: p.w, h: p.high, hue: x.hue, name: x.name.clone(), about: x.project.clone(), note: move note
         symbol: move symbol, tint: if unchecked { .Bad } else { status_tint(x.status) }, word: if fixed { "" } else { move word }, dashed: making

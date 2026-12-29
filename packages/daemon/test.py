@@ -1272,8 +1272,12 @@ PATH="{bin_}:{mac}/nodot/node_modules/.bin:relative" exec /bin/sh -c "$1"
     assert failed["status"] == "failed" and "run it in Terminal: brew install node" in failed["lines"][-1], failed
     slow = p.ok("POST", "/v1/tools/install", {"tool": "yarn", "project": "shop"})
     until("it says something", lambda: "==> Fetching yarn" in p.ok("GET", f"/v1/tools/install/{slow['id']}")["lines"])
+    under_way = p.ok("GET", "/v1/tools")["install"]
+    assert under_way["id"] == slow["id"] and (under_way["tool"], under_way["project"]) == ("yarn", "shop") and under_way["command"], under_way
+    assert p.ok("GET", "/v1/ci-setup")["setup_run"] == 0
     p.refused("workspace_busy", "POST", "/v1/tools/install", {"tool": "go", "project": "shop"})
     assert p.ok("POST", f"/v1/tools/install/{slow['id']}/stop")["status"] == "stopped"
+    assert p.ok("GET", "/v1/tools")["install"] is None
     cluster = p.ok("GET", "/v1/k8s")
     assert (cluster["state"], cluster["job"]) == ("off", ""), "tools and Kubernetes are apart"
     assert [p.ok("PUT", "/v1/k8s", {"kept": k})["kept"] for k in (True, False)] == [True, False]

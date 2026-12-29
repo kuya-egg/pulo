@@ -49,7 +49,7 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `GET /v1/ci/{run}` | | Run |
 | `GET /v1/ci/{run}/logs?job=&after=` | | `{"lines": [{"job", "step", "line"}], "next"}` |
 | `POST /v1/ci/{run}/stop` | | Run; one that has ended is left as it was |
-| `GET /v1/ci-setup` | | `{"ready", "base_bytes", "warm": [{"project", "bytes", "made_ms"}], "making", "mac_ready", "mac_bytes", "mac_setup", "mac_need_mb", "mac_free_mb"}` |
+| `GET /v1/ci-setup` | | `{"ready", "base_bytes", "warm": [{"project", "bytes", "made_ms"}], "making", "mac_ready", "mac_bytes", "mac_setup", "mac_need_mb", "mac_free_mb", "setup_run"}`; `setup_run` is the number of the run that prepares the machine while one is under way or waiting, else `0` |
 | `POST /v1/ci-setup` | `{"mac": false, "xcode_license": false}` or none | 202 Run of project `0`, which only prepares the machine; `mac` prepares for [macOS jobs](#macos-jobs) |
 | `DELETE /v1/ci-setup/mac` | | Removes the macOS base; answers as the `GET` |
 | `DELETE /v1/ci-setup/warm` | | Removes the warm disks; answers as the `GET` |
@@ -165,7 +165,7 @@ Runs the `.github/workflows` of a folder, as it is now with uncommitted changes,
 - Secrets come only from `.pulo/ci-secrets` in the project's main folder, one `NAME=value` a line. It must be ignored by Git and have mode 600, else the run is refused with `ci_secrets`. A job gets only those its workflows name; `missing_secrets` lists the rest of the names. Their values are replaced by `***` in all a run says, though a workflow can still send them out, or print them changed.
 - `after` is the last answer's `next`; an answer with the same `next` has nothing new. `job` takes a job's full name or the part after the `/`.
 - The last 20 runs of a project are kept, with their logs in `$PULO_HOME/ci/runs/`. The copy of the code a run starts from is removed once its VM has it (in a run with a macOS job, when the run ends), and when the daemon starts.
-- A Linux job's steps run in a container beside the ones they start, so `docker run -v "$PWD:/x"` mounts an empty folder, unlike on GitHub. Use `docker cp`, `docker build` or a job's `container:` instead.
+- A Linux job's steps run in a container beside the ones they start, so `docker run -v "$PWD:/x"` mounts an empty folder, unlike on GitHub. Use `docker cp` or `docker build` instead.
 - Removing an island stops its runs. When the daemon goes, a run that is under way ends and is `failed`; a waiting one still waits.
 
 ### macOS jobs
@@ -198,10 +198,12 @@ What the Mac has for projects, and what trusted projects lack. Pulo only looks, 
  "tools": [{"name": "node", "version": "24.3.0", "path": "/…/bin/node", "from": "mise", "others": [{"version": "22.1.0", "path": "/…", "from": "Homebrew"}]}],
  "databases": [{"name": "PostgreSQL 18", "from": "Homebrew", "running": true, "port": 5432, "island": ""}],
  "containers": {"engine": "OrbStack", "running": 3, "items": [{"name": "", "image": "", "running": true, "ports": [8080]}], "images": 12, "image_bytes": 0},
- "missing": [{"tool": "pnpm", "wanted": "10", "why": "packageManager in package.json", "project": "shop", "have": "", "how": {"command": "brew install pnpm", "by": "Homebrew"}}]}
+ "missing": [{"tool": "pnpm", "wanted": "10", "why": "packageManager in package.json", "project": "shop", "have": "", "how": {"command": "brew install pnpm", "by": "Homebrew"}}],
+ "install": null}
 ```
 
 - A look is made when asked, at most every 30 s, by a process of its own; nothing is looked at while nobody asks. `looking` says one is under way, and `at_ms` is when the rest was looked at, `0` before the first: ask again. `missing` is worked out at each call from the last look.
+- `install` is the install under way, `{"id", "tool", "project", "command"}`, or `null`: a client that was closed and opened again follows it from there.
 - `tools` are node, bun, deno, npm, pnpm, yarn, python3, uv, ruby, go, rustc, cargo, java, php, dotnet, swift, xcodebuild, git, gh, docker, kubectl, terraform, aws, psql and redis-cli, found on your shell's `PATH` and in the folders of Homebrew, mise, asdf and nvm, never in a project's. Each is asked its version in `/`, with a time limit; one that hangs, fails or says nonsense is `unknown`. `from` is `mise`, `Homebrew`, `nvm`, `Apple` or `other`.
 - `databases` are those of Homebrew, Postgres.app, containers, Pulo's islands (`island` is `project/island`) and any other that listens. `from` is `Homebrew`, `Postgres.app`, `Docker`, `Pulo` or `other`.
 - `containers` are read from the engine's own socket (`DOCKER_HOST`, else OrbStack's, Docker Desktop's, Colima's or `/var/run/docker.sock`), only with `GET`. `engine` is `""` when none answers; none is started.
