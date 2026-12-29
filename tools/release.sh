@@ -42,3 +42,6 @@ if [ "${1:-}" = --notarize ]; then
   spctl --assess --type open --context context:primary-signature "$dmg"
 fi
 echo "$dmg  $(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+# What goes up beside it: the kernels' source, which has to, and the Homebrew cask.
+tools/kernel-source.sh
+tools/cask.sh

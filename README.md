@@ -260,4 +260,4 @@ spike/mcp/with_daemon.py # an agent using Pulo's tools
 
 ## Licence
 
-[MIT](LICENSE). The list of allowed system calls comes from Docker's default profile, under Apache-2.0. The Linux kernel is a separate work under GPL-2.0. This repository contains only its settings and build script.
+[MIT](LICENSE). The list of allowed system calls comes from Docker's default profile, under Apache-2.0. The Linux kernel is a separate work under GPL-2.0. This repository contains only its settings and build script; every release comes with its complete source. The licences of everything in the app are in [licenses](licenses/README.md).

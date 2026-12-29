@@ -12,6 +12,9 @@ mkdir -p "$app/MacOS" "$app/Resources"
 cp apps/mac/Info.plist "$app/"
 # The type, with its licence.
 cp -R apps/mac/Fonts "$app/Resources/Fonts"
+# The licences of everything else in it. The kernels' own has to go wherever they go.
+cp -R licenses "$app/Resources/licenses"
+cp LICENSE "$app/Resources/licenses/pulo"
 # The icon and the accent colour (a grey). The person's own accent colour, if they picked one, wins.
 xcrun actool apps/mac/Pulo.icon apps/mac/Assets.xcassets --compile "$app/Resources" --platform macosx \
   --minimum-deployment-target 15.0 --app-icon Pulo --accent-color AccentColor \
