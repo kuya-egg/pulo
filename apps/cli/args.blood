@@ -31,6 +31,10 @@ In your project:
   pulo ci ls|logs RUN [--job JOB]|stop RUN|setup
   pulo ci setup --mac [--clear]
                              macOS with this Mac's Xcode, for runs-on: macos-* jobs (asks first), or remove it
+  pulo k8s start|stop|status|rm [--yes]|reset [NAME]
+  pulo k8s apply FILE [NAME]|pods [NAME]|logs POD [NAME]|kubeconfig [NAME]
+                             a small Kubernetes on this Mac, started at first use; with NAME, or in an
+                             island's folder, only that island's own namespace
   pulo daemon start|stop|status
   pulo mcp                   the MCP server your coding agent starts
 Every command takes --json. In an island's folder, show, env and ci need no NAME.

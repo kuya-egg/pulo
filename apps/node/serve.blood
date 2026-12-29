@@ -166,7 +166,7 @@ fn run(broken: str) needs { pulo_job.Lx, Nx, std.sys.Fs, std.sys.Stdio, std.mem.
             let pid = pulo_job.Lx.waitpid(-1, mut status, 1) catch { std.os.Errno { .. } => 0i32 } // WNOHANG
             if pid <= 0 { break }
             if pid == k3s {
-                say("K3s ended (${status[0]}); starting it again. See /var/log/k3s.log")
+                say("K3s ended (${ending(status[0])}); starting it again. Its last words: ${last_line("/var/log/k3s.log")}")
                 pause(2000)
                 k3s = start_shell(K3S)?
             }

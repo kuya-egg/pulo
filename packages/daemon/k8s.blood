@@ -1,0 +1,468 @@
+/// The Kubernetes cluster (`packages/cluster`) as part of Pulo: it starts on first use, counts in the
+/// memory allowed, stops when nothing uses it, and each island that uses it has a namespace of its
+/// own. Slow things (start, stop, reset, removal) are done by a worker process, one at a time.
+namespace daemon
+
+/// What the cluster's VM may use.
+const K8S_MB: i64 = 2048
+const K8S_API: str = "api"
+/// Kubernetes is stopped when the Mac's disk has less than `keep_free_mb` left; this much before,
+/// that is said.
+const K8S_WARN_MB: i64 = 5120
+
+@derive(std.Json) @std.Json(deny_unknown_fields) struct K8sStartBody { kept: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct K8sApplyBody { manifests: str }
+@derive(std.Json) struct K8sSaved { key: str, port: u16 }
+@derive(std.Json) struct K8sSavedPorts { ports: Vec<K8sSaved> }
+
+struct Job { id: i64, kind: str, island: i64, pid: i64, started: i64, status: str, error: str }
+
+/// What the daemon remembers between looks at the cluster.
+struct K8sWatch { looked: u64 = 0, disk_looked: u64 = 0, removing: u64 = 0, said: str = "" }
+
+fn k8s_dir(home: str) -> str { "$home/k8s" }
+
+fn k8s_config(home: str, lib: str) -> cluster.Config
+    needs { Sys, boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Oops } {
+    let program = boxes.self_path() catch { boxes.Failed { why, .. } => { fail internal(why) } }
+    let first = std.num.parse_i64(std.sys.Env.var("PULO_FIRST_PORT") ?? "41000") ?? 41000
+    let s = settings(home)?
+    cluster.Config {
+        dir: k8s_dir(home), cache: std.sys.Env.var("PULO_CACHE") ?? "$home/cache", kernel: "$lib/ci.Image", initramfs: "$lib/node.cpio"
+        // PULO_K8S_DISK is for tests of a full disk.
+        empty_disk: std.sys.Env.var("PULO_K8S_DISK") ?? "$home/k8s-empty.disk", host: [program, "daemon", "k8s"]
+        cpus: s.cpus.to_u64(), memory_mb: K8S_MB.to_u64(), port_first: (first + PORTS).to_u16(), port_count: 100, floor_mb: s.keep_free_mb.to_u64()
+    }
+}
+
+/// The empty disk the cluster's starts as, which the download keeps packed.
+fn lay_out_empty(c: cluster.Config, lib: str) needs { std.os.Libc, std.sys.Fs } fails { Oops } {
+    if exists(c.empty_disk) { return }
+    let part = "${c.empty_disk}.part"
+    let _ = try std.sys.Fs.remove(part)
+    let failed = internal("The cluster's disk could not be made.")
+    boxes.lay_out_disk("$lib/empty.disk", part) catch { _ => { fail failed } }
+    std.os.rename(part, c.empty_disk) catch { std.os.Errno { .. } => { fail failed } }
+}
+
+fn k8s_said(why: cluster.Failed) -> Oops { let cluster.Failed { why } = why; step_failed(why, "See '${"pulo k8s status"}' and ${"k8s/host.log"} in Pulo's folder.") }
+
+fn k8s_value(home: str, name: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    text_at(query(home, "SELECT value FROM k8s WHERE name = ?", [txt(name)])?, 0, 0)
+}
+
+fn set_k8s_value(home: str, name: str, value: str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let _ = change(home, "INSERT OR REPLACE INTO k8s (name, value) VALUES (?, ?)", [txt(name), txt(value)])?
+}
+
+fn last_job(home: str) -> Option<Job> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, kind, island, pid, started, status, error FROM k8s_jobs ORDER BY id DESC LIMIT 1", [])?
+    if rows.is_empty() { return .None }
+    .Some(Job { id: int_at(rows, 0, 0), kind: text_at(rows, 0, 1), island: int_at(rows, 0, 2), pid: int_at(rows, 0, 3), started: int_at(rows, 0, 4), status: text_at(rows, 0, 5), error: text_at(rows, 0, 6) })
+}
+
+/// The job under way; one whose worker is gone is given up.
+fn running_job(home: str) -> Option<Job> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some(j) = last_job(home)? else { return .None }
+    if j.status != "running" { return .None }
+    // Just written, its worker not yet noted.
+    if j.pid == 0 { return .Some(move j) }
+    if look(j.pid) is .Some(s) && s.started == j.started { return .Some(move j) }
+    let _ = change(home, "UPDATE k8s_jobs SET status = 'failed', error = 'It was interrupted.' WHERE id = ? AND status = 'running'", [num(j.id)])?
+    .None
+}
+
+fn start_job(home: str, lib: str, kind: str, island: i64)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    if running_job(home)? is .Some(j) {
+        if j.kind == kind && j.island == island { return }
+        fail oops(409, "workspace_busy", "Kubernetes is already busy (${j.kind}).", "Wait for that to finish, then try again.")
+    }
+    let _ = change(home, "INSERT INTO k8s_jobs (kind, island, status) VALUES (?, ?, 'running')", [txt(kind), num(island)])?
+    let .Some(j) = last_job(home)? else { fail internal("The job was lost.") }
+    spawn_gated(home, lib, "k8s-job", j.id, "UPDATE k8s_jobs SET pid = ?, started = ? WHERE id = ?")?
+}
+
+/// Whether the cluster takes or is about to take its share of memory.
+fn k8s_holds_room(home: str) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if cluster.running(k8s_dir(home)) { return true }
+    last_job(home)? is .Some(j) && j.status == "running" && (j.kind == "start" || j.kind == "reset")
+}
+
+fn island_namespace(home: str, ws: i64) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT namespace FROM k8s_islands WHERE workspace = ?", [num(ws)])?
+    if rows.is_empty() { .None } else { .Some(text_at(rows, 0, 0)) }
+}
+
+/// `<project>-<island>` as a Kubernetes label can be, not used by another island or still being removed.
+fn namespace_for(home: str, p: Project, w: Ws) -> str needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if island_namespace(home, w.id)? is .Some(ns) { return move ns }
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("${p.name}-${w.name}") {
+        let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) { lower } else { 45 })
+    }
+    let base = out.into_str_lossy()
+    let n: u64 = 0
+    while true {
+        let tail = if n == 0 { "" } else { "-$n" }
+        let cut = std.num.min(base.len(), 63 - tail.len())
+        while cut > 0 && base.byte(cut - 1) == 45 { cut -= 1 }
+        let name = "${base[0..cut].trim()}$tail"
+        let taken = int_at(query(home, "SELECT (SELECT count(*) FROM k8s_islands WHERE namespace = ?1) + (SELECT count(*) FROM k8s_gone WHERE namespace = ?1)", [txt(name)])?, 0, 0)
+        if cluster.is_namespace(name) && taken == 0 { return move name }
+        n += 1
+        if n > 999 { fail internal("No namespace name is free for ${w.name}.") }
+    }
+    fail internal("No namespace name is free for ${w.name}.")
+}
+
+/// Makes the island's namespace at its first use, and its kubeconfig file. The cluster runs.
+fn island_cluster(home: str, p: Project, w: Ws) -> str
+    needs { cluster.ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let ns = namespace_for(home, p, w)?
+    let _ = cluster.kubeconfig(k8s_dir(home), ns) catch { cluster.Failed { why } => { fail k8s_said(cluster.Failed { why: why.clone() }) } }
+    let _ = change(home, "INSERT OR REPLACE INTO k8s_islands (workspace, namespace) VALUES (?, ?)", [num(w.id), txt(ns)])?
+    move ns
+}
+
+/// The island goes: its namespace with it, now when the cluster is up, else at its next start.
+fn forget_island(home: str, ws: i64) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some(ns) = island_namespace(home, ws)? else { return }
+    let _ = change(home, "INSERT OR IGNORE INTO k8s_gone (namespace) VALUES (?)", [txt(ns)])?
+    let _ = change(home, "DELETE FROM k8s_islands WHERE workspace = ?", [num(ws)])?
+    let _ = try std.sys.Fs.remove("${k8s_dir(home)}/kubeconfigs/$ns")
+}
+
+fn gone_namespaces(home: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT namespace FROM k8s_gone", [])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(text_at(rows, i, 0)) }
+    move out
+}
+
+fn remove_gone(home: str) needs { cluster.ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops, cluster.Failed } {
+    for ns in gone_namespaces(home)? {
+        cluster.remove_namespace(k8s_dir(home), ns, true)?
+        let _ = change(home, "DELETE FROM k8s_gone WHERE namespace = ?", [txt(ns)])?
+    }
+}
+
+/// Once the cluster is up: what was removed meanwhile goes, and every island that uses it has its
+/// namespace and file, also after a reset of the whole cluster.
+fn settle(home: str) needs { cluster.ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops, cluster.Failed } {
+    remove_gone(home)?
+    let rows = query(home, "SELECT namespace FROM k8s_islands", [])?
+    for i in 0..rows.len() { let _ = cluster.kubeconfig(k8s_dir(home), text_at(rows, i, 0))? }
+}
+
+fn open_progress(home: str) -> i32 needs { std.os.Libc, std.sys.Fs } fails { Oops } {
+    let path = "$home/k8s.progress"
+    let _ = try std.sys.Fs.remove(path)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => { fail internal("Could not write $path.") } }
+    std.os.into_raw(move fd)
+}
+
+fn do_job(home: str, lib: str, j: Job)
+    needs { cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { Oops, cluster.Failed } {
+    let c = k8s_config(home, lib)?
+    let dir = c.dir.clone()
+    if j.kind == "start" || j.kind == "reset" {
+        make_dirs(home)?
+        lay_out_empty(c, lib)?
+        let progress = open_progress(home)?
+        defer { let _ = cluster.ClPosix.close(progress) }
+        if j.kind == "start" { cluster.start(c, progress)? } else { cluster.reset(c, progress)? }
+        // A reset of a stopped cluster leaves it stopped.
+        if cluster.running(dir) { settle(home)? }
+    } else if j.kind == "stop" {
+        cluster.stop(dir)?
+    } else if j.kind == "rm" {
+        cluster.remove(dir)?
+        let _ = change(home, "DELETE FROM k8s_islands", [])?
+        let _ = change(home, "DELETE FROM k8s_gone", [])?
+        set_k8s_value(home, "kept", "")?
+    } else if j.kind == "remove" {
+        remove_gone(home)?
+    } else if j.kind == "reset-island" {
+        let w = island(home, j.island)?
+        let ns = island_cluster(home, project(home, w.project)?, w)?
+        cluster.reset_namespace(dir, ns)?
+    }
+}
+
+/// `pulo daemon k8s-job ID`
+pub fn k8s_job(home: str, lib: str, id: i64) -> u8
+    needs { cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    let why = ""
+    try {
+        let .Some(j) = last_job(at)? else { return 0 }
+        // Only the process the daemon wrote down does it.
+        if j.id != id || j.status != "running" || j.pid != Sys.getpid().to_i64() { return 0 }
+        do_job(at, lib, j)?
+    } catch {
+        Oops { message, .. } => { why = message.clone() }
+        cluster.Failed { why: w } => { why = w.clone() }
+    }
+    let status = if why == "" { "done" } else { "failed" }
+    let saved = try change(at, "UPDATE k8s_jobs SET status = ?, error = ? WHERE id = ? AND status = 'running'", [txt(status), txt(why), num(id)])
+    if why == "" && saved is .Ok(_) { return 0 }
+    std.sys.Stdio.eprintln("kubernetes: $why")
+    1
+}
+
+/// The Mac's ports that Kubernetes holds, from the file its host keeps them in: (port, "ns/service/n"
+/// or "api").
+fn k8s_ports(home: str) -> Vec<K8sSaved> needs { std.os.Libc, std.sys.Fs } {
+    if !cluster.running(k8s_dir(home)) { return [] }
+    let text = std.sys.Fs.read_text("${k8s_dir(home)}/ports.json") catch { _ => "" }
+    (std.json.decode<K8sSavedPorts>(text) catch { std.json.Bad { .. } => K8sSavedPorts { ports: [] } }).ports.clone()
+}
+
+/// The name of the island that has namespace `ns`, or "".
+fn island_of(home: str, ns: str) -> (i64, str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT w.id, w.name FROM k8s_islands k JOIN workspaces w ON w.id = k.workspace WHERE k.namespace = ?", [txt(ns)])?
+    (int_at(rows, 0, 0), text_at(rows, 0, 1))
+}
+
+/// What the cluster's disk says, with the islands named.
+fn disk_shown(home: str, d: cluster.DiskUse) -> client.K8sDisk needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let used: Vec<client.K8sUse> = []
+    for u in d.used_by { let (_, name) = island_of(home, u.ns)?; used.push(client.K8sUse { ns: u.ns.clone(), island: move name, mb: u.mb.to_i64() }) }
+    let paused: Vec<str> = []
+    for ns in d.paused { let (_, name) = island_of(home, ns)?; paused.push(if name == "" { ns.clone() } else { name }) }
+    client.K8sDisk { total_mb: d.total_mb.to_i64(), free_mb: d.free_mb.to_i64(), used_by: move used, paused: move paused }
+}
+
+fn full_percent(d: client.K8sDisk) -> i64 { if d.total_mb <= 0 { 0 } else { (d.total_mb - d.free_mb) * 100 / d.total_mb } }
+
+/// What a person should know about the disks, or "".
+fn k8s_warning(d: Option<client.K8sDisk>, mac_free_mb: i64, keep_mb: i64) -> str {
+    let out: Vec<str> = []
+    if mac_free_mb > 0 && mac_free_mb < keep_mb + K8S_WARN_MB {
+        out.push("The Mac's disk has ${memory_text(mac_free_mb)} free; Kubernetes stops below ${memory_text(keep_mb)}.")
+    }
+    if d is .Some(disk) {
+        let top = if disk.used_by.is_empty() { "" } else {
+            let u = disk.used_by[0].clone()
+            let who = if u.island == "" { u.ns.clone() } else { u.island.clone() }
+            " $who takes the most (${memory_text(u.mb)}); 'pulo k8s reset $who' empties it."
+        }
+        if !disk.paused.is_empty() {
+            out.push("The cluster's disk is nearly full, so ${std.text.join(disk.paused.clone(), ", ")}'s pods are paused; 'pulo k8s reset ${disk.paused[0]}' frees it.")
+        } else if full_percent(disk) >= 80 {
+            out.push("The cluster's disk is ${full_percent(disk)}% full.$top")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn last_progress(home: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let lines = last_lines("$home/k8s.progress", 1)
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+fn k8s_shown(home: str) -> client.K8s
+    needs { cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let dir = k8s_dir(home)
+    let job = running_job(home)?
+    let out = client.K8s {
+        state: if exists(dir) { "stopped" } else { "off" }, note: "", error: "", job: "", kept: k8s_value(home, "kept")? == "yes"
+        memory_mb: K8S_MB, api_port: 0, ports: [], islands: [], disk: .None, warning: "", limits: cluster.LIMITS
+    }
+    for w in islands(home)? {
+        if island_namespace(home, w.id)? is .Some(ns) { out.islands.push(client.K8sIsland { workspace: w.id, island: w.name.clone(), ns: ns.clone() }) }
+    }
+    if cluster.running(dir) {
+        let status = try cluster.status(dir)
+        if status is .Ok(s) {
+            out.state = s.state.clone()
+            out.note = s.note.clone()
+            out.api_port = s.api_port.to_i64()
+            for p in s.ports {
+                let (ws, name) = island_of(home, p.ns)?
+                out.ports.push(client.K8sPort { port: p.host.to_i64(), ns: p.ns.clone(), service: p.service.clone(), service_port: p.port.to_i64(), workspace: ws, island: move name })
+            }
+            if s.state == "running" && (try cluster.disk(dir, false)) is .Ok(d) { out.disk = .Some(disk_shown(home, d)?) }
+        } else { out.state = "starting" }
+    }
+    if job is .Some(j) {
+        out.job = j.kind.clone()
+        if j.kind == "start" || j.kind == "reset" {
+            out.state = "starting"
+            if out.note == "" { out.note = last_progress(home) }
+        } else if j.kind == "stop" || j.kind == "rm" { out.state = "stopping" }
+    } else if last_job(home)? is .Some(j) && j.status == "failed" { out.error = j.error.clone() }
+    out.warning = k8s_warning(out.disk.clone(), free_bytes(home) / MIB, settings(home)?.keep_free_mb)
+    move out
+}
+
+/// Refused like an island that doesn't fit: before anything is started.
+fn require_k8s_room(home: str) needs { boxes.Sys, engine.Posix, ci.CiPosix, Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    if k8s_holds_room(home)? { return }
+    require_room(home, 0, 0, "Kubernetes", K8S_MB)?
+    require_disk(home)?
+}
+
+fn running_cluster(home: str) needs { cluster.ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let dir = k8s_dir(home)
+    if cluster.running(dir) && (try cluster.status(dir)) is .Ok(s) && s.state == "running" { return }
+    fail oops(409, "workspace_busy", "Kubernetes isn't running yet.", "Start it with 'pulo k8s start'; then try again.")
+}
+
+/// What `kubectl` wrote, with the limits said where one refused it.
+fn ran_shown(r: cluster.Ran) -> client.K8sText {
+    let text = r.text.clone()
+    if text.contains("exceeded quota") { text.push("\n${cluster.LIMITS}\n") }
+    client.K8sText { code: r.code.to_i64(), output: move text }
+}
+
+/// `looking` keeps a page or an agent that lists pods over and over from holding the cluster up.
+fn k8s_run(home: str, command: Vec<str>, input: str, looking: bool) -> http.Response
+    needs { cluster.ClPosix, std.os.Libc, std.sys.Clock } fails { Oops } {
+    let ran = cluster.collect(k8s_dir(home), command, input, looking) catch { cluster.Failed { why } => { fail k8s_said(cluster.Failed { why: why.clone() }) } }
+    http.Response.json(200, ran_shown(ran))
+}
+
+/// The value of `pod=` in a query.
+fn wanted_pod(query: str) -> str fails { Oops } {
+    for part in query.split("&") {
+        if part.starts_with("pod=") && part.len() > 4 { let name = part[4..part.len()].clone(); return name.replace("%2F", "/") }
+    }
+    fail oops(422, "invalid_request", "Say which pod, as in ?pod=web-1.", "'pulo k8s pods' lists them.")
+}
+
+/// The `/v1/k8s` and `/v1/workspaces/{id}/k8s` routes.
+fn k8s_api(home: str, lib: str, req: http.Request) -> http.Response
+    needs { cluster.ClPosix, ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let dir = k8s_dir(home)
+    let asked = std.text.from_utf8_slice(req.query()) ?? ""
+    match req.route_id {
+        41 => { return http.Response.json(200, k8s_shown(home)?) }
+        42 => {
+            let kept = body<K8sStartBody>(req, "{\"kept\": false}")?.kept
+            let lock = lock_room(home)?
+            defer lock.release()
+            let up = cluster.running(dir) && (try cluster.status(dir)) is .Ok(s) && s.state == "running"
+            if !up {
+                require_k8s_room(home)?
+                start_job(home, lib, "start", 0)?
+            }
+            if kept { set_k8s_value(home, "kept", "yes")? }
+            return http.Response.json(202, k8s_shown(home)?)
+        }
+        43 => {
+            set_k8s_value(home, "kept", "")?
+            // A start under way is given up: what is still downloading has no VM to ask.
+            if running_job(home)? is .Some(j) && (j.kind == "start" || j.kind == "reset") {
+                kill_group(j.pid, j.started)
+                let _ = change(home, "UPDATE k8s_jobs SET status = 'done' WHERE id = ?", [num(j.id)])?
+            }
+            if cluster.running(dir) { start_job(home, lib, "stop", 0)? }
+            return http.Response.json(202, k8s_shown(home)?)
+        }
+        44 => { start_job(home, lib, "reset", 0)?; return http.Response.json(202, k8s_shown(home)?) }
+        45 => {
+            if running_job(home)? is .Some(j) && j.kind != "rm" { kill_group(j.pid, j.started) }
+            start_job(home, lib, "rm", 0)?
+            return http.Response.json(202, k8s_shown(home)?)
+        }
+        46 => {
+            running_cluster(home)?
+            let text = cluster.admin_kubeconfig(dir) catch { cluster.Failed { why } => { fail k8s_said(cluster.Failed { why: why.clone() }) } }
+            return http.Response.json(200, client.K8sConfig { kubeconfig: move text })
+        }
+        47 => { running_cluster(home)?; return k8s_run(home, cluster.pods_command(""), "", true)? }
+        48 => { running_cluster(home)?; return k8s_run(home, cluster.logs_command(wanted_pod(asked)?, ""), "", false)? }
+        49 => {
+            running_cluster(home)?
+            let manifests = body<K8sApplyBody>(req, "{\"manifests\": \"apiVersion: v1 ...\"}")?.manifests
+            let command = cluster.apply_command(dir, "") catch { cluster.Failed { why } => { fail k8s_said(cluster.Failed { why: why.clone() }) } }
+            return k8s_run(home, command, manifests, false)?
+        }
+        55 => {
+            let kept = body<K8sStartBody>(req, "{\"kept\": true}")?.kept
+            set_k8s_value(home, "kept", if kept { "yes" } else { "" })?
+            return http.Response.json(200, k8s_shown(home)?)
+        }
+        _ => {}
+    }
+    let w = island(home, number(req, 0))?
+    let p = project(home, w.project)?
+    running_cluster(home)?
+    if req.route_id == 54 {
+        start_job(home, lib, "reset-island", w.id)?
+        return http.Response.json(202, k8s_shown(home)?)
+    }
+    if req.route_id == 51 {
+        // Only read, so that looking doesn't hold the cluster up; the namespace is there after its first use.
+        let known = query(home, "SELECT namespace FROM k8s_islands WHERE workspace = ?", [num(w.id)])?
+        if known.len() > 0 { return k8s_run(home, cluster.pods_command(text_at(known, 0, 0)), "", true)? }
+    }
+    let ns = island_cluster(home, p, w)?
+    match req.route_id {
+        50 => { return http.Response.json(200, client.K8sNamespace { ns: ns.clone(), kubeconfig: "$dir/kubeconfigs/$ns" }) }
+        51 => { return k8s_run(home, cluster.pods_command(ns), "", true)? }
+        52 => { return k8s_run(home, cluster.logs_command(wanted_pod(asked)?, ns), "", false)? }
+        _ => {
+            let manifests = body<K8sApplyBody>(req, "{\"manifests\": \"apiVersion: v1 ...\"}")?.manifests
+            let command = cluster.apply_command(dir, ns) catch { cluster.Failed { why } => { fail k8s_said(cluster.Failed { why: why.clone() }) } }
+            return k8s_run(home, command, manifests, false)?
+        }
+    }
+}
+
+/// Once a second: stops the cluster when nothing has used it for as long as islands are given, or
+/// when the Mac's disk is nearly full; removes what islands left; and says when a disk fills.
+fn check_k8s(home: str, lib: str, fixed: Option<i64>, mut watch: K8sWatch)
+    needs { cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    if std.perf.now_ns() - watch.looked < 1_000_000_000 { return }
+    watch.looked = std.perf.now_ns()
+    let dir = k8s_dir(home)
+    if !cluster.running(dir) || running_job(home)? is .Some(_) { return }
+    let .Ok(s) = try cluster.status(dir) else { return }
+    if s.state != "running" { return }
+    let kept = k8s_value(home, "kept")? == "yes"
+    let limits = settings(home)?
+    let grace = match fixed { .Some(ms) => ms, .None => limits.idle_minutes * 60_000 }
+    if !kept && s.connections == 0 && grace > 0 && s.idle_ms.to_i64() >= grace {
+        std.sys.Stdio.eprintln("kubernetes: nothing has used it for a while; stopping")
+        start_job(home, lib, "stop", 0)?
+        return
+    }
+    // Not over and over, should removing fail.
+    if !gone_namespaces(home)?.is_empty() && std.perf.now_ns() - watch.removing >= 30_000_000_000 {
+        watch.removing = std.perf.now_ns()
+        start_job(home, lib, "remove", 0)?
+        return
+    }
+    if std.perf.now_ns() - watch.disk_looked < 10_000_000_000 { return }
+    watch.disk_looked = std.perf.now_ns()
+    let free = free_bytes(home) / MIB
+    if free > 0 && free < limits.keep_free_mb {
+        std.sys.Stdio.eprintln("kubernetes: the Mac's disk has ${memory_text(free)} free, less than the ${memory_text(limits.keep_free_mb)} Pulo keeps; stopping it")
+        set_k8s_value(home, "kept", "")?
+        start_job(home, lib, "stop", 0)?
+        return
+    }
+    let disk: Option<client.K8sDisk> = .None
+    if (try cluster.disk(dir, false)) is .Ok(d) { disk = .Some(disk_shown(home, d)?) }
+    let warning = k8s_warning(disk, free, limits.keep_free_mb)
+    // The numbers move; say it again only when what it is about does.
+    let about = warning.split("(")[0].clone()
+    if warning != "" && about != watch.said { std.sys.Stdio.eprintln("kubernetes: $warning") }
+    watch.said = move about
+}
+
+test "what a person is told about the disks" {
+    let none: Option<client.K8sDisk> = .None
+    assert k8s_warning(none, 100_000, 10_240) == ""
+    assert k8s_warning(none, 12_000, 10_240).starts_with("The Mac's disk has")
+    let full = client.K8sDisk { total_mb: 1000, free_mb: 100, used_by: [client.K8sUse { ns: "a-x", island: "x", mb: 700 }], paused: [] }
+    assert full_percent(full) == 90 && k8s_warning(.Some(full.clone()), 100_000, 10_240).contains("x takes the most (700 MB)")
+    full.paused = ["x"]
+    assert k8s_warning(.Some(move full), 100_000, 10_240).contains("x's pods are paused")
+}

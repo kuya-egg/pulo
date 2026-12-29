@@ -1274,6 +1274,10 @@ PATH="{bin_}:{mac}/nodot/node_modules/.bin:relative" exec /bin/sh -c "$1"
     until("it says something", lambda: "==> Fetching yarn" in p.ok("GET", f"/v1/tools/install/{slow['id']}")["lines"])
     p.refused("workspace_busy", "POST", "/v1/tools/install", {"tool": "go", "project": "shop"})
     assert p.ok("POST", f"/v1/tools/install/{slow['id']}/stop")["status"] == "stopped"
+    cluster = p.ok("GET", "/v1/k8s")
+    assert (cluster["state"], cluster["job"]) == ("off", ""), "tools and Kubernetes are apart"
+    assert [p.ok("PUT", "/v1/k8s", {"kept": k})["kept"] for k in (True, False)] == [True, False]
+    assert p.ok("GET", "/v1/k8s")["state"] == "off", "keeping it on doesn't start it"
     until("its programs are gone", lambda: f"{bin_}/brew" not in sh("/bin/ps", "-axo", "command="))
     assert read_text(f"{mac}/asked") == "install pnpm\ninstall node\ninstall yarn\n"
     assert not os.path.exists(f"{mac}/owned"), "nothing of a project was run"

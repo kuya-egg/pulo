@@ -13,16 +13,186 @@ kubectl -n kube-system rollout status deployment/local-path-provisioner --timeou
 until kubectl get serviceaccount default >/dev/null 2>&1; do sleep 0.5; done
 # After a restart the database still says everything runs; only an answer from the DNS service shows it does.
 until wget -q -T 2 -O /dev/null http://10.43.0.10:9153/metrics 2>/dev/null; do sleep 0.5; done
+
+# The rules that keep islands apart, on every namespace labelled `pulo.dev/island`. An island's user
+# (any account of its namespace) can't write what fences it in, or point at another island's pods with
+# endpoints of its own, which the API server would call from the node. No pod may make raw sockets: with
+# them it could pose as another island's pod on the network they share.
+kubectl apply -f - >/dev/null <<'END'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: pulo-fence}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [networking.k8s.io], apiVersions: ["*"], operations: ["*"], resources: [networkpolicies]}
+    - {apiGroups: [""], apiVersions: ["*"], operations: ["*"], resources: [resourcequotas, limitranges, endpoints]}
+    - {apiGroups: [discovery.k8s.io], apiVersions: ["*"], operations: ["*"], resources: [endpointslices]}
+  validations:
+  - expression: "!request.userInfo.username.startsWith('system:serviceaccount:' + request.namespace + ':')"
+    message: "Pulo keeps islands apart: an island can't change network policies, quotas, limits or endpoints"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: pulo-pods}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, pods/ephemeralcontainers]}
+  validations:
+  - expression: "!has(object.spec.priorityClassName) || object.spec.priorityClassName == ''"
+    message: "Pulo keeps islands apart: an island's pods can't have a priority class"
+  - expression: "object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL'))"
+    message: "Pulo keeps islands apart: containers must drop NET_RAW"
+  - expression: "!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL'))"
+    message: "Pulo keeps islands apart: containers must drop NET_RAW"
+  - expression: "!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL'))"
+    message: "Pulo keeps islands apart: containers must drop NET_RAW"
+END
+for name in pulo-fence pulo-pods; do
+    kubectl apply -f - >/dev/null <<END
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: $name}
+spec:
+  policyName: $name
+  validationActions: [Deny]
+  matchResources: {namespaceSelector: {matchLabels: {pulo.dev/island: "true"}}}
+END
+done
+kubectl apply -f - >/dev/null <<'END'
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata: {name: pulo-no-raw-sockets}
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}
+    - {apiGroups: [""], apiVersions: [v1], operations: [UPDATE], resources: [pods/ephemeralcontainers]}
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: |
+          (has(object.spec.containers) ? object.spec.containers : []).filter(c, !has(c.securityContext)).map(c, JSONPatch{op: "add", path: '/spec/containers/' + string(object.spec.containers.indexOf(c)) + '/securityContext', value: {'capabilities': {'drop': ['NET_RAW']}}}) +
+          (has(object.spec.containers) ? object.spec.containers : []).filter(c, has(c.securityContext) && !has(c.securityContext.capabilities)).map(c, JSONPatch{op: "add", path: '/spec/containers/' + string(object.spec.containers.indexOf(c)) + '/securityContext/capabilities', value: {'drop': ['NET_RAW']}}) +
+          (has(object.spec.containers) ? object.spec.containers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && !has(c.securityContext.capabilities.drop)).map(c, JSONPatch{op: "add", path: '/spec/containers/' + string(object.spec.containers.indexOf(c)) + '/securityContext/capabilities/drop', value: ['NET_RAW']}) +
+          (has(object.spec.containers) ? object.spec.containers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && !c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL')).map(c, JSONPatch{op: "add", path: '/spec/containers/' + string(object.spec.containers.indexOf(c)) + '/securityContext/capabilities/drop/-', value: 'NET_RAW'})
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: |
+          (has(object.spec.initContainers) ? object.spec.initContainers : []).filter(c, !has(c.securityContext)).map(c, JSONPatch{op: "add", path: '/spec/initContainers/' + string(object.spec.initContainers.indexOf(c)) + '/securityContext', value: {'capabilities': {'drop': ['NET_RAW']}}}) +
+          (has(object.spec.initContainers) ? object.spec.initContainers : []).filter(c, has(c.securityContext) && !has(c.securityContext.capabilities)).map(c, JSONPatch{op: "add", path: '/spec/initContainers/' + string(object.spec.initContainers.indexOf(c)) + '/securityContext/capabilities', value: {'drop': ['NET_RAW']}}) +
+          (has(object.spec.initContainers) ? object.spec.initContainers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && !has(c.securityContext.capabilities.drop)).map(c, JSONPatch{op: "add", path: '/spec/initContainers/' + string(object.spec.initContainers.indexOf(c)) + '/securityContext/capabilities/drop', value: ['NET_RAW']}) +
+          (has(object.spec.initContainers) ? object.spec.initContainers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && !c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL')).map(c, JSONPatch{op: "add", path: '/spec/initContainers/' + string(object.spec.initContainers.indexOf(c)) + '/securityContext/capabilities/drop/-', value: 'NET_RAW'})
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: |
+          (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []).filter(c, !has(c.securityContext)).map(c, JSONPatch{op: "add", path: '/spec/ephemeralContainers/' + string(object.spec.ephemeralContainers.indexOf(c)) + '/securityContext', value: {'capabilities': {'drop': ['NET_RAW']}}}) +
+          (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []).filter(c, has(c.securityContext) && !has(c.securityContext.capabilities)).map(c, JSONPatch{op: "add", path: '/spec/ephemeralContainers/' + string(object.spec.ephemeralContainers.indexOf(c)) + '/securityContext/capabilities', value: {'drop': ['NET_RAW']}}) +
+          (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && !has(c.securityContext.capabilities.drop)).map(c, JSONPatch{op: "add", path: '/spec/ephemeralContainers/' + string(object.spec.ephemeralContainers.indexOf(c)) + '/securityContext/capabilities/drop', value: ['NET_RAW']}) +
+          (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []).filter(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && !c.securityContext.capabilities.drop.exists(d, d == 'NET_RAW' || d == 'ALL')).map(c, JSONPatch{op: "add", path: '/spec/ephemeralContainers/' + string(object.spec.ephemeralContainers.indexOf(c)) + '/securityContext/capabilities/drop/-', value: 'NET_RAW'})
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata: {name: pulo-no-raw-sockets}
+spec:
+  policyName: pulo-no-raw-sockets
+  matchResources: {namespaceSelector: {matchLabels: {pulo.dev/island: "true"}}}
+END
+
+# Kubernetes takes a network policy whether or not anything enforces it (a kernel that lacks what
+# kube-router uses drops all its rules), so try one: a pod reaches another namespace, then must not.
+# A `kube-` name can't be an island's.
+echo "Checking that islands are kept apart"
+refuse() { echo "Pulo can't keep islands apart here, so it won't run Kubernetes: $1"; exit 1; }
+image=$(kubectl -n kube-system get configmap local-path-config -o 'jsonpath={.data.helperPod\.yaml}' | awk '$1 == "image:" { gsub(/"/, "", $2); print $2; exit }')
+drop_probe() {
+    for n in a b; do kubectl -n kube-pulo-probe-$n delete pod --all --force --grace-period=0 >/dev/null 2>&1 || true; done
+    kubectl delete namespace kube-pulo-probe-a kube-pulo-probe-b --ignore-not-found --wait=$1 >/dev/null
+}
+drop_probe true
+for n in a b; do
+    kubectl create namespace kube-pulo-probe-$n >/dev/null
+    until kubectl -n kube-pulo-probe-$n get serviceaccount default >/dev/null 2>&1; do sleep 0.1; done
+done
+kubectl -n kube-pulo-probe-b run server --image="$image" --command -- sh -c 'exec httpd -f -p 8080' >/dev/null
+kubectl -n kube-pulo-probe-a run client --image="$image" --command -- sleep 3600 >/dev/null
+kubectl -n kube-pulo-probe-b wait --for=condition=Ready pod/server --timeout=300s >/dev/null
+kubectl -n kube-pulo-probe-a wait --for=condition=Ready pod/client --timeout=300s >/dev/null
+ip=$(kubectl -n kube-pulo-probe-b get pod server -o 'jsonpath={.status.podIP}')
+# `open` or `shut`, and nothing when the question couldn't be asked.
+reach() { kubectl -n kube-pulo-probe-a exec client -- sh -c "nc -w 1 $ip 8080 </dev/null && echo open || echo shut" 2>/dev/null || true; }
+waits=0
+until [ "$(reach)" = open ]; do
+    waits=$((waits + 1)); [ "$waits" -lt 100 ] || refuse "two pods can't reach each other to try it"
+    sleep 0.2
+done
+printf 'apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata: {name: pulo}\nspec: {podSelector: {}, policyTypes: [Ingress]}\n' |
+    kubectl -n kube-pulo-probe-b apply -f - >/dev/null
+waits=0
+until [ "$(reach)" = shut ]; do
+    waits=$((waits + 1)); [ "$waits" -lt 60 ] || refuse "network policies are not enforced (an old or wrong kernel?)"
+    sleep 0.5
+done
+drop_probe false
+echo "Removing what was removed meanwhile"
+while read -r ns; do [ -z "$ns" ] || pulo-disk remove "$ns" false; done
+sync
 "#
 
 /// Makes the namespace `$1` if it isn't there, with a user who may do anything in it and nothing
 /// outside, and prints its certificate authority and token. `baseline` pod security forbids the
-/// privileged pods, host folders and host networking that would lead out of the namespace.
+/// privileged pods, host folders and host networking that would lead out of the namespace. Pods hear
+/// only their own namespace and the node, which is where Pulo's ports come in; a quota keeps one
+/// island from filling the node. The user is made last, once the rules around it are.
 const NAMESPACE: str = r#"
 ns=$1
+# One that was just removed may still be on its way out.
+if [ "$(kubectl get namespace "$ns" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Terminating ]; then
+    kubectl wait --for=delete "namespace/$ns" --timeout=180s >/dev/null
+fi
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl label --overwrite namespace "$ns" pod-security.kubernetes.io/enforce=baseline >/dev/null
+kubectl label --overwrite namespace "$ns" pod-security.kubernetes.io/enforce=baseline pulo.dev/island=true >/dev/null
 kubectl apply -n "$ns" -f - >/dev/null <<END
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: pulo}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {}}]}]
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: pulo}
+spec:
+  hard:
+    pods: "20"
+    requests.cpu: "1"
+    requests.memory: 512Mi
+    limits.memory: 1Gi
+    requests.ephemeral-storage: 4Gi
+    limits.ephemeral-storage: 8Gi
+    requests.storage: 10Gi
+    persistentvolumeclaims: "10"
+    services: "30"
+    services.nodeports: "10"
+    count/configmaps: "100"
+    count/secrets: "100"
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: pulo}
+spec:
+  limits:
+  - type: Container
+    defaultRequest: {cpu: 50m, memory: 64Mi, ephemeral-storage: 64Mi}
+    default: {memory: 256Mi, ephemeral-storage: 512Mi}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: pulo}
@@ -47,15 +217,32 @@ for i in $(seq 1 100); do
     sleep 0.1
 done
 [ -n "$token" ]
-echo "$ca $(echo "$token" | base64 -d)"
+# The rules above take a moment to hold; nothing is handed out before they do.
+as="--as=system:serviceaccount:$ns:pulo"
+for i in $(seq 1 300); do
+    fence=$(printf 'apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata: {name: probe}\nspec: {podSelector: {}}\n' |
+        kubectl $as -n "$ns" create --dry-run=server -f - 2>&1) || true
+    pod=$(kubectl $as -n "$ns" run probe --image=probe --dry-run=server -o 'jsonpath={.spec.containers[0].securityContext.capabilities.drop}' 2>&1) || true
+    case "$fence" in *"Pulo keeps islands apart"*)
+        case "$pod" in *NET_RAW*|*"exceeded quota"*) echo "$ca $(echo "$token" | base64 -d)"; exit 0;; esac
+    esac
+    sleep 0.1
+done
+echo "the rules that keep islands apart don't hold yet: $fence $pod" >&2
+exit 1
 "#
 
 /// The pods of the namespace `$1`, or of all of them, and why some can't run here.
 const PODS: str = r#"
+limits=$2
 if [ -n "$1" ]; then set -- -n "$1"; else set -- -A; fi
 kubectl get pods "$@" -o wide
 if kubectl get events "$@" 2>/dev/null | grep -q 'no match for platform'; then
     echo "Some images are made only for x86-64 computers. They don't run in Kubernetes here; use an image made for arm64."
+fi
+if { kubectl get events "$@"; kubectl get pods "$@" -o 'jsonpath={..lastState.terminated.reason} {..state.terminated.reason}'; } 2>/dev/null |
+    grep -qE 'exceeded quota|OOMKilled'; then
+    echo "$limits"
 fi
 "#
 

@@ -69,6 +69,11 @@ enum Action {
     CiLogs { run: i64, job: str }
     CiStop { run: i64 }
     CiSetup { clear: bool, mac: bool, yes: bool, license: bool }
+    /// `what` is the pod of `logs` and the file of `apply`.
+    K8s { verb: str, what: str, island: str, yes: bool }
+    /// The cluster's host process, and the daemon's worker for it.
+    K8sHost { dir: str }
+    K8sJob { id: i64 }
     Work { op: i64 }
     Ci { run: i64 }
     Warm { project: i64 }
@@ -91,6 +96,7 @@ fn parse_island(a: [str]) -> Option<IslandCommand> {
     let verb = a[0].clone()
     if verb == "ci" { return .Some(parse_ci(a[1..a.len()])) }
     if verb == "tools" || verb == "doctor" { return .Some(parse_tools(a)) }
+    if verb == "k8s" { return .Some(parse_k8s(a[1..a.len()])) }
     let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
@@ -183,6 +189,11 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
                 .Work { op: op }
             } else if one && first == "mac-agent" {
                 .MacAgent
+            } else if words.len() == 2 && first == "k8s" {
+                .K8sHost { dir: words[1].clone() }
+            } else if words.len() == 2 && first == "k8s-job" {
+                let id = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon k8s-job ID") } }
+                .K8sJob { id: id }
             } else if words.len() == 2 && first == "ci" {
                 let run = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon ci RUN") } }
                 .Ci { run: run }
@@ -700,7 +711,7 @@ fn lib_folder() -> str needs { boxes.Sys, std.sys.Env, std.sys.Fs } fails { clie
 }
 
 fn perform(action: Action, json: bool) -> u8
-    needs { daemon.Sys, ci.CiPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
+    needs { daemon.Sys, ci.CiPosix, cluster.ClPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio }
     fails { client.Trouble, std.sys.IoError } {
     let began = std.perf.now_ns()
     match action {
@@ -726,6 +737,9 @@ fn perform(action: Action, json: bool) -> u8
         .Doctor { fix } => { return doctor(open_project(client.pulo_home()?)?, client.pulo_home()?, fix, json)? }
         .ToolsWork { verb, id } => { return daemon.tools_work(client.pulo_home()?, verb, id) }
         .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
+        .K8sHost { dir } => { return cluster.serve(dir) }
+        .K8sJob { id } => { return daemon.k8s_job(client.pulo_home()?, lib_folder()?, id) }
+        .K8s { verb, what, island, yes } => { return k8s_command(client.pulo_home()?, verb, what, island, yes, json)? }
         .Ci { run } => { return daemon.ci_work(client.pulo_home()?, lib_folder()?, run, "") }
         .Daemon { what } => daemon_command(client.pulo_home()?, what, json)?
         .Ports => {
@@ -882,7 +896,7 @@ fn at_risk(s: Session, id: i64) -> str needs { std.os.Libc } {
 
 /// Runs an island command and returns the exit code.
 fn run_island(command: IslandCommand) -> u8
-    needs { daemon.Sys, ci.CiPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    needs { daemon.Sys, ci.CiPosix, cluster.ClPosix, vz.Vz, outbound.Posix, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
     let json = command.json
     perform(command.action, json) catch {
         client.Trouble { code, why, body } => {

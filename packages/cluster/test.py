@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The cluster end to end, with a real VM: packages/cluster/test.py [--cold]
+"""The cluster end to end, with a real VM: packages/cluster/test.py [--cold] [--fence]
 
 Builds apps/node's initramfs and cluster_tool, then starts a cluster in a folder of its own, deploys
 sample.yaml with an island's credentials, and checks what the data and the credentials survive and
@@ -7,8 +7,9 @@ what the pods can't reach. Ends by removing the cluster and checking that nothin
 
 Needs the CI kernel (spike/ci-linux/kernel.sh), tools/empty-disk.sh and kubectl. --cold downloads K3s
 into an empty cache instead of using ~/.cache/pulo. One VM of 2 GB; listens on ports 43100-43140.
-Takes a few minutes, and two more with --cold."""
-import json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+Takes a few minutes, and two more with --cold. PULO_TEST_PORT moves the range.
+--fence runs only what keeps islands apart."""
+import json, os, pathlib, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -16,7 +17,8 @@ ROOT = HERE.parent.parent
 CACHE = pathlib.Path(os.environ.get("PULO_CACHE") or pathlib.Path.home() / ".cache/pulo")
 KERNEL = CACHE / "ci-linux/kernel/Image"
 EMPTY = CACHE / "empty.ext4"
-FIRST_PORT, PORTS, TRAP_PORT = 43100, 30, 43139
+FIRST_PORT = int(os.environ.get("PULO_TEST_PORT") or 43100)
+PORTS, TRAP_PORT = 30, FIRST_PORT + 39
 failures = []
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -243,6 +245,145 @@ def isolation(cluster, demo):
     check("apply for an island can't reach another namespace", done.returncode != 0, done.stdout + done.stderr)
 
 
+def apart(cluster, demo):
+    """An attacker with one island's credentials, after what another island (`demo`) runs."""
+    print("-- islands are apart")
+    other = cluster.ok("kubeconfig", "other").strip()
+    admin = cluster.dir.parent / "admin"
+    admin.write_text(cluster.ok("kubeconfig"))
+
+    def ask(config, namespace, *args):
+        return kubectl(config, "get", *args, "-o", "jsonpath=" + namespace).stdout
+
+    db_ip = ask(demo, "{.items[0].status.podIP}", "pods", "-l", "app=db")
+    web_ip = ask(demo, "{.items[0].status.podIP}", "pods", "-l", "app=web")
+    db_address = ask(demo, "{.spec.clusterIP}", "service", "db")
+    web_address = ask(demo, "{.spec.clusterIP}", "service", "web")
+    node_port = ask(demo, "{.spec.ports[0].nodePort}", "service", "web")
+    # Its own pods, so that what is refused below is refused for who asks.
+    for config, name in ((other, "attacker"), (demo, "friend")):
+        kubectl(config, "run", name, "--image=postgres:17-alpine", "--restart=Never", "--", "sleep", "3600")
+        done = kubectl(config, "wait", "--for=condition=Ready", "pod/" + name, "--timeout=150s")
+        check(f"a pod {name}", done.returncode == 0, done.stderr)
+
+    def reaches(config, pod, command):
+        return kubectl(config, "exec", pod, "--", "sh", "-c", command + " >/dev/null 2>&1").returncode == 0
+
+    link_local = kubectl(demo, "exec", "deploy/db", "--", "sh", "-c", "awk '/^fe80.*eth0$/ { print $1 }' /proc/net/if_inet6").stdout.strip()
+    link_local = ":".join(link_local[i:i + 4] for i in range(0, len(link_local), 4))
+    ways = [
+        ("its service's name", "pg_isready -t 4 -h db.demo.svc.cluster.local"),
+        ("its service's address", f"pg_isready -t 4 -h {db_address}"),
+        ("its pod's address", f"pg_isready -t 4 -h {db_ip}"),
+        ("its web app by name", "wget -T 5 -qO- http://web.demo/"),
+        ("its web app's service address", f"wget -T 5 -qO- http://{web_address}/"),
+        ("its web app's pod address", f"wget -T 5 -qO- http://{web_ip}:8000/"),
+        *[(f"the node port at {a}", f"wget -T 5 -qO- http://{a}:{node_port}/") for a in ("10.0.2.1", "10.42.0.1", "10.42.0.0")],
+    ]
+    for name, command in ways:
+        check(f"another island can't reach {name}", not reaches(other, "attacker", command))
+        check(f"  the island itself can reach {name.removeprefix('its ')}", reaches(demo, "friend", command))
+    check("another island can't reach a pod over IPv6", link_local and not reaches(other, "attacker", f"pg_isready -t 4 -h {link_local}%eth0"), link_local)
+    check("names still resolve", reaches(other, "attacker", "nslookup db.demo.svc.cluster.local"))
+    check("Pulo's port still leads in", web(cluster) is not None, web(cluster))
+    caps = kubectl(other, "exec", "attacker", "--", "sh", "-c", "awk '/^CapEff/ { print $2 }' /proc/self/status").stdout.strip()
+    check("a pod has no raw sockets", caps and not int(caps, 16) >> 13 & 1, caps)
+
+    print("-- the fence can't be moved")
+    allow = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "open"},
+             "spec": {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{}]}}
+    everything = json.dumps(allow)
+    slice_ = {"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+              "metadata": {"name": "steal", "labels": {"kubernetes.io/service-name": "steal"}},
+              "ports": [{"port": 5432}], "endpoints": [{"addresses": [db_ip]}]}
+    endpoints = {"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "steal"},
+                 "subsets": [{"addresses": [{"ip": db_ip}], "ports": [{"port": 5432}]}]}
+    # A second account of the island's own, with all it can give it.
+    kubectl(other, "create", "serviceaccount", "helper")
+    kubectl(other, "create", "rolebinding", "helper", "--clusterrole=admin", "--serviceaccount=other:helper")
+    token = kubectl(other, "create", "token", "helper").stdout.strip()
+    helper = cluster.dir.parent / "helper"
+    helper.write_text(re.sub("token: .*", "token: " + token, pathlib.Path(other).read_text()))
+    check("the island can make accounts of its own", token and kubectl(helper, "get", "pods").returncode == 0)
+    for who, config in (("", other), ("another account of its own ", helper)):
+        for what, args, given in [
+            ("delete the policy", ["delete", "networkpolicy", "pulo"], None),
+            ("delete all policies", ["delete", "networkpolicy", "--all"], None),
+            ("change the policy", ["patch", "networkpolicy", "pulo", "--type=merge", "-p", '{"spec":{"ingress":[{}]}}'], None),
+            ("replace the policy", ["apply", "--server-side", "--force-conflicts", "-f", "-"],
+             json.dumps(dict(allow, metadata={"name": "pulo"}))),
+            ("add a policy that opens it", ["create", "-f", "-"], everything),
+            ("delete the quota", ["delete", "resourcequota", "pulo"], None),
+            ("change the quota", ["patch", "resourcequota", "pulo", "--type=merge", "-p", '{"spec":{"hard":{"pods":"999"}}}'], None),
+            ("delete the limits", ["delete", "limitrange", "pulo"], None),
+            ("point endpoints at another island", ["create", "-f", "-"], json.dumps(endpoints)),
+            ("point an endpoint slice at another island", ["create", "-f", "-"], json.dumps(slice_)),
+            ("reach into another island", ["get", "networkpolicy", "-n", "demo"], None),
+            ("take the island's label off", ["label", "namespace", "other", "pulo.dev/island-"], None),
+        ]:
+            done = kubectl(config, *args, input=given)
+            check(f"{who}can't {what}", done.returncode != 0 and ("orbidden" in done.stderr or "Pulo keeps" in done.stderr), done.stdout + done.stderr)
+    applied = cluster.dir.parent / "open.json"
+    applied.write_text(everything)
+    done = cluster("apply", applied, "other")
+    check("nor with pulo k8s apply", done.returncode != 0 and "Pulo keeps" in done.stderr, done.stdout + done.stderr)
+
+    def pod(name, **spec):
+        container = dict({"name": "c", "image": "busybox:1.37", "command": ["sleep", "60"]}, **spec.pop("container", {}))
+        return json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": dict(spec, containers=[container])})
+
+    for what, given, said in [
+        ("a pod that asks for raw sockets", pod("raw", container={"securityContext": {"capabilities": {"add": ["NET_RAW"]}}}), "PodSecurity"),
+        ("a pod that goes before the cluster's own", pod("first", priorityClassName="system-node-critical"), "Pulo keeps"),
+        ("a pod that wants the node's memory", pod("big", container={"resources": {"limits": {"memory": "1500Mi"}}}), "exceeded quota"),
+    ]:
+        done = kubectl(other, "create", "-f", "-", input=given)
+        check(f"no {what.removeprefix('a ')}", done.returncode != 0 and said in done.stderr, done.stdout + done.stderr)
+    own = {"securityContext": {"capabilities": {"add": ["CHOWN"]}}}
+    kubectl(other, "create", "-f", "-", input=pod("own", container=own))
+    drop = kubectl(other, "get", "pod", "own", "-o", "jsonpath={.spec.containers[0].securityContext.capabilities}").stdout
+    check("a pod keeps what else it asked for", "NET_RAW" in drop and "CHOWN" in drop, drop)
+    kubectl(other, "create", "deployment", "many", "--image=busybox:1.37", "--replicas=40", "--", "sleep", "600")
+    full = wait_for(60, lambda: "exceeded quota" in kubectl(other, "get", "events").stdout)
+    running = len(kubectl(other, "get", "pods", "-o", "name").stdout.split())
+    check("an island gets no more pods than its share", full and running <= 20, running)
+    check("and the other island's app is unharmed", web(cluster) == "one\n", web(cluster))
+    kubectl(other, "delete", "deployment", "many", "--wait=false")
+    kubectl(other, "delete", "pod", "own", "attacker", "--wait=false", "--grace-period=1")
+    kubectl(demo, "delete", "pod", "friend", "--wait=false", "--grace-period=1")
+
+
+def first_moment(cluster):
+    """A pod has its address a moment before the rules for it are written: nothing may get in then."""
+    print("-- a new pod, from its first moment")
+    mine, theirs = cluster.ok("kubeconfig", "demo").strip(), cluster.ok("kubeconfig", "other").strip()
+    image = "rancher/mirrored-library-busybox:1.38.0"
+    # The pods `apart` filled the island's share with take a while to go.
+    made = wait_for(120, lambda: kubectl(theirs, "run", "knock", "--image=" + image, "--restart=Never", "--", "sleep", "3600").returncode == 0)
+    check("room for a pod again", made)
+    done = kubectl(theirs, "wait", "--for=condition=Ready", "pod/knock", "--timeout=100s")
+    check("a pod to knock from", done.returncode == 0, done.stderr)
+    got, tried = 0, 0
+    for n in range(20):
+        # The node gives addresses in turn, so the next pod gets one of the next two.
+        last = cluster.ok("exec", "/bin/sh", "-c", "cat /var/lib/cni/networks/cbr0/last_reserved_ip.0").strip()
+        head, tail = last.rsplit(".", 1)
+        ips = [f"{head}.{int(tail) + i}" for i in (1, 2)]
+        knock = "".join(f"(nc -w 1 {ip} 8080 </dev/null >/dev/null 2>&1 && echo OPEN) & " for ip in ips)
+        script = f"end=$(($(date +%s)+6)); while [ $(date +%s) -lt $end ]; do {knock}usleep 20000; done; wait"
+        trying = subprocess.Popen(["kubectl", "--kubeconfig", theirs, "exec", "knock", "--", "sh", "-c", script],
+                                  stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        kubectl(mine, "run", f"new{n}", "--image=" + image, "--restart=Never", "--", "httpd", "-f", "-p", "8080")
+        got += "OPEN" in trying.communicate(timeout=60)[0]
+        address = kubectl(mine, "get", "pod", f"new{n}", "-o", "jsonpath={.status.podIP}").stdout
+        tried += address in ips
+        kubectl(mine, "delete", "pod", f"new{n}", "--force", "--grace-period=0")
+    check("another island never gets into a new pod, 20 times", got == 0, f"{got} got in")
+    check("  and it knocked where they were", tried >= 18, f"{tried} of 20")
+    kubectl(theirs, "delete", "pod", "knock", "--wait=false", "--grace-period=1")
+
+
 def network(cluster, demo):
     print("-- what a pod can reach")
     address, router = lan()
@@ -346,7 +487,7 @@ def main():
     disk_space()
     work = pathlib.Path(tempfile.mkdtemp(prefix="pk-", dir="/tmp")).resolve()
     cache = work / "cache" if "--cold" in sys.argv else CACHE
-    cluster = None
+    cluster, fence = None, "--fence" in sys.argv
     try:
         build(work)
         cluster = Cluster(work, cache)
@@ -356,14 +497,19 @@ def main():
         print(f"      first start {cold:.1f} s ({downloads} lines of download progress)")
         check("ready", cluster.status()["state"] == "running")
         disk_use(cluster)
-        measure(cluster, "at rest, empty", settle=90)
+        if not fence:
+            measure(cluster, "at rest, empty", settle=90)
         demo = deploy(cluster)
-        measure(cluster, "at rest with the web app and Postgres")
-        disk_use(cluster)
+        if not fence:
+            measure(cluster, "at rest with the web app and Postgres")
+            disk_use(cluster)
         isolation(cluster, demo)
-        network(cluster, demo)
-        persistence(cluster, demo)
-        reset_and_remove(cluster, demo)
+        apart(cluster, demo)
+        first_moment(cluster)
+        if not fence:
+            network(cluster, demo)
+            persistence(cluster, demo)
+            reset_and_remove(cluster, demo)
     except Exception as e:
         check("the test ran to its end", False, repr(e))
     finally:

@@ -44,7 +44,7 @@ It fixes three problems:
 - A Docker-compatible API or `docker` command
 - Freezing a running VM and resuming it later. Apple's framework offers this, but [others found](https://encore.dev/blog/firecracker-apple-silicon) it needs a permission Apple doesn't give outside developers. A stopped island boots again instead.
 - Mounting Mac folders into containers
-- amd64 images, private registries, GPUs and Kubernetes
+- amd64 images, private registries and GPUs (Kubernetes came after: see the README and [the API](api.md#kubernetes))
 - Updating or removing Node, Python or other runtimes, or installing a package manager
 - Deleting things Pulo didn't create
 - Launching the agents themselves

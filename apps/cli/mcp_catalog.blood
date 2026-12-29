@@ -12,6 +12,9 @@ const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer"
 const CONNECT_INPUT: str = r#"{"type":"object","properties":{"to":{"type":"string","minLength":1,"description":"The island whose app yours should use: `island`, or `project/island`. It may be any island on this Mac."},"app":{"type":"string","description":"Which of its apps. Leave out when it has one."},"name":{"type":"string","description":"The variable that gets the address, in capitals. Leave out for <APP>_URL, such as API_URL."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["to"],"additionalProperties":false}"#
 const DISCONNECT_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The link's variable, as listed by island_info."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
 
+const K8S_APPLY_INPUT: str = r#"{"type":"object","properties":{"manifests":{"type":"string","minLength":1,"description":"Kubernetes manifests as YAML, several separated by `---`."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["manifests"],"additionalProperties":false}"#
+const K8S_LOGS_INPUT: str = r#"{"type":"object","properties":{"pod":{"type":"string","minLength":1,"description":"A pod, or what has pods, such as deploy/web."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["pod"],"additionalProperties":false}"#
+
 const CI_RUN_INPUT: str = r#"{"type":"object","properties":{"job":{"type":"string","description":"One job of the workflows. Leave out for all."},"workflow":{"type":"string","description":"One file of .github/workflows, such as ci.yml. Leave out for all."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
 const CI_STATUS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"integer","minimum":1,"description":"The run's number. Leave out for your island's latest."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
 const CI_LOGS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"integer","minimum":1,"description":"The run's number. Leave out for your island's latest."},"job":{"type":"string","description":"One job. Leave out for all."},"lines":{"type":"integer","minimum":1,"maximum":500,"default":100,"description":"How many of the newest lines to return."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
@@ -27,6 +30,8 @@ const CI_LOGS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"inte
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CiRunArgs { job: str = "", workflow: str = "", island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CiStatusArgs { run: i64 = 0, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CiLogsArgs { run: i64 = 0, job: str = "", lines: u64 = 100, island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct K8sApplyArgs { manifests: str, island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct K8sLogsArgs { pod: str, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct StopArgs { id: u64, island: str = "" }
 
 /// What a tool may do, as clients are told.
@@ -116,6 +121,22 @@ fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp_tool(Offer {
             name: "tools_missing", title: "Missing programs", input: NO_INPUT, effect: .Reads
             description: "List the programs this project needs that this Mac lacks or has in too old a version, each with why and the command that would get it. Use it when a command isn't found or a version is refused. Don't install anything yourself: tell the person, who can run `pulo doctor --fix`."
+        })?,
+        mcp_tool(Offer {
+            name: "k8s_apply", title: "Apply to Kubernetes", input: K8S_APPLY_INPUT
+            description: "Apply Kubernetes manifests to your island's namespace in the small Kubernetes on this Mac, starting it if needed (the first start downloads it). Use it when the project is deployed with Kubernetes. Your island's apps get KUBECONFIG for this namespace at their next start. Pods get 256 MB each unless they ask for more; 1 GB and 20 pods in all. Images made only for x86-64 don't run."
+        })?,
+        mcp_tool(Offer {
+            name: "k8s_pods", title: "Pods", input: ISLAND_INPUT, effect: .Reads
+            description: "List the pods of your island's namespace and why some can't run."
+        })?,
+        mcp_tool(Offer {
+            name: "k8s_logs", title: "Pod logs", input: K8S_LOGS_INPUT, effect: .Reads
+            description: "Read the newest log lines of a pod of your island's namespace."
+        })?,
+        mcp_tool(Offer {
+            name: "k8s_reset", title: "Empty the namespace", input: ISLAND_INPUT, effect: .Destroys
+            description: "Delete everything in your island's Kubernetes namespace, with its data. Other islands and the cluster are not touched."
         })?,
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?

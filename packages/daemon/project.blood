@@ -121,6 +121,8 @@ fn own_env(home: str, p: Project, w: Ws, m: manifest.Manifest) -> Vec<str>
     let env = resolve(m.env, values(secrets, spec.services, apps(home, w.id)?))?
     env.push("PULO_WORKSPACE=${w.name}")
     env.push("PULO_HOME=$home")
+    // Only once the cluster has been used for this island.
+    if island_namespace(home, w.id)? is .Some(ns) { env.push("KUBECONFIG=${k8s_dir(home)}/kubeconfigs/$ns") }
     env
 }
 

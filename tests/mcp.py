@@ -20,7 +20,8 @@ from fake_daemon import Fake, Refused
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
 TOOLS = {"island_info", "island_list", "island_create", "island_start", "island_reset", "ports",
-         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop", "tools_missing"}
+         "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop", "tools_missing",
+         "k8s_apply", "k8s_pods", "k8s_logs", "k8s_reset"}
 
 homes = []
 processes = []
@@ -150,7 +151,7 @@ def case_catalog():
         tools = {t["name"]: t for t in mcp.ask("tools/list", {})["result"]["tools"]}
         assert set(tools) == TOOLS, set(tools)
         read_only = {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]}
-        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs", "tools_missing"}, read_only
+        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs", "tools_missing", "k8s_pods", "k8s_logs"}, read_only
         assert tools["island_reset"]["annotations"]["destructiveHint"] is True
         assert tools["island_create"]["annotations"]["destructiveHint"] is False
         # Without a project, ports still works and everything else says why.
@@ -392,6 +393,22 @@ def case_ci():
         assert shown["done"] is False and "ci_status with run 3" in text, text
         assert mcp.call("ci_stop", run=3)[1]["run"]["status"] == "stopped"
         mcp.close()
+
+
+def case_k8s():
+    home = new_home()
+    with Daemon(home) as daemon:
+        daemon.add("alpha", agents=0)
+        mcp = Mcp(home, daemon.root)
+        mcp.call("island_create", name="beta")
+        text, shown = mcp.call("k8s_apply", manifests="apiVersion: v1\n")
+        assert "created" in text and shown["island"] == "beta", shown
+        # Started for an agent: it stops again when unused.
+        assert daemon.k8s["state"] == "running" and not daemon.k8s["kept"], daemon.k8s
+        assert "web-1" in mcp.call("k8s_pods")[0]
+        assert "deploy/web: ready" in mcp.call("k8s_logs", pod="deploy/web")[0]
+        assert "empty" in mcp.call("k8s_reset")[0]
+        assert "isn't an island of this session" in mcp.refused("k8s_pods", island="alpha")[0]
 
 
 def case_stdin_closes_while_waiting():

@@ -167,7 +167,7 @@ fn prepare_home(home: str) -> str needs { Sys, boxes.Sys, engine.Posix, std.os.L
 
 /// `pulo daemon serve`: returns when asked to with SIGTERM or SIGINT, leaving everything running.
 pub fn serve(home: str, lib: str) -> u8
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
     let grace: Option<i64> = try std.num.parse_i64(std.sys.Env.var("PULO_GRACE_MS") ?? "")
     run(home, lib, grace) catch {
@@ -182,7 +182,7 @@ pub fn serve(home: str, lib: str) -> u8
 }
 
 fn run(home: str, lib: str, grace: Option<i64>)
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { Oops, http.RouteConflict, std.Malformed, std.os.Errno, std.sys.IoError } {
     let at = prepare_home(home)?
     // Two daemons must never both look after the same records; the lock goes when this one does.
@@ -208,6 +208,7 @@ fn run(home: str, lib: str, grace: Option<i64>)
     std.sys.Stdio.eprintln("ready")
     let agents: Vec<Agent> = []
     let idle_looked: u64 = 0
+    let k8s = K8sWatch {}
     let links_looked: u64 = 0
     let door = presence.borrow().raw_fd()
     let kept_at = at.clone()
@@ -231,6 +232,7 @@ fn run(home: str, lib: str, grace: Option<i64>)
                         idle_looked = std.perf.now_ns()
                         check_idle(at, lib, grace)?
                     }
+                    check_k8s(at, lib, grace, mut k8s)?
                 } catch {
                     Oops { message, .. } => std.sys.Stdio.eprintln("$message Trying again.")
                 }

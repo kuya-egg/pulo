@@ -301,7 +301,7 @@ fn le64(b: [u8], at: u64) -> u64 {
 
 /// Writes out an empty disk from what tools/pack-disk.py kept of it. The rest stays a hole, so 64 GB
 /// takes a few megabytes.
-fn lay_out_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
+pub fn lay_out_disk(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { Failed, std.sys.IoError, std.os.Errno } {
     let packed = std.sys.Fs.read(from)?
     let broken = "$from is damaged; install Pulo again"
     if packed.len() < 8 { fail failed(broken) }

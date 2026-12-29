@@ -1,0 +1,53 @@
+/// The `k8s_` tools: Kubernetes on this Mac, in the namespace of the agent's own island only.
+namespace pulo
+
+@derive(std.Json) struct K8sShownMcp { island: str, ns: str, code: i64, output: str }
+
+/// Starts it unless it runs, for as long as we have patience; then the call says to come back.
+fn k8s_ready(s: Server, socket: str) needs { std.os.Libc, std.sys.Clock } fails { client.Trouble } {
+    if k8s_get(socket)?.state == "running" { return }
+    let _ = client.call(socket, "POST", "/v1/k8s/start", std.json.encode(client.K8sStartOrder { kept: false }))?
+    k8s_wait(s, socket, "Kubernetes is still starting")?
+}
+
+/// Waits for the job under way to end and Kubernetes to run.
+fn k8s_wait(s: Server, socket: str, still: str) needs { std.os.Libc, std.sys.Clock } fails { client.Trouble } {
+    let until = std.perf.now_ns() + s.wait_ns
+    while true {
+        let k = k8s_get(socket)?
+        if k.job == "" {
+            if k.error != "" { fail client.trouble("Kubernetes: ${k.error}") }
+            if k.state == "running" { return }
+        }
+        if std.perf.now_ns() >= until { fail client.trouble("$still: ${client.clean(k.note, false)} It goes on; call again in a minute.") }
+        std.time.sleep(std.time.millis(K8S_POLL_MS))
+    }
+}
+
+/// What kubectl said, as the tool's answer; a failure is told as one.
+fn k8s_answer(w: client.Workspace, ns: str, body: str) -> mcp.Tool.Result fails { client.Trouble } {
+    let ran = client.decode<client.K8sText>(body)?
+    let shown = K8sShownMcp { island: w.name.clone(), ns: ns.clone(), code: ran.code, output: ran.output.clone() }
+    let out = answer<K8sShownMcp>(shown, client.clean(ran.output, true))?
+    if ran.code != 0 { out.status = .Error }
+    move out
+}
+
+fn k8s_tool(mut s: Server, socket: str, tool: str, island: str, what: str) -> mcp.Tool.Result
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
+    let w = target(mut s, socket, island)?
+    k8s_ready(s, socket)?
+    let base = "/v1/workspaces/${w.id}/k8s"
+    let ns = client.decode<client.K8sNamespace>(client.call(socket, "POST", base, "")?)?.ns.clone()
+    if tool == "k8s_apply" {
+        k8s_answer(w, ns, client.call(socket, "POST", "$base/apply", std.json.encode(client.K8sApplyOrder { manifests: what.clone() }))?)?
+    } else if tool == "k8s_pods" {
+        k8s_answer(w, ns, client.call(socket, "GET", "$base/pods", "")?)?
+    } else if tool == "k8s_logs" {
+        k8s_answer(w, ns, client.call(socket, "GET", "$base/logs?pod=${what.replace("/", "%2F")}", "")?)?
+    } else {
+        let _ = client.call(socket, "POST", "$base/reset", "")?
+        k8s_wait(s, socket, "The namespace is still being emptied")?
+        answer<K8sShownMcp>(K8sShownMcp { island: w.name.clone(), ns: ns.clone(), code: 0, output: "" }, "The namespace of ${client.clean(w.name, false)} is empty, with new credentials.")?
+    }
+}

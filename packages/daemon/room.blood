@@ -56,6 +56,7 @@ fn holders(home: str) -> Vec<Holder> needs { std.os.Libc, std.sys.Clock, std.sys
         out.push(Holder { island: 0, project: 0, name: "CI run $id", mb: run_mb(home, id)? })
     }
     if warm_maker(home)? is .Some(_) { out.push(Holder { island: 0, project: 0, name: "a CI warm disk", mb: CI_MB }) }
+    if k8s_holds_room(home)? { out.push(Holder { island: 0, project: 0, name: "Kubernetes ('pulo k8s stop')", mb: K8S_MB }) }
     out
 }
 

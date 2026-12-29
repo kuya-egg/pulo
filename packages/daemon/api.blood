@@ -26,7 +26,7 @@ layer DirsAt(at: str, library: str): Dirs {
     fn lib() -> str { library.clone() }
 }
 
-layer Api: http.App needs { ci.CiPosix, Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+layer Api: http.App needs { ci.CiPosix, cluster.ClPosix, Dirs, boxes.Sys, engine.Posix, Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/status", 0)?
         b.add(.Get, "/v1/ports", 1)?
@@ -69,6 +69,21 @@ layer Api: http.App needs { ci.CiPosix, Dirs, boxes.Sys, engine.Posix, Sys, std.
         b.add(.Post, "/v1/tools/install", 38)?
         b.add(.Get, "/v1/tools/install/{id}", 39)?
         b.add(.Post, "/v1/tools/install/{id}/stop", 40)?
+        b.add(.Get, "/v1/k8s", 41)?
+        b.add(.Post, "/v1/k8s/start", 42)?
+        b.add(.Post, "/v1/k8s/stop", 43)?
+        b.add(.Post, "/v1/k8s/reset", 44)?
+        b.add(.Delete, "/v1/k8s", 45)?
+        b.add(.Get, "/v1/k8s/kubeconfig", 46)?
+        b.add(.Get, "/v1/k8s/pods", 47)?
+        b.add(.Get, "/v1/k8s/logs", 48)?
+        b.add(.Post, "/v1/k8s/apply", 49)?
+        b.add(.Post, "/v1/workspaces/{id}/k8s", 50)?
+        b.add(.Get, "/v1/workspaces/{id}/k8s/pods", 51)?
+        b.add(.Get, "/v1/workspaces/{id}/k8s/logs", 52)?
+        b.add(.Post, "/v1/workspaces/{id}/k8s/apply", 53)?
+        b.add(.Post, "/v1/workspaces/{id}/k8s/reset", 54)?
+        b.add(.Put, "/v1/k8s", 55)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -115,8 +130,9 @@ fn free_bytes(home: str) -> i64 needs { std.sys.Process } { kilobytes("/bin/df",
 fn number(req: http.Request, at: u64) -> i64 { std.num.parse_i64(req.param(at) ?? "") ?? 0 }
 
 fn answer(home: str, lib: str, req: http.Request) -> http.Response
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Oops } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Oops } {
     if http.unmatched_response(req) is .Some(_) { fail oops(404, "not_found", "There is nothing at this address.", "See docs/api.md for what Pulo offers.") }
+    if req.route_id >= 41 && req.route_id <= 55 { return k8s_api(home, lib, req)? }
     match req.route_id {
         0 => { return http.Response.json(200, Status { version: VERSION, pid: Sys.getpid().to_i64() }) }
         1 => { return http.Response.json(200, PortList { ports: list_ports(home)? }) }
@@ -276,7 +292,7 @@ fn operation(home: str, lib: str, w: Ws, kind: str, arg: bool) -> http.Response
 /// Starts an operation that runs the island's VM, if there is room for it. Only then does a link's
 /// own restart give way: a refusal must not leave the apps half stopped.
 fn take_room(home: str, w: Ws, m: manifest.Manifest, kind: str, arg: bool, steps: Vec<Step>) -> i64
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
     let lock = lock_room(home)?
     defer lock.release()
     let mb = island_mb(home, w, m)
@@ -286,7 +302,7 @@ fn take_room(home: str, w: Ws, m: manifest.Manifest, kind: str, arg: bool, steps
 }
 
 fn start_island(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let p = project(home, w.project)?
     require_idle(home, w)?
     let m = load_manifest(p.root)?
@@ -320,7 +336,7 @@ fn start_island(home: str, lib: str, w: Ws, by_agent: bool) -> http.Response
 
 /// Restarts an app by itself. Services share one VM, so restarting one restarts them all, and the apps.
 fn restart_one(home: str, lib: str, w: Ws, name: str) -> http.Response
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     let p = project(home, w.project)?
     require_idle(home, w)?
     if w.state != "ready" { fail oops(409, "step_failed", "${w.name} isn't running.", "Start it first: 'pulo start ${w.name}'.") }
@@ -340,7 +356,7 @@ fn restart_one(home: str, lib: str, w: Ws, name: str) -> http.Response
 }
 
 fn create_island(home: str, lib: str, p: Project, b: CreateBody) -> http.Response
-    needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
     if !is_name(b.name) { fail oops(422, "invalid_name", "\"${b.name}\" can't be an island name.", "Use up to 31 lower-case letters, digits and dashes, starting with a letter.") }
     if (islands(home)?.any { w => w.project == p.id && w.name == b.name }) {
         fail oops(409, "name_taken", "${b.name} already exists.", "Pick another name, or remove it with 'pulo rm ${b.name}'.")

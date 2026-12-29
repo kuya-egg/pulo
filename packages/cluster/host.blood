@@ -1,7 +1,8 @@
 /// The program that holds the cluster's VM: one loop that waits for the VM, for what the cluster
 /// sends out (`outbound`), for connections to the ports on `127.0.0.1` and for requests on
 /// `host.sock`. A request is a `wire` order whose command is `status`, `stop`, `cut` (turn the power
-/// off now) or `exec` followed by a program to run in the VM; the answer comes in `wire` frames.
+/// off now) or `exec` followed by a program to run in the VM; `peek` is an `exec` that doesn't count
+/// as using the cluster. The answer comes in `wire` frames.
 ///
 /// When this process ends, however it ends, the VM goes with it and the disk stays.
 namespace cluster
@@ -24,6 +25,8 @@ const STOP_TALK: u8 = 3
 const SIDE_TALK: u8 = 4
 const EXEC: u8 = 5
 const TUNNEL: u8 = 6
+/// An `EXEC` that doesn't count as use.
+const PEEK: u8 = 7
 
 /// A port on the Mac that leads to `guest` on the node.
 /// `unseen` marks one that the watch hasn't named again since it began anew.
@@ -34,7 +37,7 @@ struct Pending { kind: u8, fd: i32, head: Vec<u8> }
 /// A connection whose frames we read ourselves.
 struct Talk { kind: u8, fd: i32, reader: wire.Reader, line: std.bytes.Bytes, done: bool = false }
 
-struct Pair { out: outbound.Flow, back: outbound.Flow }
+struct Pair { out: outbound.Flow, back: outbound.Flow, quiet: bool }
 
 /// Someone asking on `host.sock`, until the whole request is in.
 struct Client { fd: i32, said: std.bytes.Bytes }
@@ -72,8 +75,11 @@ struct Host {
     /// Who asked us to stop and waits to hear that we have.
     stop_client: i32 = -1
     done: bool = false
-    failed: bool = false
+    /// Why the cluster failed; "" while it hasn't.
+    failed: str = ""
     last_used: u64 = 0
+    /// Namespaces removed while we were off, which `READY` removes.
+    removed: Vec<str> = []
 }
 
 fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
@@ -120,7 +126,7 @@ fn connected(mut h: Host, p: Pending, fd: i32) needs { ClPosix, outbound.Posix, 
         if p.fd >= 0 { let _ = ClPosix.close(p.fd) }
         return
     }
-    if p.kind != EXEC && p.kind != TUNNEL {
+    if p.kind != EXEC && p.kind != PEEK && p.kind != TUNNEL {
         h.talks.push(Talk { kind: p.kind, fd: fd, reader: wire.Reader.new(), line: std.bytes.Bytes.new() })
         return
     }
@@ -132,6 +138,7 @@ fn connected(mut h: Host, p: Pending, fd: i32) needs { ClPosix, outbound.Posix, 
     h.pairs.push(Pair {
         out: outbound.Flow { from: p.fd, to: fd, buf: Vec.filled<u8>(BUFFER, 0) }
         back: outbound.Flow { from: fd, to: p.fd, buf: Vec.filled<u8>(BUFFER, 0) }
+        quiet: p.kind == PEEK
     })
 }
 
@@ -145,7 +152,7 @@ fn unanswered(mut h: Host, p: Pending, now: u64) needs { ClPosix, std.sys.Stdio 
         else if now - h.refused_since > 15_000_000_000 { fail_start(mut h, "the VM stopped unexpectedly; see console.log") }
     }
     else if p.kind == STOP_TALK { h.done = true }
-    else if p.kind == EXEC { refuse(p.fd, "the cluster didn't answer; see host.log") }
+    else if p.kind == EXEC || p.kind == PEEK { refuse(p.fd, "the cluster didn't answer; see host.log") }
     else if p.kind == TUNNEL { let _ = ClPosix.close(p.fd) }
     else { note("the cluster didn't answer a request of ours") }
 }
@@ -222,14 +229,17 @@ fn service_changed(mut h: Host, vm: vz.Vm, s: ServiceSaid)
 }
 
 fn became_ready(mut h: Host, vm: vz.Vm) needs { vz.Vz, std.sys.Fs, std.sys.Stdio, objc.BlockRuntime } {
+    // From now on the disk is kept: `READY` has written everything out.
+    std.sys.write_text("${h.config.dir}/made", "") catch { std.sys.IoError { .. } => { note("can't write ${h.config.dir}/made") } }
     h.ready = true
     h.note = ""
     h.watch_at = 1
     note("ready")
     let path = "${h.config.dir}/removed"
+    // Those removed while it was starting; the rest are gone.
     for ns in read_json_file(path).split("\n") {
-        if !is_namespace(ns) { continue }
-        dial(mut h, vm, ORDER_PORT, SIDE_TALK, -1, order_for(["/usr/local/bin/kubectl", "delete", "namespace", ns.clone(), "--ignore-not-found", "--wait=false"], []))
+        if !is_namespace(ns) || h.removed.contains(ns) { continue }
+        dial(mut h, vm, ORDER_PORT, SIDE_TALK, -1, order_for(["/usr/local/bin/pulo-disk", "remove", ns.clone(), "false"], []))
     }
     let _ = try std.sys.Fs.remove(path)
 }
@@ -250,7 +260,7 @@ fn lines_of(mut t: Talk, bytes: [u8]) -> Vec<str> {
 
 fn fail_start(mut h: Host, why: str) needs { std.sys.Stdio } {
     note("error: $why")
-    h.failed = true
+    h.failed = why.clone()
     h.done = true
 }
 
@@ -283,7 +293,8 @@ fn hear(mut h: Host, vm: vz.Vm, i: u64)
     if kind == READY_TALK {
         for l in lines { h.note = l.clone() }
         if code is .Some(c) {
-            if c == 0 { became_ready(mut h, vm) } else { fail_start(mut h, "Kubernetes did not become ready") }
+            // Its last words say why.
+            if c == 0 { became_ready(mut h, vm) } else { let why = "Kubernetes did not become ready: ${h.note}"; fail_start(mut h, why) }
         } else if over { h.ready_at = 1 }
     } else if kind == WATCH_TALK {
         for l in lines { if service_line(l) is .Some(s) { service_changed(mut h, vm, s) } }
@@ -302,9 +313,11 @@ fn hear(mut h: Host, vm: vz.Vm, i: u64)
 fn status_of(h: Host) -> Status needs { ClPosix } {
     let ports: Vec<PortMap> = []
     for l in h.listening { ports.push(PortMap { host: l.host, ns: l.ns.clone(), service: l.service.clone(), port: l.port }) }
+    let used: u64 = 0
+    for p in h.pairs { if !p.quiet { used += 1 } }
     Status {
         state: if h.stop_by > 0 { "stopping" } else if h.ready { "running" } else { "starting" }, note: h.note.clone(), api_port: h.api_port
-        ports: move ports, connections: h.pairs.len(), idle_ms: (std.perf.now_ns() - h.last_used) / 1_000_000, pid: ClPosix.getpid().to_u32()
+        ports: move ports, connections: used, idle_ms: (std.perf.now_ns() - h.last_used) / 1_000_000, pid: ClPosix.getpid().to_u32()
     }
 }
 
@@ -330,17 +343,17 @@ fn obey(mut h: Host, vm: vz.Vm, fd: i32, json: [u8]) needs { vz.Vz, ClPosix, std
         if h.stop_client >= 0 { let _ = ClPosix.close(h.stop_client) }
         h.stop_client = fd
         if verb == "stop" { begin_stop(mut h, vm) } else { h.done = true }
-    } else if verb != "exec" || o.command.len() < 2 {
+    } else if (verb != "exec" && verb != "peek") || o.command.len() < 2 {
         refuse(fd, "no such request")
     } else if !h.ready || h.stop_by > 0 {
         refuse(fd, if h.stop_by > 0 { "the cluster is stopping" } else { "the cluster is still starting" })
     } else if h.pairs.len() >= INBOUND_MOST {
         refuse(fd, "the cluster has too many connections open")
     } else {
-        h.last_used = std.perf.now_ns()
+        if verb == "exec" { h.last_used = std.perf.now_ns() }
         let command: Vec<str> = []
         for i in 1..o.command.len() { command.push(o.command[i].clone()) }
-        dial(mut h, vm, ORDER_PORT, EXEC, fd, order_for(command, o.env))
+        dial(mut h, vm, ORDER_PORT, if verb == "exec" { EXEC } else { PEEK }, fd, order_for(command, o.env))
     }
 }
 
@@ -441,7 +454,7 @@ fn turn(mut h: Host, vm: vz.Vm, mut proxy: outbound.Proxy)
         i -= 1
         if fds[base + i * 2].revents == 0 && fds[base + i * 2 + 1].revents == 0 { continue }
         let ok = outbound.move_bytes(mut h.pairs[i].out) && outbound.move_bytes(mut h.pairs[i].back)
-        h.last_used = std.perf.now_ns()
+        if !h.pairs[i].quiet { h.last_used = std.perf.now_ns() }
         if !ok || (h.pairs[i].out.told && h.pairs[i].back.told) {
             let _ = ClPosix.close(h.pairs[i].out.from)
             let _ = ClPosix.close(h.pairs[i].back.from)
@@ -475,7 +488,10 @@ fn turn(mut h: Host, vm: vz.Vm, mut proxy: outbound.Proxy)
     let now = std.perf.now_ns()
     if h.ready_at > 0 && now >= h.ready_at {
         h.ready_at = 0
-        dial(mut h, vm, ORDER_PORT, READY_TALK, -1, shell_order(READY))
+        h.removed = []
+        for ns in read_json_file("${h.config.dir}/removed").split("\n") { if is_namespace(ns) { h.removed.push(ns.clone()) } }
+        let env: Vec<str> = if h.removed.is_empty() { [] } else { ["PULO_INPUT=${std.text.join(h.removed.clone(), "\n")}\n"] }
+        dial(mut h, vm, ORDER_PORT, READY_TALK, -1, order_for(["/bin/sh", "-ec", READY], env))
     }
     if h.sweep_at > 0 && now >= h.sweep_at {
         h.sweep_at = 0
@@ -556,7 +572,7 @@ fn run_host(move c: Config, lock: std.os.BorrowedFd)
     let _ = ClPosix.poll(mut fds, 1, 5000) catch { std.os.Errno { .. } => 0i32 }
     note("stopped")
     if h.stop_client >= 0 { send_exit(h.stop_client, 0) }
-    if h.failed { fail failed("the cluster ended with an error; see $dir/host.log") }
+    if h.failed != "" { fail failed("${h.failed} (see $dir/host.log)") }
 }
 
 /// Serves the cluster of `dir`, which `start` has prepared, until told to stop. Returns the exit code;

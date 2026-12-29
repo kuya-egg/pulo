@@ -136,6 +136,9 @@ fn prepare_and_spawn(c: Config, progress: i32)
     fetch(c.cache, c.floor_mb, progress)?
     let free = free_mb(c.dir)?
     if free < c.floor_mb { fail failed("only $free MB of disk is free, and Pulo keeps ${c.floor_mb} MB; make room, then try again") }
+    // A disk whose first start was cut short, by a stop or a kill, can be broken for good, and holds
+    // nothing of anyone's yet: it is made again.
+    if !(std.sys.Fs.exists("${c.dir}/made") ?? false) { let _ = try std.sys.Fs.remove("${c.dir}/disk") }
     if !(std.sys.Fs.exists("${c.dir}/disk") ?? false) {
         let part = "${c.dir}/disk.new"
         let _ = try std.sys.Fs.remove(part)
@@ -242,6 +245,47 @@ fn output(dir: str, command: Vec<str>) -> str needs { ClPosix, std.os.Libc, std.
     move text
 }
 
+/// What an island's quota and default limits give it (`kube.blood`), said where one is refused.
+pub const LIMITS: str = "An island's pods get 256 MB of memory each unless they ask for more, and 1 GB and 20 pods in all."
+
+/// The cluster's disk. `used_by` is only filled when the disk is 75% full or all of it was asked
+/// for, the largest first; `paused` names the namespaces whose pods are stopped from running because
+/// the disk is nearly full.
+pub struct DiskUse { pub total_mb: u64, pub free_mb: u64, pub used_by: Vec<NamespaceUse>, pub paused: Vec<str> }
+pub struct NamespaceUse { pub ns: str, pub mb: u64 }
+
+fn parse_disk(text: str) -> DiskUse {
+    let out = DiskUse { total_mb: 0, free_mb: 0, used_by: [], paused: [] }
+    for line in text.split("\n") {
+        let words = line.split(" ")
+        if words.len() != 2 { continue }
+        if words[0] == "frozen" { out.paused.push(words[1].clone()); continue }
+        let n = std.num.parse_u64(words[1]) catch { _ => { continue } }
+        if out.total_mb == 0 {
+            out.total_mb = std.num.parse_u64(words[0]) catch { _ => 0u64 }
+            out.free_mb = n
+        } else {
+            out.used_by.push(NamespaceUse { ns: words[0].clone(), mb: n })
+        }
+    }
+    move out
+}
+
+/// Looks at the disk of a running cluster. Doesn't count as using it.
+pub fn disk(dir: str, all: bool) -> DiskUse needs { ClPosix, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let said = std.bytes.Bytes.new()
+    let order: Vec<str> = ["peek", "/usr/local/bin/pulo-disk", "usage", if all { "all" } else { "" }]
+    let .Some(code) = ask(dir, order, [], -1, -1, mut said)? else { fail failed("the cluster isn't running") }
+    if code != 0 { fail failed("can't look at the cluster's disk") }
+    parse_disk(std.text.from_utf8_lossy(said.view_of()))
+}
+
+test "what the disk holds" {
+    let d = parse_disk("1000 100\nfrozen a-x\na-x 700\nb-y 12\n")
+    assert d.total_mb == 1000 && d.free_mb == 100 && d.paused == ["a-x"]
+    assert d.used_by.len() == 2 && d.used_by[0].ns == "a-x" && d.used_by[0].mb == 700
+}
+
 fn check_namespace(ns: str) fails { Failed } {
     if !is_namespace(ns) { fail failed("'$ns' can't be a namespace: use lower case letters, digits and '-', at most 63") }
 }
@@ -273,20 +317,21 @@ pub fn admin_kubeconfig(dir: str) -> str needs { ClPosix, std.os.Libc, std.sys.C
     text.replace("https://127.0.0.1:6443", "https://127.0.0.1:${status(dir)?.api_port}")
 }
 
-/// Removes a namespace and everything in it: at once when the cluster runs, else when it next does.
+/// Removes a namespace and everything in it: at once when the cluster is up, else when it next is.
+/// Works with a full disk.
 pub fn remove_namespace(dir: str, ns: str, wait: bool)
     needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
     fails { Failed } {
     check_namespace(ns)?
     if !(std.sys.Fs.exists(dir) ?? false) { return }
     let _ = try std.sys.Fs.remove("$dir/kubeconfigs/$ns")
-    if !running(dir) {
+    if !running(dir) || status(dir)?.state != "running" {
         let path = "$dir/removed"
         let before = read_json_file(path)
         std.sys.write_text(path, "$before$ns\n") catch { std.sys.IoError { .. } => { fail failed("can't write $path") } }
         return
     }
-    let _ = output(dir, ["/usr/local/bin/kubectl", "delete", "namespace", ns.clone(), "--ignore-not-found", "--wait=$wait"])?
+    let _ = output(dir, ["/usr/local/bin/pulo-disk", "remove", ns.clone(), "$wait"])?
 }
 
 /// Empties a namespace: everything in it goes, and it is made again with new credentials.
@@ -298,23 +343,42 @@ pub fn reset_namespace(dir: str, ns: str)
 }
 
 /// The command for `pulo k8s pods`: of one namespace, or of all when `ns` is "".
-pub fn pods_command(ns: str) -> Vec<str> { ["/bin/sh", "-ec", PODS, "sh", ns.clone()] }
+pub fn pods_command(ns: str) -> Vec<str> { ["/bin/sh", "-ec", PODS, "sh", ns.clone(), LIMITS] }
 
 /// The command for `pulo k8s logs`.
 pub fn logs_command(pod: str, ns: str) -> Vec<str> {
-    ["/usr/local/bin/kubectl", "logs", "--namespace", if ns == "" { "default" } else { ns.clone() }, "--", pod.clone()]
+    ["/usr/local/bin/kubectl", "logs", "--tail=500", "--request-timeout=30s", "--namespace", if ns == "" { "default" } else { ns.clone() }, "--", pod.clone()]
 }
 
-/// Applies `manifests` as the cluster's owner or, in a namespace, as its own user, so that they can't
-/// reach beyond it.
-pub fn apply(dir: str, ns: str, manifests: str, out: i32, err: i32) -> u32
-    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
-    fails { Failed } {
-    let command: Vec<str> = ["/usr/local/bin/kubectl", "apply", "-f", "-"]
+/// What a program in the VM wrote, to both outputs, and how it ended.
+pub struct Ran { pub code: u32, pub text: str }
+
+/// As `run`, keeping what it writes. `looking` is for what doesn't count as using the cluster.
+pub fn collect(dir: str, command: Vec<str>, input: str, looking: bool) -> Ran needs { ClPosix, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let said = std.bytes.Bytes.new()
+    let env: Vec<str> = ["PULO_TIME=${std.sys.Clock.wall().ns / 1_000_000_000}"]
+    if input != "" { env.push("PULO_INPUT=$input") }
+    let order: Vec<str> = [if looking { "peek" } else { "exec" }]
+    for a in command { order.push(a.clone()) }
+    let .Some(code) = ask(dir, order, env, -1, -1, mut said)? else { fail failed("the cluster isn't running; start it with 'pulo k8s start'") }
+    Ran { code: code, text: std.text.from_utf8_lossy(said.view_of()) }
+}
+
+/// The command that applies manifests, given as input: as the cluster's owner or, in a namespace, as
+/// its own user, so that they can't reach beyond it.
+pub fn apply_command(dir: str, ns: str) -> Vec<str>
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    let command: Vec<str> = ["/usr/local/bin/kubectl", "apply", "--request-timeout=30s", "-f", "-"]
     if ns != "" {
         let _ = kubeconfig(dir, ns)?
         command.push("--namespace=$ns")
         command.push("--as=system:serviceaccount:$ns:pulo")
     }
-    run(dir, command, manifests, out, err)?
+    move command
+}
+
+pub fn apply(dir: str, ns: str, manifests: str, out: i32, err: i32) -> u32
+    needs { ClPosix, std.os.Libc, std.sys.Clock, std.sys.Fs }
+    fails { Failed } {
+    run(dir, apply_command(dir, ns)?, manifests, out, err)?
 }

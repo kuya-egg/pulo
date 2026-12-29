@@ -104,7 +104,7 @@ fn run_command(command: Command) -> u8
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.sys.FsSys, std.os.Libc, daemon.Sys, ci.CiPosix, outbound.Posix, std.Unsafe, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
+        std.sys.Host, std.sys.FsSys, std.os.Libc, daemon.Sys, ci.CiPosix, cluster.ClPosix, outbound.Posix, std.Unsafe, boxes.Sys, engine.Posix, vz.Vz, image.Ns, image.Posix, image.Cc,
         objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool,
     } {
         // Output into `head` must not kill us.

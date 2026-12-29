@@ -508,6 +508,18 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let stopped = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci/${run.id}/stop", "")?)?
             .Some(ci_answer(socket, stopped, w.name)?)
         }
+        "k8s_apply" => {
+            let a = arguments<K8sApplyArgs>(request)?
+            .Some(k8s_tool(mut s, socket, "k8s_apply", a.island, a.manifests)?)
+        }
+        "k8s_logs" => {
+            let a = arguments<K8sLogsArgs>(request)?
+            .Some(k8s_tool(mut s, socket, "k8s_logs", a.island, a.pod)?)
+        }
+        "k8s_pods" | "k8s_reset" => {
+            let a = arguments<IslandArgs>(request)?
+            .Some(k8s_tool(mut s, socket, request.name, a.island, "")?)
+        }
         // The session only passes on names from the catalog, so this is `stop`.
         _ => {
             let a = arguments<StopArgs>(request)?

@@ -139,3 +139,34 @@ namespace client
 @derive(std.Json) pub struct InstallOrder { pub tool: str, pub project: str }
 /// `status` is running, done, failed or stopped; `lines` the last it said.
 @derive(std.Json) pub struct Install { pub id: i64, pub status: str, pub lines: Vec<str> = [] }
+
+// The Kubernetes cluster. `state` is off (never made), stopped, starting, running or stopping.
+@derive(std.Json) pub struct K8sPort { pub port: i64, pub ns: str, pub service: str, pub service_port: i64, pub workspace: i64, pub island: str }
+@derive(std.Json) pub struct K8sIsland { pub workspace: i64, pub island: str, pub ns: str }
+@derive(std.Json) pub struct K8sUse { pub ns: str, pub island: str, pub mb: i64 }
+/// `used_by` is only filled when the disk is 75% full; `paused` names the islands whose pods are
+/// paused because it is nearly full.
+@derive(std.Json) pub struct K8sDisk { pub total_mb: i64, pub free_mb: i64, pub used_by: Vec<K8sUse>, pub paused: Vec<str> }
+/// `job` is what is under way (start, stop, reset, reset-island, rm, remove), or "".
+@derive(std.Json) pub struct K8s {
+    pub state: str
+    pub note: str
+    pub error: str
+    pub job: str
+    pub kept: bool
+    pub memory_mb: i64
+    pub api_port: i64
+    pub ports: Vec<K8sPort>
+    pub islands: Vec<K8sIsland>
+    pub disk: Option<K8sDisk>
+    pub warning: str
+    pub limits: str
+}
+/// An island's namespace and the file of the credentials that reach only it.
+@derive(std.Json) pub struct K8sNamespace { pub ns: str, pub kubeconfig: str }
+/// The owner's kubeconfig, whole.
+@derive(std.Json) pub struct K8sConfig { pub kubeconfig: str }
+/// What `kubectl` answered, with its exit code.
+@derive(std.Json) pub struct K8sText { pub code: i64, pub output: str }
+@derive(std.Json) pub struct K8sStartOrder { pub kept: bool }
+@derive(std.Json) pub struct K8sApplyOrder { pub manifests: str }

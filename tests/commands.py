@@ -492,6 +492,29 @@ def run():
             assert "pulo box run" in c.run(*args, code=2).stderr
 
 
+def k8s():
+    c = Case()
+    with c.fake() as fake:
+        fake.add("agent-1")
+        assert "never been used" in c.run("k8s", "status").stdout
+        out = c.run("k8s", "start").stdout
+        assert "running, until 'pulo k8s stop'" in out and "256 MB" in out, out
+        manifest = c.root + "/x.yaml"
+        write(manifest, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: x}\n")
+        assert "configmap/x created" in c.run("k8s", "apply", manifest, "agent-1").stdout
+        assert posted(fake, "/workspaces/1/k8s/apply") and not posted(fake, "/v1/k8s/apply")
+        assert "web-1" in c.run("k8s", "pods").stdout and posted(fake, "/k8s/apply")
+        assert "web-1: ready" in c.run("k8s", "logs", "web-1", "agent-1").stdout
+        assert c.run("k8s", "kubeconfig").stdout.startswith("apiVersion")
+        # Nothing is deleted without a yes.
+        c.run("k8s", "rm", code=4)
+        c.run("k8s", "reset", code=4)
+        assert fake.k8s["state"] == "running"
+        c.run("k8s", "rm", "--yes")
+        assert fake.k8s["state"] == "off"
+        assert c.run("k8s", "stop", "x", code=2).stderr
+
+
 def ci():
     c = Case()
     with c.fake() as fake:
@@ -768,7 +791,7 @@ def doctor():
 
 
 CASES = [tools, doctor, init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
-         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci]
+         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci, k8s]
 
 
 def cleanup():

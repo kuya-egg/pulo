@@ -578,6 +578,7 @@ fn destroy(home: str, mut op: Op, p: Project, w: Ws)
     if !op.arg { require_clean(home, p, w)? }
     done(home, mut op, "stop", "")?
     begin(home, mut op, "box")?
+    forget_island(home, w.id)?
     remove_box(home, box_id(w.id))?
     done(home, mut op, "box", "")?
     begin(home, mut op, "worktree")?

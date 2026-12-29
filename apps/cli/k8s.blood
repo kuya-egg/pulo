@@ -1,0 +1,162 @@
+/// `pulo k8s`: the small Kubernetes on this Mac. The daemon runs it; this asks and shows. It starts
+/// when first used.
+namespace pulo
+
+const K8S_POLL_MS: i64 = 300
+
+fn k8s_usage() -> Action { wrong("pulo k8s start|stop|status|reset [ISLAND]|rm [--yes]|kubeconfig [ISLAND]|pods [ISLAND]|logs POD [ISLAND]|apply FILE [ISLAND]") }
+
+/// What follows `pulo k8s`.
+fn parse_k8s(a: [str]) -> IslandCommand {
+    let words: Vec<str> = []
+    let json = false
+    let yes = false
+    for w in a {
+        if w == "--json" { json = true }
+        else if w == "--yes" { yes = true }
+        else if w.starts_with("-") && w != "-" { return IslandCommand { action: wrong("k8s doesn't take $w"), json: false } }
+        else { words.push(w.clone()) }
+    }
+    let verb = if words.is_empty() { "" } else { words[0].clone() }
+    let first = if words.len() > 1 { words[1].clone() } else { "" }
+    let second = if words.len() > 2 { words[2].clone() } else { "" }
+    let n = words.len()
+    let action = if (verb == "start" || verb == "stop" || verb == "status" || verb == "rm") && n == 1 {
+        Action.K8s { verb: verb.clone(), what: "", island: "", yes: yes }
+    } else if (verb == "reset" || verb == "kubeconfig" || verb == "pods") && n <= 2 {
+        Action.K8s { verb: verb.clone(), what: "", island: first.clone(), yes: yes }
+    } else if (verb == "logs" || verb == "apply") && (n == 2 || n == 3) {
+        Action.K8s { verb: verb.clone(), what: first.clone(), island: second.clone(), yes: yes }
+    } else { k8s_usage() }
+    if yes && verb != "reset" && verb != "rm" { return IslandCommand { action: k8s_usage(), json: json } }
+    IslandCommand { action: move action, json: json }
+}
+
+fn k8s_get(socket: str) -> client.K8s needs { std.os.Libc } fails { client.Trouble } {
+    client.decode<client.K8s>(client.call(socket, "GET", "/v1/k8s", "")?)?
+}
+
+/// Waits until what was asked for is done, saying how far it is.
+fn k8s_follow(socket: str, quiet: bool) -> client.K8s
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let said = ""
+    while true {
+        let k = k8s_get(socket)?
+        if !quiet && k.note != "" && k.note != said { said = k.note.clone(); std.sys.Stdio.eprintln(client.clean(said, false)) }
+        if k.job == "" {
+            if k.error != "" { fail client.trouble("Kubernetes: ${k.error}") }
+            if k.state != "starting" && k.state != "stopping" { return move k }
+        }
+        std.time.sleep(std.time.millis(K8S_POLL_MS))
+    }
+    fail client.trouble("Kubernetes did not answer.")
+}
+
+/// Starts it unless it runs, as something that stops again when unused.
+fn k8s_up(socket: str) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    if k8s_get(socket)?.state == "running" { return }
+    let _ = client.call(socket, "POST", "/v1/k8s/start", std.json.encode(client.K8sStartOrder { kept: false }))?
+    let k = k8s_follow(socket, false)?
+    if k.state != "running" { fail client.trouble("Kubernetes did not start; see 'pulo k8s status'.") }
+}
+
+/// Where the requests of one island go, or the cluster owner's: the island named, else the one whose
+/// folder we are in.
+fn k8s_base(home: str, island: str) -> (str, str)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let socket = reach_daemon(home)?
+    // Outside a project there are no islands to be in; a name needs one.
+    let here: Option<Session> = if island == "" { try open_project(home) } else { .Some(open_project(home)?) }
+    if here is .Some(s) && (island != "" || s.opened.workspace != "") { return (socket, "/v1/workspaces/${pick_island(s, island, "k8s")?.id}/k8s") }
+    (move socket, "/v1/k8s")
+}
+
+fn k8s_status_text(k: client.K8s) -> str {
+    let out = match k.state.clone() {
+        "off" => "Kubernetes has never been used here. It starts at its first use, such as 'pulo k8s apply'."
+        "stopped" => "Kubernetes is stopped. It starts at its next use."
+        "starting" => "Kubernetes is starting: ${client.clean(k.note, false)}"
+        "stopping" => "Kubernetes is stopping."
+        _ => "Kubernetes is running, ${if k.kept { "until 'pulo k8s stop'" } else { "and stops when nothing uses it" }}."
+    }
+    if k.error != "" { out.push("\nLast time: ${client.clean(k.error, false)}") }
+    if k.state == "running" || k.state == "starting" { out.push("\nIt counts ${memory(k.memory_mb)} of the memory you allow Pulo.") }
+    for p in k.ports {
+        out.push("\n  localhost:${p.port}  ${client.clean(if p.island == "" { p.ns.clone() } else { p.island.clone() }, false)}  ${client.clean(p.service, false)}:${p.service_port}")
+    }
+    for i in k.islands { out.push("\n  ${client.clean(i.island, false)} has the namespace ${client.clean(i.ns, false)}") }
+    if k.disk is .Some(d) { out.push("\nIts disk has ${memory(d.free_mb)} free of ${memory(d.total_mb)}.") }
+    if k.warning != "" { out.push("\nWarning: ${client.clean(k.warning, false)}") }
+    out.push("\n${k.limits}\n")
+    out
+}
+
+fn memory(mb: i64) -> str {
+    if mb < 1024 { return "$mb MB" }
+    let tenths = (mb * 10 + 512) / 1024
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// What `kubectl` said, and its exit code as ours.
+fn k8s_text(body: str, json: bool) -> u8 needs { std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let ran = client.decode<client.K8sText>(body)?
+    if json { tell_json(body)? } else { tell(ran.output)? }
+    ran.code.to_u8()
+}
+
+fn k8s_command(home: str, verb: str, what: str, island: str, yes: bool, json: bool) -> u8
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    if verb == "status" {
+        let socket = reach_daemon(home)?
+        let body = client.call(socket, "GET", "/v1/k8s", "")?
+        if json { tell_json(body)? } else { tell(k8s_status_text(client.decode<client.K8s>(body)?))? }
+        return 0
+    }
+    // In an island's folder, `reset` without a name empties that island's namespace only.
+    let whole = verb == "reset" && island == "" && k8s_base(home, "")?.1 == "/v1/k8s"
+    if verb == "start" || verb == "stop" || verb == "rm" || whole {
+        let socket = reach_daemon(home)?
+        if !yes && verb == "rm" { confirm("Delete Kubernetes and everything in it?")? }
+        if !yes && whole { confirm("Delete everything in the cluster, every island's namespace with its data?")? }
+        let (method, path, order) = if verb == "start" { ("POST", "/v1/k8s/start", std.json.encode(client.K8sStartOrder { kept: true })) }
+            else if verb == "stop" { ("POST", "/v1/k8s/stop", "") } else if verb == "rm" { ("DELETE", "/v1/k8s", "") } else { ("POST", "/v1/k8s/reset", "") }
+        let _ = client.call(socket, method, path, order)?
+        let k = k8s_follow(socket, json)?
+        if json { tell_json(std.json.encode(k))? } else { tell(k8s_status_text(k))? }
+        return 0
+    }
+    let (socket, base) = k8s_base(home, island)?
+    k8s_up(socket)?
+    if verb == "reset" {
+        let _ = client.call(socket, "POST", "$base/reset", "")?
+        let k = k8s_follow(socket, json)?
+        if json { tell_json(std.json.encode(k))? } else { tell("The namespace is empty, with new credentials.\n")? }
+    } else if verb == "kubeconfig" {
+        if base == "/v1/k8s" {
+            let body = client.call(socket, "GET", "/v1/k8s/kubeconfig", "")?
+            if json { tell_json(body)? } else { exact(client.decode<client.K8sConfig>(body)?.kubeconfig)? }
+        } else {
+            let body = client.call(socket, "POST", base, "")?
+            if json { tell_json(body)? } else {
+                let path = client.decode<client.K8sNamespace>(body)?.kubeconfig.clone()
+                exact(std.sys.Fs.read_text(path) catch { _ => { fail client.trouble("Could not read $path.") } })?
+            }
+        }
+    } else if verb == "pods" {
+        return k8s_text(client.call(socket, "GET", "$base/pods", "")?, json)?
+    } else if verb == "logs" {
+        return k8s_text(client.call(socket, "GET", "$base/logs?pod=${what.replace("/", "%2F")}", "")?, json)?
+    } else {
+        let manifests = std.sys.Fs.read_text(what) catch { _ => { fail client.Trouble { code: 2, why: "Could not read $what." } } }
+        return k8s_text(client.call(socket, "POST", "$base/apply", std.json.encode(client.K8sApplyOrder { manifests: move manifests }))?, json)?
+    }
+    0
+}
+
+test "the k8s commands" {
+    assert parse_k8s(["start"]).action is .K8s { .. } && parse_k8s(["apply", "x.yaml", "agent-1", "--json"]).json
+    assert parse_k8s(["logs", "web-1"]).action is .K8s { .. } && parse_k8s(["rm", "--yes"]).action is .K8s { yes: true, .. }
+    for bad in ["", "apply", "logs", "stop x", "pods a b", "start --yes", "frob", "apply a b c"] {
+        assert parse_k8s(bad.split(" ")).action is .Wrong { .. }
+    }
+}

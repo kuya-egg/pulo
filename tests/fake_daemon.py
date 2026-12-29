@@ -90,6 +90,11 @@ class Fake:
         self.usual = dict(self.settings)
         self.refuse = None          # (message, hint): no room for whatever would take it
         self.stream = []            # (source, text[, at_ms]), every log as one
+        # Kubernetes, in the shape of docs/api.md: `state` off, stopped, starting, running or stopping.
+        self.k8s = {"state": "off", "note": "", "error": "", "job": "", "kept": False, "memory_mb": 2048, "api_port": 0,
+                    "ports": [], "islands": [], "disk": None, "warning": "",
+                    "limits": "An island's pods get 256 MB of memory each unless they ask for more, and 1 GB and 20 pods in all."}
+        self.pods = "NAME    READY   STATUS    RESTARTS   AGE\nweb-1   1/1     Running   0          1m\n"
         self.lock = threading.RLock()
         self.server = None
         self.agents_path = os.path.join(os.path.dirname(sock), "agents.sock")
@@ -296,6 +301,9 @@ class Fake:
         m = re.fullmatch(r"/v1/ci/(\d+)(/logs|/stop)?", path)
         if m:
             return self.ci(method, int(m[1]), m[2] or "", query)
+        m = re.fullmatch(r"(?:/v1/workspaces/(\d+))?/(?:v1/)?k8s(/start|/stop|/reset|/kubeconfig|/pods|/logs|/apply)?", path)
+        if m:
+            return self.cluster(method, int(m[1] or 0), m[2] or "", query, body)
         m = re.fullmatch(r"/v1/workspaces/(\d+)(/.*)?", path)
         if m:
             w = self.workspaces.get(int(m[1]))
@@ -391,6 +399,48 @@ class Fake:
                 then.update(status="passed" if self.run_ends == "passed" else "skipped",
                             note="" if self.run_ends == "passed" else "Needs `test`, which failed.")
         return 200, run
+
+    def cluster_up(self):
+        self.k8s.update(state="running", api_port=45000)
+
+    def cluster(self, method, number, rest, query, body):
+        """`/v1/k8s` (number 0) and `/v1/workspaces/{id}/k8s`. What takes a while is done at once."""
+        k = self.k8s
+        if method == "GET" and rest == "" and not number:
+            return 200, k
+        if method == "DELETE" and rest == "" and not number:
+            k.update(state="off", kept=False, api_port=0, ports=[], islands=[], disk=None)
+            return 202, k
+        if method == "POST" and not number and rest in ("/start", "/stop", "/reset"):
+            if rest == "/start":
+                k["kept"] = self.want(body, kept=bool)["kept"] or k["kept"]
+                self.cluster_up()
+            elif rest == "/stop":
+                k.update(state="stopped", kept=False, api_port=0, ports=[])
+            return 202, k
+        if k["state"] != "running":
+            raise Refused("workspace_busy", "Kubernetes isn't running yet.", "Start it with 'pulo k8s start'; then try again.")
+        if number:
+            w = self.workspaces.get(number)
+            if not w:
+                raise Refused("not_found", "There is no such island.")
+            namespace = "%s-%s" % (self.name, w["name"])
+            if not any(i["workspace"] == number for i in k["islands"]):
+                k["islands"].append({"workspace": number, "island": w["name"], "ns": namespace})
+            if method == "POST" and rest == "":
+                return 200, {"ns": namespace, "kubeconfig": "%s/k8s/kubeconfigs/%s" % (os.path.dirname(self.sock), namespace)}
+            if method == "POST" and rest == "/reset":
+                return 202, k
+        if method == "GET" and rest == "/kubeconfig" and not number:
+            return 200, {"kubeconfig": "apiVersion: v1\nkind: Config\n"}
+        if method == "GET" and rest == "/pods":
+            return 200, {"code": 0, "output": self.pods}
+        if method == "GET" and rest == "/logs":
+            return 200, {"code": 0, "output": "%s: ready\n" % query.get("pod", [""])[0]}
+        if method == "POST" and rest == "/apply":
+            self.want(body, manifests=str)
+            return 200, {"code": 0, "output": "configmap/x created\n"}
+        raise Refused("not_found", "There is nothing at this address.")
 
     def most(self):
         return {"memory_mb": self.mac_memory >> 20, "cpus": self.cpus}

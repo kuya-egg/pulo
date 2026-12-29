@@ -53,6 +53,16 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `POST /v1/ci-setup` | `{"mac": false, "xcode_license": false}` or none | 202 Run of project `0`, which only prepares the machine; `mac` prepares for [macOS jobs](#macos-jobs) |
 | `DELETE /v1/ci-setup/mac` | | Removes the macOS base; answers as the `GET` |
 | `DELETE /v1/ci-setup/warm` | | Removes the warm disks; answers as the `GET` |
+| `GET /v1/k8s` | | Kubernetes: how it is; see [Kubernetes](#kubernetes) |
+| `POST /v1/k8s/start` | `{"kept": false}` | 202 as `GET /v1/k8s`; `kept` keeps it running when unused |
+| `PUT /v1/k8s` | `{"kept": true}` | 200 as `GET /v1/k8s`; whether it keeps running when unused, without starting or stopping it |
+| `POST /v1/k8s/stop` | | 202 |
+| `POST /v1/k8s/reset` | | 202; empties the whole cluster |
+| `DELETE /v1/k8s` | | 202; removes the cluster and its disk |
+| `GET /v1/k8s/kubeconfig` | | `{"kubeconfig"}`, the owner's |
+| `GET /v1/k8s/pods`, `GET /v1/k8s/logs?pod=`, `POST /v1/k8s/apply` `{"manifests"}` | | `{"code", "output"}` of `kubectl`, as the owner |
+| `POST /v1/workspaces/{id}/k8s` | | `{"ns", "kubeconfig"}`: makes the island's namespace at its first use; `kubeconfig` is the file |
+| `GET /v1/workspaces/{id}/k8s/pods`, `.../logs?pod=`, `POST .../apply`, `POST .../reset` | | As above, in the island's namespace; `reset` is 202 |
 
 Opening a folder registers its project; a new project needs a readable `pulo.yaml`. `trust`, `new`, `start`, `reset`, `env` and `run` read `pulo.yaml` from the main checkout, and `new`, `start` and `reset` need its current commands approved. `destroy` answers `uncommitted_changes` unless `force` is set, naming up to five things it found. It counts changed and untracked files, copied files someone has edited, and commits no branch, tag or remote holds. It also refuses when it can't tell, for example when the folder has lost its `.git`. It looks again after stopping programs, so the operation itself can fail with the same code.
 
@@ -155,6 +165,7 @@ Runs the `.github/workflows` of a folder, as it is now with uncommitted changes,
 - Secrets come only from `.pulo/ci-secrets` in the project's main folder, one `NAME=value` a line. It must be ignored by Git and have mode 600, else the run is refused with `ci_secrets`. A job gets only those its workflows name; `missing_secrets` lists the rest of the names. Their values are replaced by `***` in all a run says, though a workflow can still send them out, or print them changed.
 - `after` is the last answer's `next`; an answer with the same `next` has nothing new. `job` takes a job's full name or the part after the `/`.
 - The last 20 runs of a project are kept, with their logs in `$PULO_HOME/ci/runs/`. The copy of the code a run starts from is removed once its VM has it (in a run with a macOS job, when the run ends), and when the daemon starts.
+- A Linux job's steps run in a container beside the ones they start, so `docker run -v "$PWD:/x"` mounts an empty folder, unlike on GitHub. Use `docker cp`, `docker build` or a job's `container:` instead.
 - Removing an island stops its runs. When the daemon goes, a run that is under way ends and is `failed`; a waiting one still waits.
 
 ### macOS jobs
@@ -198,6 +209,24 @@ What the Mac has for projects, and what trusted projects lack. Pulo only looks, 
 - `how` is the command that would install it, and by whom: mise or asdf when the project has their file and they are installed, else Homebrew. Both are `""` when nothing fits: no manager, Xcode's tools, or it would mean updating what is installed.
 - `install` runs exactly `how.command` for that tool in that project, as you, never with `sudo`; `not_found` when the project doesn't lack it, `workspace_busy` while another install runs. Its `status` is `running`, `done`, `failed` or `stopped`, and `lines` are the last 200 it said. It is `done` only when a new look no longer finds the tool missing. One that needs a password fails and says to run the command in Terminal. Stopping ends the manager; what it had already done stays.
 - Without a manager, nothing is installed: Pulo doesn't install Homebrew by itself.
+
+## Kubernetes
+
+One small cluster (`packages/cluster`) in a VM of 2 GB, made at its first use.
+
+```json
+{"state": "running", "note": "", "error": "", "job": "", "kept": false, "memory_mb": 2048, "api_port": 42000,
+ "ports": [{"port": 42001, "ns": "shop-agent-1", "service": "web", "service_port": 80, "workspace": 1, "island": "agent-1"}],
+ "islands": [{"workspace": 1, "island": "agent-1", "ns": "shop-agent-1"}],
+ "disk": {"total_mb": 64391, "free_mb": 62564, "used_by": [], "paused": []},
+ "warning": "", "limits": "An island's pods get 256 MB of memory each unless they ask for more, and 1 GB and 20 pods in all."}
+```
+
+- `state` is `off` (never made or removed), `stopped`, `starting`, `running` or `stopping`. Starting and stopping take a while: ask again. `note` says what a start is doing, such as downloading; `error` why the last thing failed; `job` what is under way (`start`, `stop`, `reset`, `reset-island`, `rm`, `remove`).
+- Everything except `GET /v1/k8s`, `start`, `stop`, `reset` and `DELETE` answers `workspace_busy` unless it runs. `start` answers `over_limit` when 2 GB of memory or the disk floor isn't there.
+- It stops after `idle_minutes` without use (a command or a connection to the API or a service), unless `kept`. It also stops when the Mac's disk has less than `keep_free_mb`.
+- `disk` is the cluster's own, only while it runs. `used_by` is filled from 75% full, the largest first; `paused` names the islands whose pods are paused at 90% full. `warning` is a sentence for the person, or "".
+- Ports are held on `127.0.0.1` and show in `GET /v1/ports` with the island. An island that has used the cluster has `KUBECONFIG` in its `env`. Removing it removes its namespace, at the next start when the cluster is off.
 
 ## Shapes
 

@@ -77,6 +77,25 @@ pnpm 10 is missing (packageManager in package.json)
 
 `pulo doctor` reads the project's version files (`package.json`, `.nvmrc`, `.tool-versions`, `go.mod` and more) and says only what surely isn't met. `pulo doctor --fix` asks before running each command, with mise, asdf or Homebrew, as you and never with `sudo`. `pulo tools` lists what your Mac has: tools and versions, databases and containers. Pulo never updates or removes any of it.
 
+## Kubernetes, when a project needs it
+
+One small Kubernetes (K3s) runs in a VM of its own, off until you use it. No Docker, no cloud.
+
+```sh
+pulo k8s apply deploy.yaml agent-1   # starts it the first time (downloads about 250 MB)
+pulo k8s pods agent-1
+pulo k8s logs deploy/web agent-1
+pulo ports                           # where its services are, on 127.0.0.1
+pulo k8s status
+```
+
+- Each island has a namespace of its own. Its apps and programs get `KUBECONFIG` (from their next start) with credentials that reach that namespace and nothing else, so `kubectl` works there if you have it. In an island's folder the commands mean that island.
+- Islands can't reach each other over the network. A pod gets 256 MB of memory unless it asks for more; an island gets 1 GB and 20 pods in all. Images made only for x86-64 don't run.
+- It takes 2 GB of the memory you allow Pulo, and stops when nothing has used it for your idle time, unless you started it with `pulo k8s start`. It never starts by itself at login. Data survives.
+- Removing an island removes its namespace, also while the cluster is off. `pulo k8s reset` empties an island's namespace or everything; `pulo k8s rm` removes the cluster.
+- If its disk fills, the island taking the most is named, and at 90% its pods are paused until it is reset or removed, so the others go on.
+- `~/.kube/config` is never changed. `pulo k8s kubeconfig` prints one for you.
+
 ## The app
 
 ![The Pulo window: an agent's app and two databases, each with its address, CPU and memory.](docs/images/app.png)
@@ -115,6 +134,7 @@ Then ask for something like *"make an island called fix-login and fix the login 
 - start and stop programs, restart apps and databases, and read their logs
 - link its island to another island's app, and remove the link
 - run the project's GitHub workflows on its own code, and read what failed
+- apply to, read and empty its island's own Kubernetes namespace
 
 It can see which programs are missing, but not install them. It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 
