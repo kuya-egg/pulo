@@ -1,6 +1,6 @@
 # Pulo v0.1 spec
 
-Status: M0 has started. See the [results so far](../spike/RESULTS.md).
+Status: built, except for the launch itself (M5). The [README](../README.md) shows what it does; the [first experiments](../spike/RESULTS.md) are kept too.
 
 ## Summary
 
@@ -52,7 +52,7 @@ It fixes three problems:
 
 ### Targets
 
-These are goals to measure, not results.
+These are goals. The README has [what was measured](../README.md#how-fast-it-is).
 
 | Measure | Target |
 | --- | --- |
@@ -425,11 +425,11 @@ One window. The left side lists projects and their islands. The right side shows
 - **Keyboard:** `⌘N` new, `⌘R` reset, `⌘⌫` destroy, `⌘L` logs, arrow keys to move
 - **Confirmation:** destroy always asks; reset asks only when it would discard code
 
-The window is made of AppKit's own controls, called from Blood, not drawn by us. That gives it the Mac's sidebar, toolbar, menus, light and dark mode and accessibility, and a tenth of the memory of the first experiment.
+The window is made of AppKit's own controls, called from Blood, not drawn by us. That gives it the Mac's menus, keyboard and accessibility, and a tenth of the memory of the first experiment.
 
 Remove looks for unsaved work again after you say yes, and asks once more if an agent has changed something meanwhile.
 
-Visual direction: pure Mac. Grouped cards as in System Settings, system colours and text styles, one accent (Pulo's sea green, unless the person picked their own), no gradients or glow of ours. A state always has a shape and a word, never only a colour. A message at the top of a page comes with the buttons that do what it advises. Closing the window leaves the daemon running.
+Visual direction: dark and dense, with hairline borders and one typeface (Geist). Each island has a colour of its own, which only says which island it is; green, amber and red only say how something is doing. No gradients or glow, and motion never makes anyone wait. A state always has a shape and a word, never only a colour. A message at the top of a page comes with the buttons that do what it advises. Closing the window leaves the daemon running.
 
 ## Island lifecycle
 
@@ -573,7 +573,7 @@ If a check fails, record the exact error, try a small Rust piece behind a Blood 
 
 Left for M5: checking VoiceOver and the keyboard by hand.
 
-### Compose export
+### Compose export (done)
 
 Built alongside M4. **Done when** the exported file for the demo app passes its own `test.sh` in CI.
 

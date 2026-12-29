@@ -6,6 +6,10 @@ An island for every coding agent.
 
 An island is one agent's own copy of a project, with its own code, databases, ports and URLs, running on your Mac. Pulo gives each AI agent one and shows you all of them in one window. You won't need Docker.
 
+![Recorded from the app, not sped up: an agent drops its table, the page says there is a problem, Reset Data is clicked, and 1.3 seconds later the island is ready again.](docs/images/demo.gif)
+
+*A real recording at real speed. An agent dropped its table; one click brought back all 220,000 rows in 1.3 seconds. The two other islands kept running.*
+
 > **Status:** in development. Everything works from the terminal and in the Mac app. There is no download yet. Read [how the engine works](docs/engine.md), the [v0.1 spec](docs/spec.md) and the [experiments behind it](spike/RESULTS.md).
 
 ## What it does
@@ -33,10 +37,21 @@ agent-1 is ready in 1.9 s
 - **Within bounds:** `pulo settings` sets how much memory and how many cores the VMs may use. An island that doesn't fit isn't started, and Pulo says what to stop. Apps run on your Mac itself, so they are measured but not limited.
 - **One log:** `pulo logs agent-1 -f` follows its databases, apps and programs as one stream.
 - **In view:** `pulo stats` shows the CPU and memory of each island's VM, databases, apps and programs.
-- **A way back:** when an agent wrecks its database, `pulo reset agent-1` restores it in about 1.5 seconds. The other agents don't notice.
+- **A way back:** when an agent wrecks its database, `pulo reset agent-1` restores it in [a second or three](#how-fast-it-is). The other agents don't notice.
 - **No leftovers:** 10 minutes after an agent leaves or crashes (`pulo settings` changes that), Pulo stops everything in its island. Code and data stay. `pulo rm agent-1` stops its programs and removes its VM, ports and folder. It refuses if that would lose work, and keeps the branch.
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
+
+## How fast it is
+
+Measured with `tests/measure.py` on a Mac with an M4 Pro and macOS 27.3. Each island runs Postgres and Valkey; the times are the middle of five, with the fastest and slowest.
+
+| Data in Postgres | First island, seeding included | Every next island | Reset |
+| --- | --- | --- | --- |
+| 108 MB | 5.6 s | 1.4 s (1.3 to 1.8) | 1.2 s (1.1 to 1.6) |
+| 1 GB | 27.1 s | 1.5 s (1.3 to 2.0) | 2.7 s (2.4 to 2.9) |
+
+The images were already downloaded, and the project had no setup command, whose time comes on top. A copied disk is read for the first time after a reset: counting every row of the 1 GB then took 7.7 seconds.
 
 ## Names for apps
 
@@ -135,9 +150,11 @@ One window for every agent. **Home** says whether everything is fine and what ne
 
 **Map** (⌘2) shows what runs on each island and how islands connect, each in a colour of its own. Click a node or an island for its details, drag an app onto another island's app to link them, click a link's name to take it away, and drag an island to where you want it. The arrow keys walk it too, and VoiceOver reads it as a list.
 
-![The map: four islands, each with its apps and databases. One app is linked to another island's, and one island is still being made.](docs/images/map.png)
+![The map: three islands, each with its app and databases. One island's app is linked to another's.](docs/images/map.png)
 
 **Databases** (⌘5) shows the tables and rows of every island's Postgres and the keys of its Redis or Valkey: sort, filter, see a table's structure, and click a cell to see its whole value and copy it. **Query** runs SQL (or one Redis command) with ⌘↩, can be stopped, and keeps the queries of the session. It only reads until you turn on **Allow Changes**, which shows plainly and goes off with another database; then you can change cells, add and delete rows of tables with a primary key, and save or discard it all together. A database on this Mac can be added by pasting its address, or from This Mac.
+
+![The Databases page: the first rows of a real table of notes, read only.](docs/images/databases.png)
 
 When something is wrong, it says what, and offers what usually helps:
 
@@ -237,6 +254,8 @@ tests/workspaces.py      # the demo: three agents, one wrecked database, one res
 tests/agents.py          # agents that crash, come back and leave (--claude uses Claude Code)
 tests/app.py             # the app, worked through its own buttons, from first launch to a crash
 tests/commands.py        # what the commands say, with a pretend daemon
+tests/measure.py         # how long making and resetting an island takes
+tools/demo.py            # records this page's pictures from a real run
 tests/compose.py         # Compose import and export, hostile files included
 tests/ci.py              # `pulo ci` and the daemon's runs, with real VMs
 packages/ci/test.py      # a CI job's VM, its setup and the sample workflows
