@@ -1,0 +1,317 @@
+/// Redis and Valkey. Without `write` only the commands known to read run, so EVAL, MULTI and the
+/// writing ones never do.
+namespace dbclient
+
+pub linear struct RedisSession { priv conn: redis.Client }
+
+/// The commands that only read. Ones that wait, such as XREAD BLOCK, aren't here.
+const READS: str = " bitcount bitpos dbsize dump echo exists expiretime geodist geohash geopos geosearch get getbit getrange hexists hget hgetall hkeys hlen hmget hrandfield hscan hstrlen hvals info keys lcs lindex llen lpos lrange mget pexpiretime ping pttl randomkey scan scard sdiff sinter sintercard sismember smembers smismember sort_ro srandmember sscan strlen substr sunion time ttl type xlen xpending xrange xrevrange zcard zcount zdiff zinter zlexcount zmscore zrandmember zrange zrangebylex zrangebyscore zrank zrevrange zrevrangebyscore zrevrank zscan zscore zunion json.get json.mget json.type json.objkeys json.arrlen "
+
+fn reads(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    let name = std.text.lower(words[0])
+    let sub = if words.len() > 1 { std.text.lower(words[1]) } else { "" }
+    match name {
+        "object" => sub == "encoding" || sub == "freq" || sub == "idletime" || sub == "refcount"
+        "memory" => sub == "usage" || sub == "stats"
+        "xinfo" => sub == "stream" || sub == "groups" || sub == "consumers"
+        _ => !name.contains(" ") && READS.contains(" $name ")
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - 48u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 87u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 55u8) }
+    .None
+}
+
+/// A command line as redis-cli reads it: words, with "double" or 'single' quoted ones. `.None` when a
+/// quote isn't closed.
+fn split_command(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\n' || line.byte(i) == '\r' { i += 1; continue }
+        let word = std.bytes.Bytes.new()
+        let quote: u8 = 0
+        while i < n {
+            let b = line.byte(i)
+            if quote == 0u8 {
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+                if b == '"' || b == '\'' { quote = b } else { word.push_byte(b) }
+            } else if b == quote {
+                quote = 0u8
+            } else if b == '\\' && i + 1 < n && (quote == '"' || line.byte(i + 1) == '\'') {
+                i += 1
+                let next = line.byte(i)
+                if quote == '"' && next == 'x' && i + 2 < n && hex_digit(line.byte(i + 1)) is .Some(high) && hex_digit(line.byte(i + 2)) is .Some(low) {
+                    word.push_byte(high * 16u8 + low)
+                    i += 2
+                } else {
+                    word.push_byte(if quote != '"' { next } else if next == 'n' { '\n' } else if next == 'r' { '\r' } else if next == 't' { '\t' } else { next })
+                }
+            } else {
+                word.push_byte(b)
+            }
+            i += 1
+        }
+        if quote != 0u8 { return .None }
+        out.push(word.into_str_lossy())
+    }
+    .Some(move out)
+}
+
+fn redis_failure(e: redis.Error) -> Failure {
+    match e {
+        .Server(s) => failure(s.raw, if s.is_auth() { "Check the password of this database." } else { "Check the command and try again." })
+        .Auth(why) => failure("Redis didn't let Pulo in: $why.", "Check the password of this database.")
+        .Io(why) => failure("Could not talk to Redis: $why.", "Check that it is running, then try again.")
+        .Timeout(_) => failure("Redis didn't answer in 10 seconds.", "Try a smaller command.")
+        .Config(why) => failure("This connection can't be used: $why.", "Check the address of the database.")
+        .Tls(why) => failure("TLS failed: $why.", "Use redis:// for a local server.")
+        .Closed => failure("Redis closed the connection.", "Check that it is running, then try again.")
+        _ => failure("Redis answered in a way Pulo can't read.", "Try a smaller command.")
+    }
+}
+
+fn redis_connect(t: Target, password: str, move fd: std.os.Fd) -> redis.Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let cfg = redis.Config { host: t.host.clone(), port: t.port, username: t.user.clone(), password: password.clone(), db: (std.num.parse_i64(t.database) ?? 0).to_u64().to_u32() }
+    cfg.connect_timeout_ms = 5000
+    cfg.read_timeout_ms = STATEMENT_MS
+    cfg.write_timeout_ms = STATEMENT_MS
+    redis.Client.connect_with_fd(cfg, move fd)?
+}
+
+pub fn redis_open(t: Target) -> RedisSession needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let fd = dial(t.host, t.port)?
+    let first: Result<redis.Client, redis.Error> = try { .Ok(redis_connect(t, t.password, move fd)?) } catch { e => .Err(e) }
+    match move first {
+        .Ok(conn) => RedisSession { conn: move conn }
+        .Err(e) => {
+            // An island may set REDIS_PASSWORD without asking the server to want one.
+            if t.password == "" { fail redis_failure(e) }
+            let again = dial(t.host, t.port)?
+            let second: Result<redis.Client, redis.Error> = try { .Ok(redis_connect(t, "", move again)?) } catch { err => .Err(err) }
+            match move second { .Ok(conn) => RedisSession { conn: move conn }, .Err(_) => { fail redis_failure(e) } }
+        }
+    }
+}
+
+pub fn RedisSession.close(move s: RedisSession) needs { std.sys.Net, std.sys.Poll } {
+    let RedisSession { conn } = move s
+    conn.close()
+}
+
+pub fn RedisSession.run(mut s: RedisSession, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    match order.kind {
+        "query" => redis_query(mut s.conn, order)?
+        "keys" => redis_keys(mut s.conn, order)?
+        "key" => redis_key(mut s.conn, order)?
+        _ => { fail failure("Redis has no ${order.kind} jobs.", "Use query, keys or key.") }
+    }
+}
+
+fn send(mut c: redis.Client, words: Vec<str>) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    c.cmd_strs(words) catch { e => { fail redis_failure(e) } }
+}
+
+fn utf8(b: Vec<u8>) -> str { std.sys.decode_utf8_lossy(b.clone()) }
+
+/// A reply as one piece of text; lists inside lists as JSON would write them.
+fn flat(v: redis.Value) -> str {
+    match v {
+        .Null => "(nil)"
+        .SimpleString(s) => s.clone()
+        .SimpleError(e) | .BulkError(e) => e.raw.clone()
+        .Int(n) => "$n"
+        .Bulk(b) => utf8(b)
+        .Array(items) | .Set(items) | .Push(items) => {
+            let out: Vec<str> = []
+            for item in items { if out.len() < 1000 { out.push(flat(item)) } }
+            "[${std.text.join(out, ", ")}]"
+        }
+        .Bool(b) => if b { "true" } else { "false" }
+        .Double(d) => "$d"
+        .BigNumber(s) => s.clone()
+        .Verbatim(s) => std.sys.decode_utf8_lossy(s.data().to_vec())
+        .Map(entries) => {
+            let out: Vec<str> = []
+            for e in entries { if out.len() < 1000 { out.push("${flat(e.key)}: ${flat(e.value)}") } }
+            "{${std.text.join(out, ", ")}}"
+        }
+        .Attributed(wrapped) => if wrapped.is_empty() { "" } else { flat(wrapped[0].value) }
+    }
+}
+
+fn value_of(v: redis.Value) -> client.DbValue { if v is .Null { null_value() } else { shown(flat(v)) } }
+
+/// Lists become a row each, maps and lists of pairs two columns.
+fn table_of(v: redis.Value) -> client.DbJob {
+    let job = empty_job()
+    let held: u64 = 0
+    match v {
+        .Map(entries) => {
+            job.columns = [column("field", ""), column("value", "")]
+            for e in entries { if !add_row(mut job, mut held, [value_of(e.key), value_of(e.value)]) { break } }
+        }
+        .Array(items) | .Set(items) => {
+            let pairs = !items.is_empty() && items.all { x => x is .Array(two) && two.len() == 2 }
+            job.columns = if pairs { [column("member", ""), column("value", "")] } else { [column("value", "")] }
+            for item in items {
+                let row: Vec<client.DbValue> = []
+                if pairs && item is .Array(two) { row = [value_of(two[0]), value_of(two[1])] } else { row = [value_of(item)] }
+                if !add_row(mut job, mut held, move row) { break }
+            }
+        }
+        _ => {
+            job.columns = [column("value", "")]
+            let _ = add_row(mut job, mut held, [value_of(v)])
+        }
+    }
+    move job
+}
+
+fn redis_query(mut c: redis.Client, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let .Some(words) = split_command(order.sql) else { fail failure("A quote isn't closed.", "Close it and run the command again.") }
+    if words.is_empty() { fail failure("There is no command to run.", "Write one, such as GET name.") }
+    if !order.write && !reads(words) { fail failure("${words[0]} isn't a command that only reads.", "Turn on writing to run it.") }
+    let name = std.text.lower(words[0])
+    if name == "subscribe" || name == "psubscribe" || name == "ssubscribe" || name == "monitor" { fail failure("$name never ends, so it can't run here.", "Use redis-cli for that.") }
+    table_of(send(mut c, words)?)
+}
+
+/// Elements of a reply that is a list, such as SCAN's parts.
+fn items_of(v: redis.Value) -> Vec<redis.Value> {
+    match v { .Array(items) | .Set(items) => items.clone(), _ => [] }
+}
+
+/// A page of the keys. `table` is SCAN's cursor, "" to start, and `next` the one to send for more.
+fn redis_keys(mut c: redis.Client, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let limit = page_size(order.limit)
+    let pattern = if order.filter == "" { "*" } else { order.filter.clone() }
+    let cursor = if order.table == "" { "0" } else { order.table.clone() }
+    // SCAN gives about as many as asked, so half is asked and the page is filled from a few goes.
+    let count = "${std.num.max(limit / 2, 1u64)}"
+    let names: Vec<str> = []
+    while true {
+        let reply = items_of(send(mut c, ["SCAN", cursor.clone(), "MATCH", pattern.clone(), "COUNT", count.clone()])?)
+        if reply.len() != 2 { fail failure("Redis answered SCAN in a way Pulo can't read.", "Try again.") }
+        cursor = flat(reply[0])
+        for key in items_of(reply[1]) { names.push(flat(key)) }
+        if cursor == "0" || names.len() * 2 >= limit { break }
+    }
+    let job = empty_job()
+    job.columns = [column("key", ""), column("type", ""), column("ttl", "")]
+    let held: u64 = 0
+    for name in names {
+        let kind = flat(send(mut c, ["TYPE", name.clone()])?)
+        let ttl = flat(send(mut c, ["TTL", name.clone()])?)
+        // Every name of this go is shown: the cursor is already past them.
+        job.rows.push([shown(name), shown(kind), shown(ttl)])
+        held += name.len()
+        if held > ANSWER_MAX { break }
+    }
+    job.next = if cursor == "0" { "" } else { cursor.clone() }
+    job.more = job.next != ""
+    move job
+}
+
+/// One key: what it holds, from `offset`. The columns' kind is the key's type.
+fn redis_key(mut c: redis.Client, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let key = order.table.clone()
+    let kind = flat(send(mut c, ["TYPE", key.clone()])?)
+    let limit = page_size(order.limit)
+    let from = std.num.max(order.offset, 0)
+    let to = from + limit.to_i64()
+    let job = empty_job()
+    let held: u64 = 0
+    match kind {
+        "string" => {
+            job.columns = [column("value", kind)]
+            let _ = add_row(mut job, mut held, [value_of(send(mut c, ["GET", key.clone()])?)])
+        }
+        "list" => {
+            job.columns = [column("index", kind), column("value", kind)]
+            let items = items_of(send(mut c, ["LRANGE", key.clone(), "$from", "$to"])?)
+            for i in 0..items.len() {
+                if i == limit { job.more = true; break }
+                if !add_row(mut job, mut held, [shown("${from + i.to_i64()}"), value_of(items[i])]) { break }
+            }
+        }
+        "zset" => {
+            job.columns = [column("member", kind), column("score", kind)]
+            let reply = items_of(send(mut c, ["ZRANGE", key.clone(), "$from", "$to", "WITHSCORES"])?)
+            // Pairs in the new protocol, one after the other in the old.
+            let paired = !reply.is_empty() && reply[0] is .Array(_)
+            let step: u64 = if paired { 1 } else { 2 }
+            let i: u64 = 0
+            while i < reply.len() {
+                if job.rows.len() == limit { job.more = true; break }
+                let row: Vec<client.DbValue> = []
+                if paired {
+                    let two = items_of(reply[i])
+                    if two.len() != 2 { break }
+                    row = [value_of(two[0]), value_of(two[1])]
+                } else if i + 1 < reply.len() {
+                    row = [value_of(reply[i]), value_of(reply[i + 1])]
+                } else { break }
+                if !add_row(mut job, mut held, move row) { break }
+                i += step
+            }
+        }
+        "hash" | "set" => {
+            let pairs = kind == "hash"
+            job.columns = if pairs { [column("field", kind), column("value", kind)] } else { [column("member", kind)] }
+            let command = if pairs { "HSCAN" } else { "SSCAN" }
+            let cursor = "0"
+            let skip = from
+            while true {
+                let reply = items_of(send(mut c, [command.clone(), key.clone(), cursor.clone(), "COUNT", "200"])?)
+                if reply.len() != 2 { fail failure("Redis answered $command in a way Pulo can't read.", "Try again.") }
+                cursor = flat(reply[0])
+                let items = items_of(reply[1])
+                let step: u64 = if pairs { 2 } else { 1 }
+                let i: u64 = 0
+                while i + step <= items.len() {
+                    if skip > 0 { skip -= 1 }
+                    else if job.rows.len() == limit { job.more = true; break }
+                    else {
+                        let row: Vec<client.DbValue> = [value_of(items[i])]
+                        if pairs { row.push(value_of(items[i + 1])) }
+                        if !add_row(mut job, mut held, move row) { break }
+                    }
+                    i += step
+                }
+                if job.more || cursor == "0" { break }
+            }
+        }
+        "stream" => {
+            job.columns = [column("id", kind), column("fields", kind)]
+            let entries = items_of(send(mut c, ["XRANGE", key.clone(), "-", "+", "COUNT", "${to + 1}"])?)
+            for i in 0..entries.len() {
+                if i.to_i64() < from { continue }
+                if job.rows.len() == limit { job.more = true; break }
+                let two = items_of(entries[i])
+                if two.len() != 2 || !add_row(mut job, mut held, [value_of(two[0]), value_of(two[1])]) { break }
+            }
+        }
+        "none" => { fail failure("There is no key called $key.", "It may have expired. List the keys again.") }
+        _ => { fail failure("Pulo can't show a key of type $kind.", "Read it with a query.") }
+    }
+    move job
+}
+
+test "a command line is split as redis-cli does" {
+    assert split_command("SET a \"b c\\n\\x41\" 'd\\'e'  ") is .Some(w) && w == ["SET", "a", "b c\nA", "d'e"]
+    assert split_command("GET \"a") is .None
+    assert split_command("") is .Some(n) && n.is_empty()
+}
+
+test "only reading commands run without writing" {
+    for line in ["GET a", "scan 0", "Object ENCODING a", "memory usage a", "zrange a 0 1"] { assert reads(split_command(line) ?? []) }
+    for line in ["SET a 1", "del a", "EVAL \"return 1\" 0", "multi", "config get requirepass", "object", "memory purge", "flushall", "\"get x\" y", "script load x", "getdel a", "getex a", "sort a"] {
+        assert !reads(split_command(line) ?? [])
+    }
+}

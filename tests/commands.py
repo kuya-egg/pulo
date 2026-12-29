@@ -36,7 +36,7 @@ class Case:
         self.root = self.home + "/notes"
         os.mkdir(self.root)
         subprocess.run(["git", "init", "-q", self.root], check=True)
-        self.env = dict(os.environ, PULO_HOME=self.home, TERM="xterm")
+        self.env = dict(os.environ, PULO_HOME=self.home, TERM="xterm", PULO_PROXY_PORT="0")
         self.env.pop("PULO_LIB", None)
 
     def fake(self):
@@ -492,6 +492,52 @@ def run():
             assert "pulo box run" in c.run(*args, code=2).stderr
 
 
+def db():
+    case = Case()
+
+    class Databases(Fake):
+        def route(self, method, path, query, body):
+            def entry(workspace, island, project, service, kind):
+                return {"workspace": workspace, "island": island, "project": project, "service": service, "kind": kind, "port": 5432, "running": True, "note": ""}
+            if (method, path) == ("GET", "/v1/dbs"):
+                return 200, {"dbs": [entry(1, "a", "notes", "db", "postgres"), entry(1, "a", "notes", "cache", "redis"),
+                                     entry(2, "a", "blog", "db", "postgres"), entry(0, "", "", "old", "postgres")]}
+            if (method, path) == ("POST", "/v1/dbs/jobs"):
+                failed = body["sql"] == "nope"
+                column = {"name": "n\x1b[31m", "kind": "text", "null": True, "key": True, "refers": "", "default": ""}
+                table = {"schema": "public", "name": "people", "kind": "table", "rows": 3, "columns": [column], "indexes": []}
+                return 202, {"id": 4, "status": "failed" if failed else "done", "columns": [] if body["kind"] == "schema" else [column],
+                             "rows": [[{"text": "one\ntwo\x1b]0;x\x07", "null": False, "cut": False}], [{"text": "", "null": True, "cut": False}]],
+                             "more": True, "next": "", "affected": 0, "ms": 1, "tables": [table] if body["kind"] == "schema" else [],
+                             "error": "It broke." if failed else "", "hint": "Mend it." if failed else "", "note": "Some rows may be missing."}
+            if (method, path) == ("POST", "/v1/dbs/saved"):
+                return 201, entry(0, "", "", body["name"], "postgres")
+            if method == "DELETE" and path.startswith("/v1/dbs/saved/"):
+                return 200, {"dbs": []}
+            return super().route(method, path, query, body)
+
+    with Databases(case.home + "/pulo.sock", case.root) as fake:
+        listed = case.run("db").stdout
+        assert "a/db" in listed and "a/cache" in listed and "old" in listed and "saved" in listed, listed
+        assert "old" not in case.run("db", "a").stdout
+        schema = case.run("db", "schema", "a/db").stdout
+        assert "public.people" in schema and "key" in schema and "\x1b" not in schema, schema
+        out = case.run("db", "query", "a/db", "select 1").stdout
+        assert "one two" in out and "NULL" in out and "there are more" in out and "may be missing" in out and "\x1b" not in out, out
+        assert json.loads(case.run("db", "query", "old", "select 1", "--write", "--json").stdout)["id"] == 4
+        sent = posted(fake, "/dbs/jobs")
+        # The island of this folder's project, of two called `a`.
+        assert [(b["workspace"], b["service"], b["kind"], b["write"]) for b in sent] == [(1, "db", "schema", False), (1, "db", "query", False), (0, "old", "query", True)], sent
+        assert "It broke. Mend it." in case.run("db", "query", "a/db", "nope", code=1).stderr
+        assert "a/db or a/cache" in case.run("db", "schema", "a", code=1).stderr
+        assert "no database" in case.run("db", "query", "zzz", "select 1", code=1).stderr
+        case.run("db", "query", "a/db", code=2)
+        done = subprocess.run([PULO, "db", "add", "shop"], env=case.env, input=b"postgres://u:pw@localhost/x\n", capture_output=True, timeout=10)
+        assert done.returncode == 0 and posted(fake, "/dbs/saved") == [{"name": "shop", "url": "postgres://u:pw@localhost/x"}], done
+        case.run("db", "add", "shop", code=1)
+        case.run("db", "rm", "shop")
+
+
 def k8s():
     c = Case()
     with c.fake() as fake:
@@ -791,7 +837,7 @@ def doctor():
 
 
 CASES = [tools, doctor, init_private, init_meanwhile, init, connect, connect_keeps, connect_formats, refuse, links, ask, on_path, symlinked_program, json_connect,
-         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci, k8s]
+         trust, new, failing, reading, changing, logs, run, stats, settings, hostile, vanishing, daemon, usage, islands, ci, k8s, db]
 
 
 def cleanup():

@@ -212,6 +212,44 @@ What the Mac has for projects, and what trusted projects lack. Pulo only looks, 
 - `install` runs exactly `how.command` for that tool in that project, as you, never with `sudo`; `not_found` when the project doesn't lack it, `workspace_busy` while another install runs. Its `status` is `running`, `done`, `failed` or `stopped`, and `lines` are the last 200 it said. It is `done` only when a new look no longer finds the tool missing. One that needs a password fails and says to run the command in Terminal. Stopping ends the manager; what it had already done stays.
 - Without a manager, nothing is installed: Pulo doesn't install Homebrew by itself.
 
+## Databases
+
+The islands' Postgres and Redis (or Valkey), and connections you saved to others on this Mac. Jobs run one to a process, so a slow query holds nothing up. Never through `psql`.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/dbs` | | `{"dbs": [Db]}` |
+| `POST /v1/dbs/jobs` | Order | 202 Job, `running` |
+| `GET /v1/dbs/jobs/{id}` | | Job |
+| `POST /v1/dbs/jobs/{id}/stop` | | Job; also cancels the query in Postgres. One that has ended is left as it was |
+| `POST /v1/dbs/saved` | `{"name", "url"}` | 201 Db; saving a name again replaces it |
+| `DELETE /v1/dbs/saved/{name}` | | `{"dbs": [Db]}` |
+
+**Db**: `{"workspace", "island", "project", "service", "kind", "port", "running", "note"}`. `kind` is `postgres`, `redis` or `other` (MySQL and the like, which `note` explains). A saved connection has `workspace` 0 and its name as `service`; `running` says whether something listens on its port.
+
+A saved `url` is `postgres://user:password@localhost:5432/name` or `redis://user:password@localhost:6379/0`, on `localhost`, `127.0.0.1` or `::1` only, without TLS (Blood's isn't audited, so nothing leaves this Mac). The only setting it takes is `sslmode=disable`; anything else is `invalid_request`. The password goes to `secrets.json` in Pulo's folder (mode 600) and is never given out again.
+
+**Order**: `{"workspace", "service", "kind", "table", "sql", "filter", "sort", "down", "offset", "limit", "write", "changes"}`; all but `kind` may be left out, and `service` too when the island has one database to browse.
+
+| `kind` | On | Does |
+| --- | --- | --- |
+| `schema` | Postgres | `tables`: `{"schema", "name", "kind", "rows", "columns", "indexes"}`, at most 500. `rows` is an estimate, -1 unknown |
+| `rows` | Postgres | A page of `table` (`schema.name`), from `offset`, at most `limit` (200). `filter` is a `WHERE` condition, `sort` a column, `down` for descending |
+| `query` | Both | `sql`: one SQL statement, or one command as `redis-cli` reads it |
+| `change` | Postgres | `changes`, all in one transaction: `{"action": "update", "insert" or "delete", "table", "key": [Cell], "set": [Cell]}`, Cell `{"column", "value", "null"}`. An update or delete needs the whole primary key and must touch exactly one row, or nothing is changed |
+| `keys` | Redis | A page of keys matching `filter` (`*`), as `key`, `type`, `ttl`. `table` is the cursor; send `next` for more, `""` at the end |
+| `key` | Redis | What the key `table` holds, from `offset`. The columns' `kind` is the key's type |
+
+**Job**: `{"id", "status", "columns", "rows", "more", "next", "affected", "ms", "tables", "error", "hint", "note"}`. `note` is something to tell the person, such as that rows may be missing, or `""`. `status` is `running`, `done`, `failed` or `stopped`; `error` and `hint` say why. A column is `{"name", "kind", "null", "key", "refers", "default"}` (`refers` is `schema.table.column` for a foreign key), a value `{"text", "null", "cut"}`.
+
+- Without `write`, Postgres runs a `READ ONLY` transaction and takes only `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW` and `EXPLAIN`, one statement at a time. Redis takes only commands that read. `change` needs `write`.
+- A login that is a superuser (or may write files or end sessions on the server) could do more than write tables. So its `query`, its filtered `rows` and any page of a view or a table that isn't a plain stored one run as `pg_read_all_data`, inside a `SECURITY DEFINER` function made in the same transaction and rolled back with it: there the role can't be taken back, not by `SET ROLE`, `set_config` or a function. `current_user` says `pg_read_all_data`. Where the database uses row security that role sees only what its policies give it, and `note` says rows may be missing. Before Postgres 14, or where the role can't be set up, the job fails instead of running unprotected. An unfiltered page of a table, whose SQL is all Pulo's, runs as the login itself.
+- What read-only can't stop: a `SECURITY DEFINER` function already in the database runs with its owner's rights, and a query that gives `dblink` a valid password opens a session of its own, which may write.
+- At most 200 rows a page (`keys` can give a few more), values cut at 4 KB, answers at about 2 MB, and 10 seconds. Eight jobs run at a time, and the last 20 answers are kept.
+- An island's password comes from the service's own settings (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `--requirepass`) and is read by the job's process.
+- An island that isn't running answers `step_failed`. A server that asks for an md5 password can't be opened; the job says how to store it as `scram-sha-256`.
+- `pulo db` and the MCP tools `db_schema` and `db_query` use these calls. The MCP tools reach the databases of the session's own island only, never saved connections.
+
 ## Kubernetes
 
 One small cluster (`packages/cluster`) in a VM of 2 GB, made at its first use.

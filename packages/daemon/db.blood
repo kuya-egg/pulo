@@ -1,0 +1,347 @@
+/// `/v1/dbs`: the islands' databases and saved connections, and jobs on them. Each job is a worker
+/// of its own (`pulo daemon db ID`), so a slow query holds nothing up. Passwords are read from the
+/// island's own settings by the worker, and are never in a request, an argument or a log.
+namespace daemon
+
+/// How long a job may take in all. Each statement is also limited by the database itself.
+const DB_JOB_MS: i64 = 15_000
+const DB_JOBS_RUNNING: u64 = 8
+/// Answers kept, the newest.
+const DB_JOBS_KEPT: i64 = 20
+
+@derive(std.Json) @std.Json(deny_unknown_fields) struct DbOrderBody {
+    workspace: i64 = 0
+    service: str = ""
+    kind: str
+    table: str = ""
+    sql: str = ""
+    filter: str = ""
+    sort: str = ""
+    down: bool = false
+    offset: i64 = 0
+    limit: i64 = 0
+    write: bool = false
+    changes: Vec<client.DbChange> = []
+}
+
+struct DbRow { id: i64, status: str, at_ms: i64, pid: i64, started: i64, backend: i64, body: str, answer: str }
+
+fn db_rows(home: str, clause: str, params: Vec<bsqlite.OwnedVal>) -> Vec<DbRow> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, status, at_ms, pid, started, backend, body, answer FROM db_jobs $clause", params)?
+    let out: Vec<DbRow> = []
+    for i in 0..rows.len() {
+        out.push(DbRow {
+            id: int_at(rows, i, 0), status: text_at(rows, i, 1), at_ms: int_at(rows, i, 2), pid: int_at(rows, i, 3), started: int_at(rows, i, 4)
+            backend: int_at(rows, i, 5), body: text_at(rows, i, 6), answer: text_at(rows, i, 7)
+        })
+    }
+    out
+}
+
+fn db_row(home: str, id: i64) -> DbRow needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for r in move db_rows(home, "WHERE id = ?", [num(id)])? { return move r }
+    fail oops(404, "not_found", "There is no database job number $id.", "Old answers aren't kept; run it again.")
+}
+
+/// Writes a job's end, unless it already has one.
+fn end_db_job(home: str, id: i64, job: client.DbJob) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    change(home, "UPDATE db_jobs SET status = ?, answer = ? WHERE id = ? AND status = 'running'", [txt(job.status), txt(std.json.encode(job)), num(id)])? > 0
+}
+
+fn failed_job(status: str, error: str, hint: str) -> client.DbJob {
+    let job = dbclient.empty_job()
+    job.status = status.clone()
+    job.error = error.clone()
+    job.hint = hint.clone()
+    move job
+}
+
+/// Ends a job from outside: its worker goes, and a canceller tells Postgres to stop the query.
+fn cut_db_job(home: str, lib: str, r: DbRow, job: client.DbJob)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    // Written first: a worker we killed isn't one that broke.
+    if !end_db_job(home, r.id, job)? { return }
+    kill_group(r.pid, r.started)
+    // Read again: it may have connected while we looked.
+    if db_row(home, r.id)?.backend > 0 { spawn_gated(home, lib, "dbstop", r.id, "UPDATE db_jobs SET pid = ?3 WHERE ?1 < 0 AND ?2 < 0")? }
+}
+
+/// Ends jobs whose time is up or whose worker is gone.
+fn check_db_jobs(home: str, lib: str)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    for r in db_rows(home, "WHERE status = 'running'", [])? {
+        if now_ms() - r.at_ms > DB_JOB_MS {
+            cut_db_job(home, lib, r, failed_job("failed", "It took longer than 10 seconds and was stopped.", "Narrow it with a filter or LIMIT."))?
+        } else {
+            // A worker that couldn't be started has no process.
+            let gone = if r.pid == 0 { now_ms() - r.at_ms > 5000 } else { !alive_as(r.pid, r.started) }
+            // Its query may still be running, so that is cancelled too.
+            if gone { cut_db_job(home, lib, r, failed_job("failed", "The job's process ended without an answer.", "Try again. If it keeps happening, see daemon.log in Pulo's folder."))? }
+        }
+    }
+}
+
+fn db_job_shown(r: DbRow) -> client.DbJob {
+    let job = std.json.decode<client.DbJob>(r.answer) catch { std.json.Bad { .. } => { dbclient.empty_job() } }
+    job.id = r.id
+    job.status = r.status.clone()
+    move job
+}
+
+/// Which database a service is, from its image: `postgres`, `redis`, `other`, or "" for no database.
+fn db_kind(image: str) -> str {
+    match database_name(image) {
+        "" => ""
+        "PostgreSQL" => "postgres"
+        "Redis" | "Valkey" => "redis"
+        _ => "other"
+    }
+}
+
+fn db_note(image: str) -> str {
+    if db_kind(image) == "other" { "Pulo can browse Postgres and Redis or Valkey, not ${database_name(image)} yet." } else { "" }
+}
+
+fn island_dbs(home: str, w: Ws, project: str, mut out: Vec<client.Db>) needs { std.os.Libc, std.sys.Fs } {
+    // One still being created has no services yet.
+    let spec = try boxes.spec(home, box_id(w.id))
+    let .Ok(s) = spec else { return }
+    for service in s.services {
+        let kind = db_kind(service.image)
+        if kind == "" { continue }
+        let port: i64 = if service.ports.is_empty() { 0 } else { service.ports[0].host.to_i64() }
+        let running = port != 0 && w.state != "stopped" && listening(port)
+        out.push(client.Db { workspace: w.id, island: w.name.clone(), project: project.clone(), service: service.name.clone(), kind: move kind, port: port, running: running, note: db_note(service.image) })
+    }
+}
+
+const SAVED: str = "SELECT name, kind, host, port, user, database FROM db_saved"
+
+fn saved_target(rows: bsqlite.RowSet, i: u64) -> (str, dbclient.Target) {
+    (text_at(rows, i, 0), dbclient.Target { kind: text_at(rows, i, 1), host: text_at(rows, i, 2), port: int_at(rows, i, 3).to_u16(), user: text_at(rows, i, 4), database: text_at(rows, i, 5) })
+}
+
+fn saved_db(name: str, kind: str, port: i64) -> client.Db needs { std.os.Libc } {
+    client.Db { workspace: 0, island: "", project: "", service: name.clone(), kind: kind.clone(), port: port, running: listening(port), note: "" }
+}
+
+fn db_list(home: str) -> client.DbList needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let out: Vec<client.Db> = []
+    let owners = projects(home)?
+    for w in islands(home)? {
+        let project = ""
+        for p in owners { if p.id == w.project { project = p.name.clone() } }
+        island_dbs(home, w, project, mut out)
+    }
+    let rows = query(home, "$SAVED ORDER BY name", [])?
+    for i in 0..rows.len() {
+        let found = saved_target(rows, i)
+        out.push(saved_db(found.0, found.1.kind, found.1.port.to_i64()))
+    }
+    client.DbList { dbs: move out }
+}
+
+/// The first of `names` the service is given, or "".
+fn service_env(s: engine.Service, names: [str]) -> str {
+    for name in names {
+        for entry in s.env {
+            if entry.starts_with("$name=") { return entry[name.len() + 1..entry.len()].clone() }
+        }
+    }
+    ""
+}
+
+/// What `--requirepass` is given in a list of flags.
+fn requirepass(words: Vec<str>) -> str {
+    for i in 0..words.len() {
+        if words[i] == "--requirepass" && i + 1 < words.len() { return words[i + 1].replace("\"", "").replace("'", "") }
+    }
+    ""
+}
+
+/// How to reach a service, from what its own container is given.
+fn service_target(s: engine.Service, kind: str) -> dbclient.Target {
+    let port: u16 = if s.ports.is_empty() { 0 } else { s.ports[0].host }
+    if kind == "postgres" {
+        let user = service_env(s, ["POSTGRES_USER", "POSTGRESQL_USERNAME"])
+        if user == "" { user = "postgres" }
+        let database = service_env(s, ["POSTGRES_DB", "POSTGRESQL_DATABASE"])
+        if database == "" { database = user.clone() }
+        return dbclient.Target { kind: "postgres", port: port, user: move user, password: service_env(s, ["POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD"]), database: move database }
+    }
+    let password = service_env(s, ["REDIS_PASSWORD", "VALKEY_PASSWORD"])
+    for name in ["REDIS_ARGS", "VALKEY_EXTRA_FLAGS", "REDIS_EXTRA_FLAGS"] {
+        if password == "" { password = requirepass(service_env(s, [name.clone()]).split(" ")) }
+    }
+    if password == "" { password = requirepass(s.command.clone()) }
+    dbclient.Target { kind: "redis", port: port, password: move password }
+}
+
+/// The database a job is for, with the service's name when the order left it out.
+fn db_target(home: str, workspace: i64, service: str) -> (str, dbclient.Target) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if workspace == 0 {
+        let rows = query(home, "$SAVED WHERE name = ?", [txt(service)])?
+        if rows.len() == 0 { fail oops(404, "not_found", "There is no saved connection called \"$service\".", "Save it first, or give an island's number.") }
+        let found = saved_target(rows, 0)
+        let t = found.1.clone()
+        t.password = saved_password(home, service)?
+        return (service.clone(), move t)
+    }
+    let w = island(home, workspace)?
+    let spec = box_spec(home, box_id(w.id))?
+    let dbs = spec.services.filter { s => db_kind(s.image) != "" }
+    let wanted = service.clone()
+    if wanted == "" {
+        let browsable = dbs.filter { s => db_kind(s.image) != "other" }
+        if browsable.len() != 1 { fail oops(422, "invalid_request", "${w.name} has ${browsable.len()} databases to browse.", "Say which with \"service\"; 'GET /v1/dbs' lists them.") }
+        wanted = browsable[0].name.clone()
+    }
+    for s in dbs {
+        if s.name != wanted { continue }
+        let kind = db_kind(s.image)
+        if kind == "other" { fail oops(422, "unsupported", db_note(s.image), "Use its own tools for this one.") }
+        if s.ports.is_empty() { fail oops(422, "unsupported", "$wanted has no port.", "Give it a port in pulo.yaml.") }
+        if w.state == "stopped" || !listening(s.ports[0].host.to_i64()) { fail oops(409, "step_failed", "${w.name}'s $wanted isn't running.", "Start the island: 'pulo start ${w.name}'.") }
+        return (move wanted, service_target(s, kind))
+    }
+    fail oops(404, "not_found", "${w.name} has no database called \"$wanted\".", "'GET /v1/dbs' lists them.")
+}
+
+fn start_db_job(home: str, lib: str, b: DbOrderBody) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let found = db_target(home, b.workspace, b.service)?
+    let target = found.1.kind.clone()
+    let kinds: Vec<str> = if target == "postgres" { ["schema", "rows", "query", "change"] } else { ["query", "keys", "key"] }
+    if !kinds.contains(b.kind) {
+        fail oops(422, "invalid_request", "A $target database has no \"${b.kind}\" jobs.", "Use ${std.text.join(kinds, ", ")}.")
+    }
+    check_db_jobs(home, lib)?
+    if db_rows(home, "WHERE status = 'running'", [])?.len() >= DB_JOBS_RUNNING {
+        fail oops(409, "over_limit", "$DB_JOBS_RUNNING database jobs are running already.", "Wait for one to finish, or stop it.")
+    }
+    let order = client.DbOrder {
+        workspace: b.workspace, service: found.0.clone(), kind: b.kind.clone(), table: b.table.clone(), sql: b.sql.clone(), filter: b.filter.clone(), sort: b.sort.clone()
+        down: b.down, offset: b.offset, limit: b.limit, write: b.write, changes: b.changes.clone()
+    }
+    let db = open(home)?
+    defer bsqlite.Database.close(move db)
+    let id = db.transaction_immediate { tx =>
+        let next = tx.query("SELECT coalesce(max(id), 0) + 1 FROM db_jobs")?
+        let id = int_at(next, 0, 0)
+        let _ = tx.exec_params("INSERT INTO db_jobs (id, status, at_ms, body) VALUES (?, 'running', ?, ?)", [num(id), num(now_ms()), txt(std.json.encode(order))])?
+        let _ = tx.exec_params("DELETE FROM db_jobs WHERE status <> 'running' AND id <= ?", [num(id - DB_JOBS_KEPT)])?
+        id
+    } catch { e => { fail records(e) } }
+    spawn_gated(home, lib, "db", id, "UPDATE db_jobs SET pid = ?, started = ? WHERE id = ?")?
+    http.Response.json(202, db_job_shown(db_row(home, id)?))
+}
+
+fn save_db(home: str, b: client.DbSaved) -> http.Response needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    if !is_name(b.name) { fail oops(422, "invalid_name", "\"${b.name}\" can't be a connection's name.", "Use up to 31 lower-case letters, digits and dashes, starting with a letter.") }
+    let t = dbclient.address(b.url) catch { dbclient.Failure { error, hint } => { fail oops(422, "invalid_request", error, hint) } }
+    keep_password(home, b.name, t.password)?
+    let _ = change(home, "INSERT OR REPLACE INTO db_saved (name, kind, host, port, user, database) VALUES (?, ?, ?, ?, ?, ?)", [txt(b.name), txt(t.kind), txt(t.host), num(t.port.to_i64()), txt(t.user), txt(t.database)])?
+    http.Response.json(201, saved_db(b.name, t.kind, t.port.to_i64()))
+}
+
+fn db_api(home: str, lib: str, req: http.Request) -> http.Response
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    match req.route_id {
+        56 => http.Response.json(200, db_list(home)?)
+        57 => start_db_job(home, lib, body<DbOrderBody>(req, "{\"workspace\": 1, \"service\": \"db\", \"kind\": \"query\", \"sql\": \"select 1\"}")?)?
+        58 => {
+            check_db_jobs(home, lib)?
+            http.Response.json(200, db_job_shown(db_row(home, number(req, 0))?))
+        }
+        59 => {
+            cut_db_job(home, lib, db_row(home, number(req, 0))?, failed_job("stopped", "Stopped.", ""))?
+            http.Response.json(200, db_job_shown(db_row(home, number(req, 0))?))
+        }
+        60 => save_db(home, body<client.DbSaved>(req, "{\"name\": \"shop\", \"url\": \"postgres://user:password@localhost:5432/shop\"}")?)?
+        _ => {
+            let name = req.param(0) ?? ""
+            if change(home, "DELETE FROM db_saved WHERE name = ?", [txt(name)])? == 0 {
+                fail oops(404, "not_found", "There is no saved connection called \"$name\".", "'GET /v1/dbs' lists them.")
+            }
+            keep_password(home, name, "")?
+            http.Response.json(200, db_list(home)?)
+        }
+    }
+}
+
+/// The worker's part: runs the job and writes its answer.
+fn run_db_job(home: str, id: i64)
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { Oops } {
+    let r = db_row(home, id)?
+    if r.status != "running" { return }
+    let began = now_ms()
+    let order = std.json.decode<client.DbOrder>(r.body) catch { std.json.Bad { .. } => { fail internal("The job couldn't be read.") } }
+    let found = db_target(home, order.workspace, order.service)?
+    let job = match move run_on(home, id, found.1, order)? {
+        .Ok(job) => move job
+        .Err(e) => failed_job("failed", e.error, e.hint)
+    }
+    job.ms = now_ms() - began
+    let _ = end_db_job(home, id, job)?
+}
+
+/// Connects and runs the job. The outer failure is Pulo's own, the inner one the database's.
+fn run_on(home: str, id: i64, target: dbclient.Target, order: client.DbOrder) -> Result<client.DbJob, dbclient.Failure>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { Oops } {
+    if target.kind == "redis" {
+        return try {
+            let s = dbclient.redis_open(target)?
+            let done: Result<client.DbJob, dbclient.Failure> = try { .Ok(s.run(order)?) } catch { e => .Err(move e) }
+            s.close()
+            move done
+        } catch { e => .Err(move e) }
+    }
+    let opened: Result<dbclient.PgSession, dbclient.Failure> = try { .Ok(dbclient.pg_open(target)?) } catch { e => .Err(move e) }
+    let s = match move opened { .Ok(s) => move s, .Err(e) => { return .Err(move e) } }
+    // Written before anything runs, so stopping the job knows what to cancel.
+    let noted = try change(home, "UPDATE db_jobs SET backend = ? WHERE id = ? AND status = 'running'", [num(s.backend()), num(id)])
+    if !(noted is .Ok(n) && n > 0) {
+        s.close()
+        return .Ok(failed_job("stopped", "Stopped.", ""))
+    }
+    let done: Result<client.DbJob, dbclient.Failure> = try { .Ok(s.run(order)?) } catch { e => .Err(move e) }
+    s.close()
+    move done
+}
+
+/// `pulo daemon db ID` runs a job and `pulo daemon dbstop ID` cancels what it left running.
+pub fn db_work(home: str, verb: str, id: i64) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    provide { std.sys.TlsRoots.Live } {
+        try {
+            if verb == "db" {
+                run_db_job(at, id) catch {
+                    // Why is said in the answer, not in the log.
+                    Oops { message, hint, .. } => { let _ = end_db_job(at, id, failed_job("failed", message, hint))? }
+                }
+            } else {
+                let r = db_row(at, id)?
+                let order = std.json.decode<client.DbOrder>(r.body) catch { std.json.Bad { .. } => { fail internal("The job couldn't be read.") } }
+                let found = db_target(at, order.workspace, order.service)?
+                if found.1.kind == "postgres" {
+                    dbclient.pg_cancel(found.1, r.backend) catch { dbclient.Failure { .. } => { fail internal("The query could not be cancelled.") } }
+                }
+            }
+            0u8
+        } catch {
+            Oops { message, .. } => { std.sys.Stdio.eprintln("$verb $id: $message"); 1u8 }
+        }
+    }
+}
+
+test "a redis password is found where the island puts it" {
+    let service = engine.Service { name: "cache", image: "redis:8", digest: "", env: ["REDIS_ARGS=--save 60 1 --requirepass s3cret"], memory_mb: 64, command: [], ports: [] }
+    assert service_target(service, "redis").password == "s3cret"
+    let by_command = engine.Service { name: "cache", image: "valkey/valkey", digest: "", env: [], memory_mb: 64, command: ["valkey-server", "--requirepass", "pw"], ports: [] }
+    assert service_target(by_command, "redis").password == "pw"
+    let pg = engine.Service { name: "db", image: "postgres:18", digest: "", env: ["POSTGRES_PASSWORD=p=w", "POSTGRES_USER=app"], memory_mb: 64, command: [], ports: [] }
+    let t = service_target(pg, "postgres")
+    assert t.user == "app" && t.password == "p=w" && t.database == "app"
+}

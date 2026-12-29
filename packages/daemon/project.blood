@@ -47,20 +47,60 @@ fn secrets_of(home: str, project: str, names: Vec<str>) -> Map<str, str> needs {
         if added {
             let _ = all.remove(project)
             all.insert(project.clone(), mine.clone())
-            let part = "$path.part"
-            std.sys.write_text(part, "")?
-            provide { std.mem.Arena } {
-                let c = std.ffi.CStr.from_str(part) catch { std.Malformed { .. } => { fail internal(message) } }
-                let _ = Sys.chmod(c, 384) catch { std.os.Errno { .. } => { fail internal(message) } }
-            }
-            std.sys.write_text(part, std.json.encode(all))?
-            std.sys.Fs.rename(part, path)?
+            write_secrets(home, path, all)?
         }
         mine
     } catch {
         _ => { fail internal(message) }
     }
 }
+
+/// Replaces the secrets file, which only its owner can read.
+fn write_secrets(home: str, path: str, all: Map<str, Map<str, str>>) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs } fails { Oops, std.sys.IoError } {
+    let message = "secrets.json in Pulo's folder can't be used."
+    let part = "$path.part"
+    std.sys.write_text(part, "")?
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(part) catch { std.Malformed { .. } => { fail internal(message) } }
+        let _ = Sys.chmod(c, 384) catch { std.os.Errno { .. } => { fail internal(message) } }
+    }
+    std.sys.write_text(part, std.json.encode(all))?
+    std.sys.Fs.rename(part, path)?
+}
+
+/// The password of a saved connection, "" for none.
+fn saved_password(home: str, name: str) -> str needs { std.sys.Fs } fails { Oops } {
+    let text = std.sys.Fs.read_text("$home/secrets.json") catch { std.sys.IoError { .. } => { return "" }, std.Malformed { .. } => { fail internal("secrets.json in Pulo's folder can't be used.") } }
+    let all = std.json.decode<Map<str, Map<str, str>>>(text) catch { std.json.Bad { .. } => { fail internal("secrets.json in Pulo's folder can't be used.") } }
+    let .Some(saved) = all.lookup(SAVED_PASSWORDS) else { return "" }
+    saved.lookup(name) ?? ""
+}
+
+/// Keeps a saved connection's password beside the projects', or forgets it when it is "".
+fn keep_password(home: str, name: str, password: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Fs } fails { Oops } {
+    let message = "secrets.json in Pulo's folder can't be used."
+    try {
+        let lock = std.sys.Fs.lock_path("$home/secrets.lock")?
+        defer lock.release()
+        let path = "$home/secrets.json"
+        let all: Map<str, Map<str, str>> = if std.sys.Fs.exists(path)? {
+            let text = std.sys.Fs.read_text(path)?
+            std.json.decode<Map<str, Map<str, str>>>(text) catch { std.json.Bad { .. } => { fail internal(message) } }
+        } else { Map.new<str, Map<str, str>>() }
+        let saved = all.lookup(SAVED_PASSWORDS) ?? Map.new<str, str>()
+        let _ = saved.remove(name)
+        if password != "" { saved.insert(name.clone(), password.clone()) }
+        let _ = all.remove(SAVED_PASSWORDS)
+        all.insert(SAVED_PASSWORDS.clone(), move saved)
+        write_secrets(home, path, all)?
+    } catch {
+        Oops { status, code, message: why, hint } => { fail oops(status, code, why, hint) }
+        _ => { fail internal(message) }
+    }
+}
+
+/// Where saved connections' passwords are kept: no project can have this name.
+const SAVED_PASSWORDS: str = "db:saved"
 
 /// Where one set of services and apps can be reached, for `${...}` in the manifest.
 fn values(secrets: Map<str, str>, services: Vec<engine.Service>, apps: Vec<App>) -> Map<str, str> {

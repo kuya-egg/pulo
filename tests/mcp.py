@@ -21,7 +21,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PULO = os.path.abspath(os.environ.get("PULO_BIN", os.path.join(ROOT, "dist", "pulo")))
 TOOLS = {"island_info", "island_list", "island_create", "island_start", "island_reset", "ports",
          "port_request", "logs", "restart", "run", "stop", "connect", "disconnect", "ci_run", "ci_status", "ci_logs", "ci_stop", "tools_missing",
-         "k8s_apply", "k8s_pods", "k8s_logs", "k8s_reset"}
+         "k8s_apply", "k8s_pods", "k8s_logs", "k8s_reset", "db_schema", "db_query"}
 
 homes = []
 processes = []
@@ -57,7 +57,7 @@ class Mcp:
     """A client of one `pulo mcp`."""
 
     def __init__(self, home, cwd, **env):
-        env = dict(os.environ, PULO_HOME=home, **env)
+        env = dict(os.environ, PULO_HOME=home, PULO_PROXY_PORT="0", **env)
         self.proc = subprocess.Popen([PULO, "mcp"], cwd=cwd, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         processes.append(self.proc)
@@ -151,7 +151,7 @@ def case_catalog():
         tools = {t["name"]: t for t in mcp.ask("tools/list", {})["result"]["tools"]}
         assert set(tools) == TOOLS, set(tools)
         read_only = {n for n, t in tools.items() if t["annotations"]["readOnlyHint"]}
-        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs", "tools_missing", "k8s_pods", "k8s_logs"}, read_only
+        assert read_only == {"island_info", "island_list", "ports", "logs", "ci_status", "ci_logs", "tools_missing", "k8s_pods", "k8s_logs", "db_schema"}, read_only
         assert tools["island_reset"]["annotations"]["destructiveHint"] is True
         assert tools["island_create"]["annotations"]["destructiveHint"] is False
         # Without a project, ports still works and everything else says why.
@@ -392,6 +392,47 @@ def case_ci():
         text, shown = mcp.call("ci_run")
         assert shown["done"] is False and "ci_status with run 3" in text, text
         assert mcp.call("ci_stop", run=3)[1]["run"]["status"] == "stopped"
+        mcp.close()
+
+
+def case_db():
+    """db_query and db_schema reach the databases of the session's own island only."""
+    home = new_home()
+
+    def db(workspace, island, service, kind):
+        return {"workspace": workspace, "island": island, "project": "notes" if island else "", "service": service, "kind": kind,
+                "port": 5, "running": True, "note": "Not one of ours." if kind == "other" else ""}
+
+    class Databases(Daemon):
+        def route(self, method, path, query, body):
+            if (method, path) == ("GET", "/v1/dbs"):
+                return 200, {"dbs": [db(1, "mine", "db", "postgres"), db(1, "mine", "cache", "redis"), db(1, "mine", "old", "other"),
+                                     db(2, "theirs", "vault", "postgres"), db(0, "", "saved", "postgres")]}
+            if (method, path) == ("POST", "/v1/dbs/jobs"):
+                value = {"text": "h\x1b[31mi", "null": False, "cut": False}
+                return 202, {"id": 7, "status": "done", "columns": [{"name": "n", "kind": "text", "null": True, "key": False, "refers": "", "default": ""}],
+                             "rows": [[value]], "more": False, "next": "", "affected": 0, "ms": 1, "tables": [], "error": "", "hint": "",
+                             "note": "Some rows may be missing."}
+            return super().route(method, path, query, body)
+
+    with Databases(home) as daemon:
+        mine = daemon.add("mine", kept=True)
+        daemon.add("theirs")
+        mcp = Mcp(home, mine["path"])
+        text, shown = mcp.call("db_query", sql="select 1", service="db")
+        assert "hi" in text and "\x1b" not in text and "may be missing" in text and shown["island"] == "mine" and shown["job"]["rows"], text
+        mcp.call("db_query", sql="GET a", service="cache", write=True)
+        mcp.call("db_schema", service="db")
+        mcp.call("db_schema", service="cache")
+        sent = daemon.bodies("/dbs/jobs")
+        assert [(b["workspace"], b["service"], b["kind"], b["write"]) for b in sent] == [
+            (1, "db", "query", False), (1, "cache", "query", True), (1, "db", "schema", False), (1, "cache", "keys", False)], sent
+        assert "db, cache" in mcp.refused("db_query", sql="select 1")[0]
+        assert "Not one of ours" in mcp.refused("db_query", sql="select 1", service="old")[0]
+        for arguments in ({"island": "theirs", "service": "vault"}, {"service": "vault"}, {"service": "saved"}, {"service": "theirs/vault"}):
+            mcp.refused("db_query", sql="select 1", write=True, **arguments)
+            mcp.refused("db_schema", **arguments)
+        assert len(daemon.bodies("/dbs/jobs")) == 4
         mcp.close()
 
 

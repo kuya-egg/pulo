@@ -313,7 +313,7 @@ class Pulo:
             sh("git", "add", "pulo.yaml", ".gitignore", "db", cwd=self.repo)
             sh("git", "commit", "-qm", "first", cwd=self.repo)
         self.env = dict(os.environ, PULO_HOME=self.home, PULO_LIB=lib or f"{self.base}/lib", PULO_FIRST_PORT=str(first),
-                        PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), LANGUAGE="de", LC_ALL="de_DE.UTF-8",
+                        PULO_GRACE_MS=str(grace), PULO_HEALTH_MS=str(health), PULO_PROXY_PORT="0", LANGUAGE="de", LC_ALL="de_DE.UTF-8",
                         PULO_MACOS_DIR=f"{self.base}/macos")  # never this Mac's base
         if not lib:
             self.env["PULO_TEST_ENGINE"] = f"{TOOLS}/engine.py"
@@ -2110,6 +2110,64 @@ def attempt(case):
         at = [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.filename == __file__]
         print(f"FAIL  {case.__name__[5:]} (lines {at}): {type(e).__name__}: {str(e)[:3000]}", flush=True)
         return False
+
+
+def case_dbs():
+    """What the database calls answer without a database: tests/db.py has the real ones."""
+    p = Pulo("dbs", 49550)
+    p.open()
+    w = p.new("a")
+    listed = p.ok("GET", "/v1/dbs")["dbs"]
+    assert [(d["workspace"], d["island"], d["project"], d["service"], d["kind"], d["running"]) for d in listed] == [(w["id"], "a", "demo", "db", "postgres", True)], listed
+    for url in ["postgres://u:hunter2-long@example.com/x", "redis://10.1.1.1", "rediss://localhost", "mysql://u:hunter2-long@localhost/x", "nonsense"]:
+        assert "hunter2" not in json.dumps(p.refused("invalid_request", "POST", "/v1/dbs/saved", {"name": "far", "url": url}))
+    p.refused("invalid_name", "POST", "/v1/dbs/saved", {"name": "../x", "url": "redis://localhost"})
+
+    quiet = socket.socket()  # takes connections and never says anything
+    quiet.bind(("127.0.0.1", 0))
+    quiet.listen(64)
+    url = f"postgres://u:hunter2-long@127.0.0.1:{quiet.getsockname()[1]}/x"
+    saved = p.ok("POST", "/v1/dbs/saved", {"name": "quiet", "url": url})
+    assert saved["workspace"] == 0 and saved["kind"] == "postgres" and saved["running"] and "hunter2" not in json.dumps(p.ok("GET", "/v1/dbs")), saved
+    with open(f"{p.home}/secrets.json") as f:
+        assert json.load(f)["db:saved"] == {"quiet": "hunter2-long"}
+    assert os.stat(f"{p.home}/secrets.json").st_mode & 0o777 == 0o600
+    order = {"workspace": 0, "service": "quiet", "kind": "query", "sql": "select 1"}
+
+    def ended(job):
+        return until("the job ends", lambda: (lambda j: j if j["status"] != "running" else None)(p.ok("GET", f"/v1/dbs/jobs/{job['id']}")), 12)
+
+    jobs = [p.ok("POST", "/v1/dbs/jobs", order) for _ in range(8)]
+    assert jobs[0]["status"] == "running"
+    p.refused("over_limit", "POST", "/v1/dbs/jobs", order)
+    began = time.time()
+    p.ok("GET", "/v1/status")
+    assert time.time() - began < 0.5
+    for job in jobs[1:]:
+        assert p.ok("POST", f"/v1/dbs/jobs/{job['id']}/stop")["status"] == "stopped"
+    pid = int(p.sql(f"SELECT pid FROM db_jobs WHERE id = {jobs[0]['id']}"))
+    os.kill(pid, signal.SIGKILL)
+    killed = ended(jobs[0])
+    assert killed["status"] == "failed" and "without an answer" in killed["error"], killed
+    silent = ended(p.ok("POST", "/v1/dbs/jobs", order))
+    assert silent["status"] == "failed" and silent["error"] and silent["hint"] and "hunter2" not in json.dumps(silent), silent
+    assert p.ok("POST", f"/v1/dbs/jobs/{silent['id']}/stop")["status"] == "failed", "an ended job stays as it ended"
+
+    p.refused("not_found", "GET", "/v1/dbs/jobs/999999")
+    p.refused("not_found", "POST", "/v1/dbs/jobs", {"workspace": 0, "service": "nope", "kind": "query"})
+    p.refused("invalid_request", "POST", "/v1/dbs/jobs", {"workspace": w["id"], "service": "db", "kind": "keys"})
+    p.refused("invalid_request", "POST", "/v1/dbs/jobs", {"workspace": w["id"], "service": "db", "kind": "query", "password": "x"})
+    assert p.ok("DELETE", "/v1/dbs/saved/quiet")["dbs"][-1]["service"] == "db"
+    p.refused("not_found", "DELETE", "/v1/dbs/saved/quiet")
+    with open(f"{p.home}/secrets.json") as f:
+        assert "hunter2" not in f.read()
+    with open(f"{p.home}/daemon.log") as f:
+        assert "hunter2" not in f.read()
+    p.act(w["id"], "stop")
+    p.refused("step_failed", "POST", "/v1/dbs/jobs", {"workspace": w["id"], "service": "db", "kind": "schema"})
+    p.act(w["id"], "destroy", {"force": True})
+    p.nothing_left()
+    quiet.close()
 
 
 def clean():

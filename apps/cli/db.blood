@@ -1,0 +1,217 @@
+/// `pulo db`: the islands' databases and the saved connections. The daemon does the work; a job is
+/// asked for and then looked at until it ends.
+namespace pulo
+
+const DB_POLL_MS: i64 = 50
+/// Longer than the daemon lets a job run.
+const DB_WAIT_NS: u64 = 30_000_000_000
+/// How much of a long value a table shows; --json has it all.
+const DB_CELL: u64 = 60
+
+const DB_USAGE: str = "pulo db [NAME] | schema NAME[/SERVICE] | query NAME[/SERVICE] SQL [--write] | add NAME | rm NAME"
+
+/// What follows `pulo db`.
+fn parse_db(a: [str]) -> IslandCommand {
+    let words: Vec<str> = []
+    let json = false
+    let write = false
+    for i in 0..a.len() {
+        if a[i] == "--json" { json = true }
+        else if a[i] == "--write" { write = true }
+        else { words.push(a[i].clone()) }
+    }
+    let verb = if words.is_empty() { "list" } else { match words[0] { "schema" => "schema", "query" => "query", "add" => "add", "rm" => "rm", _ => "list" } }
+    let ok = match verb {
+        "list" => words.len() <= 1 && (words.is_empty() || !words[0].starts_with("-"))
+        "query" => words.len() == 3
+        _ => words.len() == 2
+    }
+    if !ok || (write && verb != "query") { return IslandCommand { action: wrong(if verb == "query" { "pulo db query NAME[/SERVICE] SQL [--write], with the SQL in quotes" } else { DB_USAGE }), json: false } }
+    let name = if verb == "list" { if words.is_empty() { "" } else { words[0].clone() } } else { words[1].clone() }
+    let sql = if verb == "query" { words[2].clone() } else { "" }
+    IslandCommand { action: Action.Db { verb: verb, name: name, sql: sql, write: write }, json: json }
+}
+
+/// Which database `NAME[/SERVICE]` means: an island's, or else a saved connection. Of islands with
+/// one name in several projects, the one of the project `here` is meant, or `project/NAME` says it.
+fn chosen_dbs(dbs: Vec<client.Db>, here: str, wanted: str) -> Vec<client.Db> fails { client.Trouble } {
+    let parts = wanted.split("/")
+    let project = ""
+    let name = parts[0].clone()
+    let service = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if parts.len() == 3 { project = parts[0].clone(); name = parts[1].clone(); service = parts[2].clone() }
+    let named = dbs.filter { d => d.workspace != 0 && d.island == name && (project == "" || d.project == project) && (service == "" || d.service == service) }
+    // `project/island` without a service.
+    if named.is_empty() && parts.len() == 2 { named = dbs.filter { d => d.workspace != 0 && d.project == parts[0] && d.island == parts[1] } }
+    if (named.any { d => d.project == here }) { named.retain { d => d.project == here } }
+    if named.is_empty() && parts.len() == 1 { named = dbs.filter { d => d.workspace == 0 && d.service == name } }
+    if named.is_empty() { fail client.trouble("There is no database called ${client.clean(wanted, false)}. 'pulo db' lists them.") }
+    if (named.any { d => d.project != named[0].project }) { fail client.trouble("Several projects have an island called ${client.clean(name, false)}: say PROJECT/ISLAND/SERVICE.") }
+    move named
+}
+
+/// The one of `chosen` a job is for.
+fn one_db(chosen: Vec<client.Db>, wanted: str) -> client.Db fails { client.Trouble } {
+    let open = chosen.filter { d => d.kind != "other" }
+    if open.len() == 1 { return open[0].clone() }
+    if open.is_empty() { fail client.trouble(client.clean(chosen[0].note, false)) }
+    let names: Vec<str> = []
+    for d in open { names.push("${wanted}/${d.service}") }
+    fail client.trouble("${client.clean(wanted, false)} has several databases: say ${client.clean(std.text.join(names, " or "), false)}.")
+}
+
+fn db_order(db: client.Db, kind: str, sql: str, write: bool) -> client.DbOrder {
+    client.DbOrder { workspace: db.workspace, service: db.service.clone(), kind: kind.clone(), table: "", sql: sql.clone(), filter: "", sort: "", down: false, offset: 0, limit: 0, write: write, changes: [] }
+}
+
+/// Asks for a job and waits until it has ended. Also gives what the daemon sent, for --json.
+fn db_job(socket: str, order: client.DbOrder) -> (client.DbJob, str) needs { std.os.Libc, std.sys.Clock } fails { client.Trouble } {
+    let body = client.call(socket, "POST", "/v1/dbs/jobs", std.json.encode(order))?
+    let job = client.decode<client.DbJob>(body)?
+    let until = std.perf.now_ns() + DB_WAIT_NS
+    while job.status == "running" {
+        if std.perf.now_ns() > until { fail client.trouble("The database job didn't end. See daemon.log in Pulo's folder.") }
+        std.time.sleep(std.time.millis(DB_POLL_MS))
+        body = client.call(socket, "GET", "/v1/dbs/jobs/${job.id}", "")?
+        job = client.decode<client.DbJob>(body)?
+    }
+    (move job, move body)
+}
+
+fn db_failed(job: client.DbJob, body: str) -> client.Trouble {
+    client.Trouble { code: 1, why: "${job.error} ${job.hint}".trim().clone(), body: body.clone() }
+}
+
+fn cell_text(v: client.DbValue) -> str {
+    if v.null { return "NULL" }
+    if v.text.len() > DB_CELL { return "${v.text[0..v.text.floor_char_boundary(DB_CELL)]}…" }
+    if v.cut { "${v.text}…" } else { v.text.clone() }
+}
+
+/// A result as a table, with what there is to know about it.
+fn result_text(job: client.DbJob) -> str {
+    let out = ""
+    if !job.columns.is_empty() {
+        let head: Vec<str> = []
+        for c in job.columns { head.push(c.name.clone()) }
+        let rows: Vec<Vec<str>> = [move head]
+        for row in job.rows {
+            let cells: Vec<str> = []
+            for v in row { cells.push(cell_text(v)) }
+            rows.push(move cells)
+        }
+        out = columns(rows)
+        out.push("${job.rows.len()} row(s)${if job.more { ", and there are more" } else { "" }}\n")
+    } else {
+        out = "Done. ${job.affected} row(s) changed.\n"
+    }
+    if job.note != "" { out.push("note: ${job.note}\n") }
+    out
+}
+
+fn schema_text(job: client.DbJob) -> str {
+    if job.tables.is_empty() { return "There are no tables.\n" }
+    let out = ""
+    for t in job.tables {
+        let size = if t.rows < 0 { "" } else { ", about ${t.rows} row(s)" }
+        out.push("${client.clean(t.schema, false)}.${client.clean(t.name, false)}  (${t.kind}$size)\n")
+        let rows: Vec<Vec<str>> = []
+        for c in t.columns {
+            let more: Vec<str> = []
+            if c.key { more.push("key") }
+            if !c.null { more.push("not null") }
+            if c.refers != "" { more.push("-> ${c.refers}") }
+            if c.default != "" { more.push("default ${c.default}") }
+            rows.push(["  ${c.name}", c.kind.clone(), std.text.join(more, ", ")])
+        }
+        out.push(columns(rows))
+    }
+    if job.more { out.push("There is more than this shows.\n") }
+    out
+}
+
+fn dbs_text(dbs: Vec<client.Db>) -> str {
+    if dbs.is_empty() { return "No databases. Islands with Postgres or Redis show here, and 'pulo db add NAME' saves another.\n" }
+    let rows: Vec<Vec<str>> = [["DATABASE", "KIND", "PORT", "STATE", ""]]
+    for d in dbs {
+        let name = if d.workspace == 0 { d.service.clone() } else { "${d.island}/${d.service}" }
+        let kind = if d.workspace == 0 { "${d.kind}, saved" } else { "${d.kind}, ${d.project}" }
+        rows.push([move name, move kind, "${d.port}", if d.running { "running" } else { "stopped" }, d.note.clone()])
+    }
+    columns(rows)
+}
+
+/// The address of a connection to save, from stdin: an argument would show in the list of running
+/// programs.
+fn read_address() -> str needs { std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) { tell("Address, such as postgres://user:password@localhost:5432/name (it shows as you type):\n")? }
+    let line = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while line.len() < 4096 && std.bytes.find_byte(line.view_of(), 0, line.len(), 10u8) == line.len() {
+        part.clear()
+        if std.sys.Stdio.read_in(mut part)? == 0 { break }
+        line.push_bytes(part.view_of())
+    }
+    let said = (std.text.from_utf8_slice(line.view_of()) ?? "").split("\n")[0].trim().clone()
+    if said == "" { fail client.trouble("No address was given. Type it, or pipe it in: echo URL | pulo db add NAME") }
+    move said
+}
+
+fn db_command(home: str, verb: str, name: str, sql: str, write: bool, json: bool)
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let socket = reach_daemon(home)?
+    if verb == "add" {
+        let body = client.call(socket, "POST", "/v1/dbs/saved", std.json.encode(client.DbSaved { name: name.clone(), url: read_address()? }))?
+        if json { tell_json(body)? } else { tell("Saved $name. Try 'pulo db schema $name'.\n")? }
+        return
+    }
+    if verb == "rm" {
+        if !plain_name(name) { fail client.trouble("There is no saved connection called ${client.clean(name, false)}.") }
+        let body = client.call(socket, "DELETE", "/v1/dbs/saved/$name", "")?
+        if json { tell_json(body)? } else { tell("Removed $name.\n")? }
+        return
+    }
+    let body = client.call(socket, "GET", "/v1/dbs", "")?
+    let all = client.decode<client.DbList>(body)?.dbs.clone()
+    if verb == "list" && name == "" {
+        if json { tell_json(body)? } else { tell(dbs_text(all))? }
+        return
+    }
+    // Which project this folder is, when it is one: that decides between islands of one name.
+    let here = ""
+    let session: Option<Session> = try open_project(home)
+    if session is .Some(s) { here = s.opened.project.name.clone() }
+    let chosen = chosen_dbs(all, here, name)?
+    if verb == "list" {
+        if json { tell_json(std.json.encode(client.DbList { dbs: move chosen }))? } else { tell(dbs_text(chosen))? }
+        return
+    }
+    let db = one_db(chosen, name)?
+    let redis = db.kind == "redis"
+    let kind = if verb == "query" { "query" } else if redis { "keys" } else { "schema" }
+    let (job, sent) = db_job(socket, db_order(db, kind, sql, write))?
+    if job.status != "done" { fail db_failed(job, sent) }
+    if json { tell_json(sent)? } else { tell(if kind == "schema" { schema_text(job) } else { result_text(job) })? }
+}
+
+test "what follows pulo db" {
+    let c = parse_db(["query", "a1/db", "select 1", "--write", "--json"])
+    assert c.json && c.action is .Db { verb, name, sql, write } && verb == "query" && name == "a1/db" && sql == "select 1" && write
+    assert parse_db([]).action is .Db { .. } && parse_db(["a1"]).action is .Db { .. }
+    let wrong_ones: Vec<Vec<str>> = [["query", "a1"], ["query", "a1", "select", "1"], ["schema"], ["a1", "b"], ["schema", "a1", "--write"], ["--nope"]]
+    for bad in wrong_ones {
+        assert parse_db(bad).action is .Wrong { .. }
+    }
+}
+
+fn test_db(workspace: i64, island: str, project: str, service: str, kind: str) -> client.Db {
+    client.Db { workspace: workspace, island: island.clone(), project: project.clone(), service: service.clone(), kind: kind.clone(), port: 1, running: true, note: "" }
+}
+
+test "a database is found by island and service, then by a saved name" {
+    let all: Vec<client.Db> = [test_db(1, "a", "shop", "db", "postgres"), test_db(1, "a", "shop", "cache", "redis"), test_db(2, "a", "blog", "db", "postgres"), test_db(0, "", "", "a", "postgres"), test_db(0, "", "", "old", "postgres")]
+    assert chosen_dbs(all, "shop", "a")?.len() == 2 && chosen_dbs(all, "shop", "a/cache")?.len() == 1 && chosen_dbs(all, "", "blog/a")?[0].workspace == 2
+    assert chosen_dbs(all, "", "shop/a/db")?[0].workspace == 1 && chosen_dbs(all, "", "old")?[0].workspace == 0
+    assert (try chosen_dbs(all, "", "a")) is .Err(_) && (try chosen_dbs(all, "shop", "nope")) is .Err(_)
+    assert (try one_db(chosen_dbs(all, "shop", "a")?, "a")) is .Err(_) && one_db(chosen_dbs(all, "shop", "a/db")?, "a/db")?.service == "db"
+}

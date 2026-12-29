@@ -508,6 +508,14 @@ fn run_tool(mut s: Server, request: mcp.Tool.Call) -> Option<mcp.Tool.Result>
             let stopped = client.decode<client.CiRun>(client.call(socket, "POST", "/v1/ci/${run.id}/stop", "")?)?
             .Some(ci_answer(socket, stopped, w.name)?)
         }
+        "db_schema" => {
+            let a = arguments<DbSchemaArgs>(request)?
+            .Some(db_tool(mut s, socket, a.island, a.service, .None, false)?)
+        }
+        "db_query" => {
+            let a = arguments<DbQueryArgs>(request)?
+            .Some(db_tool(mut s, socket, a.island, a.service, .Some(a.sql.clone()), a.write)?)
+        }
         "k8s_apply" => {
             let a = arguments<K8sApplyArgs>(request)?
             .Some(k8s_tool(mut s, socket, "k8s_apply", a.island, a.manifests)?)

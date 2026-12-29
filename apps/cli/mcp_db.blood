@@ -1,0 +1,34 @@
+/// The `db_` tools: the databases of the agent's own island, and no others. Saved connections are
+/// the person's, so these don't reach them.
+namespace pulo
+
+@derive(std.Json) struct DbShownMcp { island: str, service: str, job: client.DbJob }
+
+/// How much of a result goes into the text; the structured answer has it all.
+const DB_TEXT: u64 = 20000
+
+/// `sql` for `db_query`; `.None` to look at the tables or keys.
+fn db_tool(mut s: Server, socket: str, island: str, service: str, sql: Option<str>, write: bool) -> mcp.Tool.Result
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.FsSys } fails { client.Trouble, std.sys.IoError } {
+    let w = target(mut s, socket, island)?
+    let all = client.decode<client.DbList>(client.call(socket, "GET", "/v1/dbs", "")?)?.dbs.clone()
+    // By the island's number, so nothing the agent writes can lead to another one.
+    let mine = all.filter { d => d.workspace == w.id }
+    if service != "" { mine.retain { d => d.service == service } }
+    let name = client.clean(w.name, false)
+    if mine.is_empty() { fail client.trouble("$name has no ${if service == "" { "database" } else { "database called ${client.clean(service, false)}" }}.") }
+    let open = mine.filter { d => d.kind != "other" }
+    if open.is_empty() { fail client.trouble(client.clean(mine[0].note, false)) }
+    if open.len() > 1 {
+        let names: Vec<str> = []
+        for d in open { names.push(d.service.clone()) }
+        fail client.Trouble { code: 2, why: "$name has several databases: ${client.clean(std.text.join(names, ", "), false)}. Say which with `service`." }
+    }
+    let db = open[0].clone()
+    let kind = if sql is .Some(_) { "query" } else if db.kind == "redis" { "keys" } else { "schema" }
+    let (job, sent) = db_job(socket, db_order(db, kind, sql ?? "", write))?
+    if job.status != "done" { fail db_failed(job, "") }
+    let text = client.clean(if kind == "schema" { schema_text(job) } else { result_text(job) }, true)
+    if text.len() > DB_TEXT { text = "${text[0..text.floor_char_boundary(DB_TEXT)]}\n… cut here; use LIMIT or pick columns." }
+    answer<DbShownMcp>(DbShownMcp { island: w.name.clone(), service: db.service.clone(), job: move job }, move text)?
+}

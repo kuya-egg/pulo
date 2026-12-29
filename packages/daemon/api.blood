@@ -84,6 +84,12 @@ layer Api: http.App needs { ci.CiPosix, cluster.ClPosix, Dirs, boxes.Sys, engine
         b.add(.Post, "/v1/workspaces/{id}/k8s/apply", 53)?
         b.add(.Post, "/v1/workspaces/{id}/k8s/reset", 54)?
         b.add(.Put, "/v1/k8s", 55)?
+        b.add(.Get, "/v1/dbs", 56)?
+        b.add(.Post, "/v1/dbs/jobs", 57)?
+        b.add(.Get, "/v1/dbs/jobs/{id}", 58)?
+        b.add(.Post, "/v1/dbs/jobs/{id}/stop", 59)?
+        b.add(.Post, "/v1/dbs/saved", 60)?
+        b.add(.Delete, "/v1/dbs/saved/{name}", 61)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -133,6 +139,7 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
     needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Oops } {
     if http.unmatched_response(req) is .Some(_) { fail oops(404, "not_found", "There is nothing at this address.", "See docs/api.md for what Pulo offers.") }
     if req.route_id >= 41 && req.route_id <= 55 { return k8s_api(home, lib, req)? }
+    if req.route_id >= 56 && req.route_id <= 65 { return db_api(home, lib, req)? }
     match req.route_id {
         0 => { return http.Response.json(200, Status { version: VERSION, pid: Sys.getpid().to_i64() }) }
         1 => { return http.Response.json(200, PortList { ports: list_ports(home)? }) }

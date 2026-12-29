@@ -12,6 +12,9 @@ const STOP_INPUT: str = r#"{"type":"object","properties":{"id":{"type":"integer"
 const CONNECT_INPUT: str = r#"{"type":"object","properties":{"to":{"type":"string","minLength":1,"description":"The island whose app yours should use: `island`, or `project/island`. It may be any island on this Mac."},"app":{"type":"string","description":"Which of its apps. Leave out when it has one."},"name":{"type":"string","description":"The variable that gets the address, in capitals. Leave out for <APP>_URL, such as API_URL."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["to"],"additionalProperties":false}"#
 const DISCONNECT_INPUT: str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The link's variable, as listed by island_info."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["name"],"additionalProperties":false}"#
 
+const DB_SCHEMA_INPUT: str = r#"{"type":"object","properties":{"service":{"type":"string","description":"The database service. Leave out when the island has one."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"additionalProperties":false}"#
+const DB_QUERY_INPUT: str = r#"{"type":"object","properties":{"sql":{"type":"string","minLength":1,"description":"One SQL statement, or for Redis and Valkey one command as redis-cli reads it."},"write":{"type":"boolean","default":false,"description":"Set true to change data. Otherwise the database lets it only read."},"service":{"type":"string","description":"The database service. Leave out when the island has one."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["sql"],"additionalProperties":false}"#
+
 const K8S_APPLY_INPUT: str = r#"{"type":"object","properties":{"manifests":{"type":"string","minLength":1,"description":"Kubernetes manifests as YAML, several separated by `---`."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["manifests"],"additionalProperties":false}"#
 const K8S_LOGS_INPUT: str = r#"{"type":"object","properties":{"pod":{"type":"string","minLength":1,"description":"A pod, or what has pods, such as deploy/web."},"island":{"type":"string","description":"Which of your islands. Leave out when you have one."}},"required":["pod"],"additionalProperties":false}"#
 
@@ -32,6 +35,8 @@ const CI_LOGS_INPUT: str = r#"{"type":"object","properties":{"run":{"type":"inte
 @derive(std.Json) @std.Json(deny_unknown_fields) struct CiLogsArgs { run: i64 = 0, job: str = "", lines: u64 = 100, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct K8sApplyArgs { manifests: str, island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct K8sLogsArgs { pod: str, island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct DbSchemaArgs { service: str = "", island: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields) struct DbQueryArgs { sql: str, write: bool = false, service: str = "", island: str = "" }
 @derive(std.Json) @std.Json(deny_unknown_fields) struct StopArgs { id: u64, island: str = "" }
 
 /// What a tool may do, as clients are told.
@@ -121,6 +126,14 @@ fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp_tool(Offer {
             name: "tools_missing", title: "Missing programs", input: NO_INPUT, effect: .Reads
             description: "List the programs this project needs that this Mac lacks or has in too old a version, each with why and the command that would get it. Use it when a command isn't found or a version is refused. Don't install anything yourself: tell the person, who can run `pulo doctor --fix`."
+        })?,
+        mcp_tool(Offer {
+            name: "db_schema", title: "Database tables", input: DB_SCHEMA_INPUT, effect: .Reads
+            description: "Show the tables of your island's Postgres with their columns, keys and indexes, or the keys of its Redis or Valkey. Use it before writing a query. No client or password is needed."
+        })?,
+        mcp_tool(Offer {
+            name: "db_query", title: "Query a database", input: DB_QUERY_INPUT, effect: .Destroys
+            description: "Run one SQL statement on your island's Postgres, or one command on its Redis or Valkey, and get at most 200 rows within 10 seconds. It only reads unless `write` is true. Use it to check data instead of installing a client; add LIMIT and pick columns to keep the answer small."
         })?,
         mcp_tool(Offer {
             name: "k8s_apply", title: "Apply to Kubernetes", input: K8S_APPLY_INPUT

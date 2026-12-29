@@ -174,3 +174,14 @@ namespace client
 @derive(std.Json) pub struct K8sText { pub code: i64, pub output: str }
 @derive(std.Json) pub struct K8sStartOrder { pub kept: bool }
 @derive(std.Json) pub struct K8sApplyOrder { pub manifests: str }
+
+@derive(std.Json) pub struct Db { pub workspace: i64, pub island: str, pub project: str, pub service: str, pub kind: str, pub port: i64, pub running: bool, pub note: str }
+@derive(std.Json) pub struct DbList { pub dbs: Vec<Db> }
+@derive(std.Json) pub struct DbCell { pub column: str, pub value: str, pub null: bool }
+@derive(std.Json) pub struct DbChange { pub action: str, pub table: str, pub key: Vec<DbCell>, pub set: Vec<DbCell> }
+@derive(std.Json) pub struct DbOrder { pub workspace: i64, pub service: str, pub kind: str, pub table: str, pub sql: str, pub filter: str, pub sort: str, pub down: bool, pub offset: i64, pub limit: i64, pub write: bool, pub changes: Vec<DbChange> }
+@derive(std.Json) pub struct DbColumn { pub name: str, pub kind: str, pub null: bool, pub key: bool, pub refers: str, pub default: str }
+@derive(std.Json) pub struct DbValue { pub text: str, pub null: bool, pub cut: bool }
+@derive(std.Json) pub struct DbTable { pub schema: str, pub name: str, pub kind: str, pub rows: i64, pub columns: Vec<DbColumn>, pub indexes: Vec<str> }
+@derive(std.Json) pub struct DbJob { pub id: i64, pub status: str, pub columns: Vec<DbColumn>, pub rows: Vec<Vec<DbValue>>, pub more: bool, pub next: str, pub affected: i64, pub ms: i64, pub tables: Vec<DbTable>, pub error: str, pub hint: str, pub note: str = "" }
+@derive(std.Json) pub struct DbSaved { pub name: str, pub url: str }

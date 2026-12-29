@@ -211,6 +211,7 @@ Every command accepts `--json`.
 | `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--mac] [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, makes (`--mac`) or removes (`--mac --clear`) the macOS base, or removes the warm disks |
 | `pulo seed` | Rebuilds the seed disk |
 | `pulo export compose [--ci github] [--yes]` | Writes a Compose file for deployment, with a test; see [Deploying](#deploying-with-compose) |
+| `pulo db` | Lists databases; `schema`, `query`, `add` and `rm` look into them and save others. See [Databases](#databases) |
 | `pulo tools` | Lists the Mac's developer tools, databases and containers |
 | `pulo doctor [--fix]` | Says what the project here lacks and the command for each; `--fix` asks before running each. Exits 1 when something is missing |
 | `pulo mcp` | Runs the MCP server for the current folder |
@@ -368,6 +369,7 @@ An app must listen on `0.0.0.0:$PORT` inside its container. Pulo doesn't build i
 | `run` and `stop` | Start and stop a long-running command that Pulo tracks |
 | `connect` and `disconnect` | Link the session's own island to an app of any island on the Mac, or remove the link |
 | `ci_run`, `ci_status`, `ci_logs` and `ci_stop` | Run the project's workflows on the session's own island, and follow or stop those runs |
+| `db_schema` and `db_query` | Show the tables or keys of the island's databases and query them, 200 rows and 10 seconds at most |
 | `tools_missing` | Lists what the project needs that the Mac lacks; agents can't install it |
 
 No tool destroys an island or installs anything. That stays with you.
@@ -388,6 +390,27 @@ Pulo shows what a developer has on the Mac: tools and their versions, databases 
 
 - Looking runs no project code: a fixed list of tools is asked its version outside any project, with a time limit. A repository's version files are read as data: only digits and comparisons come out of them.
 - Installing takes a click or a yes to the exact command, which comes from a fixed list and a checked version. It uses the manager that is there (mise, asdf or Homebrew), runs as you without `sudo`, one at a time, and can be stopped.
+
+## Databases
+
+The app, `pulo db` and agents look into an island's Postgres and Redis or Valkey without a tool to install. [The API](api.md#databases) has the details.
+
+```sh
+pulo db [NAME]                               # the databases, or those of one island
+pulo db schema NAME[/SERVICE]                # tables, or keys
+pulo db query NAME[/SERVICE] SQL [--write] [--json]
+pulo db add NAME                             # save another database on this Mac; the address is read from stdin
+pulo db rm NAME
+```
+
+Agents have `db_schema` and `db_query`, which act on their own island only, may write there when they ask to, and answer with 200 rows at most within 10 seconds.
+
+The person can save connections to other databases on this Mac (`localhost` only, without TLS). Their passwords are in Pulo's secrets file and never shown again.
+
+- Each job is a process of its own with a time limit, so the daemon never waits for a database, and stopping a job cancels the query there.
+- Reading is the default, and the database enforces it; writing is asked for job by job.
+- Passwords come from the island's own settings. They are never sent by a client, put in a program's arguments or written to a log.
+- Nothing goes through `psql`, whose commands can run shell commands. Names are quoted and values are parameters.
 
 ## Mac app
 
@@ -494,6 +517,7 @@ pulo/
 ├── packages/client/        # the daemon's shapes and requests, for the CLI and the app
 ├── packages/daemon/        # the API, lifecycle, processes, ports, recovery, SQLite
 ├── packages/manifest/      # pulo.yaml
+├── packages/dbclient/      # reading and changing Postgres and Redis
 ├── packages/boxes/         # boxes: a VM's settings, disk and services
 ├── apps/job/               # pulo-job: the first program in a CI job's VM
 ├── packages/ci/            # CI jobs: their VM, its setup and act's events

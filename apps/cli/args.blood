@@ -28,6 +28,12 @@ In your project:
   pulo settings [--json]        what Pulo may use of this Mac
   pulo settings set memory 12g|cpus 2|keep-free 10g|idle 10m|idle never|ci-mac-memory 8g
   pulo ports
+  pulo db [NAME]             the databases of the islands, and saved connections
+  pulo db schema NAME[/SERVICE]
+  pulo db query NAME[/SERVICE] SQL [--write]
+                             one statement (or Redis command); reads only unless --write
+  pulo db add NAME           save a database on this Mac; the address is read from stdin
+  pulo db rm NAME
   pulo tools                 what this Mac has: tools, databases and containers
   pulo doctor [--fix]        what this project lacks and how to get it; --fix asks before each install
   pulo ci [NAME] [--job JOB] [--workflow FILE]

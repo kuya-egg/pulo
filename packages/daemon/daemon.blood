@@ -225,6 +225,7 @@ fn run(home: str, lib: str, grace: Option<i64>)
                         check_links(at, lib)?
                         check_runs(at, lib)?
                         check_warm(at, lib)?
+                        check_db_jobs(at, lib)?
                     }
                     // Minutes pass before anything is idle enough, so once a second will do; a test's
                     // few milliseconds are looked at every time.

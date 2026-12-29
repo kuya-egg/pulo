@@ -1,0 +1,511 @@
+/// Postgres. A job without `write` runs in a read-only transaction, and the person's SQL is always
+/// sent as one statement (the extended protocol takes no second one). Names are quoted and values
+/// are parameters.
+namespace dbclient
+
+pub linear struct PgSession { priv conn: pg.Conn }
+
+pub fn pg_open(t: Target) -> PgSession needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failure } {
+    // A statement that runs longer is cancelled by Postgres itself, whatever happens to us.
+    let limits = "-c statement_timeout=$STATEMENT_MS -c lock_timeout=$STATEMENT_MS -c idle_in_transaction_session_timeout=20000"
+    let cfg = pg.Config {
+        host: t.host.clone(), port: t.port, user: t.user.clone(), password: t.password.clone(), database: t.database.clone()
+        sslmode: .Disable, application_name: "pulo", options: move limits, connect_timeout_ms: 5000
+    }
+    let fd = dial(t.host, t.port)?
+    let conn = pg.connect_with_stream(cfg, pg.TcpTransport.new(move fd)) catch { e => { fail pg_failure(e) } }
+    PgSession { conn: move conn }
+}
+
+/// The server's process for this session, which is what gets cancelled.
+pub fn PgSession.backend(s: PgSession) -> i64 { s.conn.backend_pid().to_i64() }
+
+pub fn PgSession.close(move s: PgSession) needs { std.sys.Net, std.sys.Poll } {
+    let PgSession { conn } = move s
+    conn.close()
+}
+
+/// Cancels what the session with process `backend` is running.
+pub fn pg_cancel(t: Target, backend: i64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failure } {
+    let s = pg_open(t)?
+    let done: Result<(), Failure> = try { let _ = ask(mut s.conn, "SELECT pg_cancel_backend($$1::int)", [pg.Param.text("$backend")])?; .Ok(()) } catch { e => .Err(move e) }
+    s.close()
+    if done is .Err(e) { fail e.clone_failure() }
+}
+
+fn Failure.clone_failure(f: Failure) -> Failure { failure(f.error, f.hint) }
+
+pub fn PgSession.run(mut s: PgSession, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    match order.kind {
+        "schema" => pg_schema(mut s.conn)?
+        "rows" => pg_rows(mut s.conn, order)?
+        "query" => pg_query(mut s.conn, order)?
+        "change" => pg_change(mut s.conn, order)?
+        _ => { fail failure("Postgres has no ${order.kind} jobs.", "Use schema, rows, query or change.") }
+    }
+}
+
+fn pg_failure(e: pg.Error) -> Failure {
+    match e {
+        .Server(s) => {
+            let message = if s.detail == "" { s.message.clone() } else { "${s.message} (${s.detail})" }
+            let hint = match s.code {
+                "25006" => "This job only reads. Turn on writing to change data."
+                "57014" => "It ran longer than 10 seconds. Narrow it with a filter or LIMIT."
+                "55P03" => "Something else holds a lock. Try again when it is done."
+                "28P01" | "28000" => "Check the user and password of this database."
+                "3D000" => "Check the database name."
+                _ => if s.hint != "" { s.hint.clone() } else { "Check the SQL and try again." }
+            }
+            failure(message, hint)
+        }
+        .Auth(why) => if why.contains("md5") {
+            failure("This server asks for an md5 password, which Pulo can't send.", "Store the password as scram: run SET password_encryption = 'scram-sha-256'; then ALTER USER name PASSWORD '...'; (md5 lines in pg_hba.conf then work too), and try again.")
+        } else {
+            failure("Postgres didn't let Pulo in: $why.", "Check the user and password of this database.")
+        }
+        .Io(why) => failure("Could not talk to Postgres: $why.", "Check that the database is running, then try again.")
+        .Config(why) => failure("This connection can't be used: $why.", "Check the address of the database.")
+        .Tls(why) => failure("TLS failed: $why.", "Add sslmode=disable to the address for a local server.")
+        .Closed => failure("Postgres closed the connection.", "Check that the database is running, then try again.")
+        .Protocol(why) | .Codec(why) | .Unsupported(why) => failure("Postgres answered in a way Pulo can't read: $why.", "Try a simpler query.")
+    }
+}
+
+/// One statement, with its values as parameters.
+fn ask(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    c.query(sql, params, 0, .None) catch { e => { fail pg_failure(e) } }
+}
+
+/// Our own statements, which take no values.
+fn say(mut c: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let _ = c.simple_query(sql) catch { e => { fail pg_failure(e) } }
+}
+
+fn text_of(cell: Option<Vec<u8>>) -> str {
+    match cell { .Some(b) => std.sys.decode_utf8_lossy(b.clone()), .None => "" }
+}
+
+fn number_of(cell: Option<Vec<u8>>) -> i64 { std.num.parse_i64(text_of(cell)) ?? 0 }
+
+/// The first keyword of a statement, past comments and opening brackets, in lower case.
+fn first_word(sql: str) -> str {
+    let n = sql.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        let pair = if i + 1 < n { (b, sql.byte(i + 1)) } else { (b, 0u8) }
+        if depth > 0 {
+            if pair.0 == '*' && pair.1 == '/' { depth -= 1; i += 2 }
+            else if pair.0 == '/' && pair.1 == '*' { depth += 1; i += 2 }
+            else { i += 1 }
+        } else if pair.0 == '/' && pair.1 == '*' { depth += 1; i += 2 }
+        else if pair.0 == '-' && pair.1 == '-' { while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' { i += 1 } }
+        else if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12u8 || b == '(' { i += 1 }
+        else { break }
+    }
+    let start = i
+    while i < n && ((sql.byte(i) >= 'a' && sql.byte(i) <= 'z') || (sql.byte(i) >= 'A' && sql.byte(i) <= 'Z')) { i += 1 }
+    std.text.lower(sql[start..i])
+}
+
+/// Statements that give rows and can be read a page at a time through a cursor.
+fn pages(word: str) -> bool { word == "select" || word == "with" || word == "values" || word == "table" }
+
+/// What a read gave: the columns, and each row's values as text.
+struct Read { columns: Vec<client.DbColumn>, rows: Vec<Vec<Option<str>>> }
+
+fn begin_reading(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    say(mut c, "BEGIN TRANSACTION READ ONLY")?
+    // The first query takes the snapshot, after which this can't be made read-write again.
+    let _ = ask(mut c, "SELECT 1", [])?
+}
+
+/// Whether this login could do things on the server that a read-only transaction doesn't stop:
+/// writing files, ending other sessions, reloading the settings.
+fn has_powers(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    !ask(mut c, "SELECT 1 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolname IN ('pg_signal_backend', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')) AND pg_catalog.pg_has_role(session_user, r.oid, 'member') LIMIT 1", [])?.rows.is_empty()
+}
+
+/// Starts a transaction for a statement of the person's from a login with powers. The statement runs
+/// inside a function owned by a role that only reads. Unlike after `SET ROLE`, nothing in there can
+/// take the powers back: Postgres refuses to change the role under a `SECURITY DEFINER` function.
+/// The function is made in this transaction, which is rolled back.
+fn begin_guarded(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let made: Result<(), Failure> = try {
+        say(mut c, "BEGIN TRANSACTION READ WRITE")?
+        if ask(mut c, "SELECT 1 WHERE pg_catalog.to_regrole('pg_read_all_data') IS NOT NULL", [])?.rows.is_empty() {
+            fail failure("This server is older than Postgres 14 and has no role that only reads.", "")
+        }
+        say(mut c, "CREATE FUNCTION pg_temp.pulo_read(statement pg_catalog.text) RETURNS SETOF pg_catalog.text LANGUAGE plpgsql SECURITY DEFINER AS $$pulo$$ DECLARE one record; taken pg_catalog.int4 := 0; BEGIN FOR one IN EXECUTE statement LOOP RETURN NEXT one::pg_catalog.text; taken := taken OPERATOR(pg_catalog.+) 1; EXIT WHEN taken OPERATOR(pg_catalog.>) $ROWS_MAX; END LOOP; END $$pulo$$")?
+        say(mut c, "ALTER FUNCTION pg_temp.pulo_read(pg_catalog.text) OWNER TO pg_read_all_data")?
+        say(mut c, "SET TRANSACTION READ ONLY")?
+        // What is planned and described before the function runs is done without powers too.
+        say(mut c, "SET LOCAL ROLE pg_read_all_data")?
+        .Ok(())
+    } catch { e => .Err(move e) }
+    if made is .Err(e) {
+        fail failure("Pulo won't run this unprotected: it couldn't set up a role that only reads. ${e.error}", "Turn on writing to run it, or connect as a user who isn't a superuser.")
+    }
+}
+
+/// The fields of a row as Postgres writes it, `(1,,"a ""b""")`: nothing between commas is NULL.
+fn fields_of(row: str) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let n = row.len()
+    if n < 2 { return out }
+    let i: u64 = 1
+    while true {
+        let value = std.bytes.Bytes.new()
+        let quoted = false
+        let given = false
+        while i + 1 < n {
+            let b = row.byte(i)
+            if quoted {
+                if b == '"' && row.byte(i + 1) == '"' && i + 2 < n { value.push_byte('"'); i += 1 }
+                else if b == '"' { quoted = false }
+                else if b == '\\' { i += 1; value.push_byte(row.byte(i)) }
+                else { value.push_byte(b) }
+            } else if b == ',' { break }
+            else if b == '"' { quoted = true; given = true }
+            else { value.push_byte(b); given = true }
+            i += 1
+        }
+        out.push(if given { .Some(value.into_str_lossy()) } else { .None })
+        if i + 1 >= n { break }
+        i += 1
+    }
+    out
+}
+
+fn texts(result: pg.QueryResult) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in result.rows {
+        let out: Vec<Option<str>> = []
+        for cell in row { out.push(match cell { .Some(b) => .Some(std.sys.decode_utf8_lossy(b.clone())), .None => .None }) }
+        rows.push(move out)
+    }
+    rows
+}
+
+/// The names of the types of a result's columns.
+fn type_names(mut c: pg.Conn, fields: [pg.FieldDesc]) -> Vec<client.DbColumn> needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let out: Vec<client.DbColumn> = []
+    if fields.is_empty() { return out }
+    let oids: Vec<str> = []
+    for f in fields { oids.push("${f.type_oid}") }
+    let found = ask(mut c, "SELECT oid::pg_catalog.int8, pg_catalog.format_type(oid, NULL) FROM pg_catalog.pg_type WHERE oid = ANY($$1::pg_catalog.oid[])", [pg.Param.text("{${std.text.join(oids, ",")}}")])?
+    let names = Map.new<i64, str>()
+    for row in found.rows { names.insert(number_of(row[0]), text_of(row[1])) }
+    for f in fields { out.push(column(f.name, names.lookup(f.type_oid.to_i64()) ?? "unknown")) }
+    out
+}
+
+/// Runs a read inside `begin_guarded`'s function.
+fn read_guarded(mut c: pg.Conn, sql: str, word: str) -> Read needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let columns: Vec<client.DbColumn> = []
+    if pages(word) {
+        // A cursor nothing is fetched from says what the columns are.
+        let _ = ask(mut c, "DECLARE pulo_shape NO SCROLL CURSOR FOR\n$sql", [])?
+        let shape = ask(mut c, "FETCH 0 FROM pulo_shape", [])?
+        say(mut c, "CLOSE pulo_shape")?
+        columns = type_names(mut c, shape.fields.view_of())?
+    }
+    let found = ask(mut c, "SELECT pg_temp.pulo_read($$1)", [pg.Param.text(sql)])?
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in found.rows {
+        let fields = fields_of(text_of(row[0]))
+        // SHOW and EXPLAIN have no cursor to describe them.
+        if columns.is_empty() && !pages(word) {
+            if word == "explain" { columns = [column("QUERY PLAN", "text")] }
+            else if fields.len() == 3 { columns = [column("name", "text"), column("setting", "text"), column("description", "text")] }
+            else { columns = [column("setting", "text")] }
+        }
+        rows.push(if columns.is_empty() { [] } else { move fields })
+    }
+    Read { columns: move columns, rows: move rows }
+}
+
+/// Runs a read directly, a page of it through a cursor.
+fn read_plain(mut c: pg.Conn, sql: str, word: str) -> Read needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let result = if pages(word) {
+        let _ = ask(mut c, "DECLARE pulo_page NO SCROLL CURSOR FOR\n$sql", [])?
+        ask(mut c, "FETCH ${ROWS_MAX + 1} FROM pulo_page", [])?
+    } else {
+        ask(mut c, sql, [])?
+    }
+    let columns = type_names(mut c, result.fields.view_of())?
+    Read { columns: move columns, rows: texts(result) }
+}
+
+/// A read that only reads. `theirs` says the statement runs words that aren't ours: the person's, or
+/// those of whoever made a view.
+fn read_only(mut c: pg.Conn, sql: str, word: str, theirs: bool, mut job: client.DbJob) -> Read needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    begin_reading(mut c)?
+    let guard = theirs && has_powers(mut c)?
+    if guard {
+        say(mut c, "ROLLBACK")?
+        begin_guarded(mut c)?
+        if !ask(mut c, "SELECT 1 FROM pg_catalog.pg_class WHERE relrowsecurity LIMIT 1", [])?.rows.is_empty() {
+            job.note = "This database has row security. Pulo read it with a role that can't change anything, so some rows may be missing."
+        }
+    }
+    let got = if guard { read_guarded(mut c, sql, word)? } else { read_plain(mut c, sql, word)? }
+    say(mut c, "ROLLBACK")?
+    move got
+}
+
+/// Puts rows into the answer, up to `limit`.
+fn take_rows(mut job: client.DbJob, rows: Vec<Vec<Option<str>>>, limit: u64) {
+    let held: u64 = 0
+    for row in rows {
+        if job.rows.len() >= limit { job.more = true; break }
+        let out: Vec<client.DbValue> = []
+        for cell in row {
+            match cell {
+                .Some(text) => out.push(shown(text))
+                .None => out.push(null_value())
+            }
+        }
+        if !add_row(mut job, mut held, move out) { break }
+    }
+}
+
+fn pg_query(mut c: pg.Conn, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    if order.sql.trim().is_empty() { fail failure("There is no SQL to run.", "Write one statement.") }
+    let word = first_word(order.sql)
+    let job = empty_job()
+    if !order.write {
+        if !(pages(word) || word == "show" || word == "explain") {
+            fail failure("Without writing only SELECT, WITH, VALUES, TABLE, SHOW and EXPLAIN run.", "Turn on writing to run anything else.")
+        }
+        let got = read_only(mut c, order.sql, word, true, mut job)?
+        take_rows(mut job, got.rows, ROWS_MAX)
+        job.columns = got.columns.clone()
+        return move job
+    }
+    let result = if pages(word) { paged(mut c, order.sql)? } else { ask(mut c, order.sql, [])? }
+    if result.fields.is_empty() || !pages(word) { job.affected = std.num.max(result.rows_affected, 0) }
+    job.columns = type_names(mut c, result.fields.view_of())?
+    take_rows(mut job, texts(result), ROWS_MAX)
+    if c.tx_status() is .InTx { say(mut c, "COMMIT")? }
+    move job
+}
+
+/// A writing query through a cursor, so that a large result never all comes here. The rest of it
+/// still runs, so what it does it does completely.
+fn paged(mut c: pg.Conn, sql: str) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    say(mut c, "BEGIN")?
+    let declared: Result<(), Failure> = try { let _ = ask(mut c, "DECLARE pulo_page NO SCROLL CURSOR FOR\n$sql", [])?; .Ok(()) } catch { e => .Err(move e) }
+    if declared is .Err(_) {
+        // SELECT INTO and WITH ... DELETE have no cursor.
+        say(mut c, "ROLLBACK")?
+        return ask(mut c, sql, [])?
+    }
+    let result = ask(mut c, "FETCH ${ROWS_MAX + 1} FROM pulo_page", [])?
+    say(mut c, "MOVE ALL FROM pulo_page")?
+    move result
+}
+
+/// `stored` says its rows are its own. Reading a view, or a table of another server, runs what its
+/// maker wrote.
+struct Table { schema: str, name: str, oid: i64, stored: bool, columns: Vec<client.DbColumn> }
+
+fn quoted(name: str) -> str fails { Failure } {
+    pg.quote_ident(name) catch { e => { fail pg_failure(e) } }
+}
+
+fn full_name(t: Table) -> str fails { Failure } { "${quoted(t.schema)?}.${quoted(t.name)?}" }
+
+const COLUMNS: str = "SELECT a.attrelid::int8, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY(i.indkey)), coalesce((SELECT fn.nspname || '.' || f.relname || '.' || fa.attname FROM pg_constraint k JOIN pg_class f ON f.oid = k.confrelid JOIN pg_namespace fn ON fn.oid = f.relnamespace JOIN pg_attribute fa ON fa.attrelid = f.oid AND fa.attnum = k.confkey[array_position(k.conkey, a.attnum)] WHERE k.conrelid = a.attrelid AND k.contype = 'f' AND a.attnum = ANY(k.conkey) LIMIT 1), ''), coalesce(pg_get_expr(d.adbin, d.adrelid), '') FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = ANY($$1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid, a.attnum"
+
+fn read_column(row: Vec<Option<Vec<u8>>>) -> client.DbColumn {
+    client.DbColumn { name: text_of(row[1]), kind: text_of(row[2]), null: text_of(row[3]) != "t", key: text_of(row[4]) == "t", refers: text_of(row[5]), default: text_of(row[6]) }
+}
+
+/// The table called `schema.name`, matched whole against the catalog, so the name is never SQL.
+fn table_named(mut c: pg.Conn, name: str) -> Table needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    let found = ask(mut c, "SELECT n.nspname, c.relname, c.oid::int8, c.relkind IN ('r', 'm') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname || '.' || c.relname = $$1 ORDER BY 1 LIMIT 1", [pg.Param.text(name)])?
+    if found.rows.is_empty() { fail failure("There is no table called $name.", "Give it as schema.name, such as public.users.") }
+    let t = Table { schema: text_of(found.rows[0][0]), name: text_of(found.rows[0][1]), oid: number_of(found.rows[0][2]), stored: text_of(found.rows[0][3]) == "t", columns: [] }
+    let columns = ask(mut c, COLUMNS, [pg.Param.text("{${t.oid}}")])?
+    for row in columns.rows { t.columns.push(read_column(row)) }
+    move t
+}
+
+fn pg_schema(mut c: pg.Conn) -> client.DbJob needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    begin_reading(mut c)?
+    let found = ask(mut c, "SELECT n.nspname, c.relname, c.oid::int8, c.relkind::text, c.reltuples::int8 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' ORDER BY 1, 2 LIMIT 501", [])?
+    let job = empty_job()
+    let at = Map.new<i64, u64>()
+    let oids: Vec<str> = []
+    for row in found.rows {
+        if job.tables.len() == 500 { job.more = true; break }
+        let oid = number_of(row[2])
+        let kind = match text_of(row[3]) { "v" => "view", "m" => "materialized view", "f" => "foreign table", _ => "table" }
+        let estimate = if kind == "view" || kind == "foreign table" { -1 } else { std.num.max(number_of(row[4]), -1) }
+        at.insert(oid, job.tables.len())
+        oids.push("$oid")
+        job.tables.push(client.DbTable { schema: text_of(row[0]), name: text_of(row[1]), kind: kind, rows: estimate, columns: [], indexes: [] })
+    }
+    let list = "{${std.text.join(oids, ",")}}"
+    let held: u64 = 0
+    let columns = ask(mut c, COLUMNS, [pg.Param.text(list)])?
+    for row in columns.rows {
+        let .Some(i) = at.lookup(number_of(row[0])) else { continue }
+        let one = read_column(row)
+        held += 100 + one.name.len() + one.kind.len() + one.refers.len() + one.default.len()
+        if held > ANSWER_MAX { job.more = true; break }
+        job.tables[i].columns.push(move one)
+    }
+    let indexes = ask(mut c, "SELECT indrelid::int8, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = ANY($$1::oid[]) ORDER BY 1, 2", [pg.Param.text(list)])?
+    for row in indexes.rows {
+        let .Some(i) = at.lookup(number_of(row[0])) else { continue }
+        let one = text_of(row[1])
+        held += 8 + one.len()
+        if held > ANSWER_MAX { job.more = true; break }
+        job.tables[i].indexes.push(move one)
+    }
+    say(mut c, "ROLLBACK")?
+    move job
+}
+
+fn has_column(t: Table, name: str) -> bool { t.columns.any { x => x.name == name } }
+
+fn no_column(t: Table, name: str) -> Failure { failure("${t.schema}.${t.name} has no column called \"$name\".", "Look at its columns and try again.") }
+
+/// A page of a table. The filter is a WHERE condition of the person's; it can't end the statement or
+/// add one, and the transaction only reads.
+fn rows_sql(t: Table, order: client.DbOrder, limit: u64) -> str fails { Failure } {
+    let by: Vec<str> = []
+    if order.sort != "" {
+        if !has_column(t, order.sort) { fail no_column(t, order.sort) }
+        by.push("${quoted(order.sort)?}${if order.down { " DESC NULLS LAST" } else { " ASC" }}")
+    }
+    // The key last, so that pages don't overlap where the sorted values are the same.
+    for x in t.columns { if x.key && x.name != order.sort { by.push(quoted(x.name)?) } }
+    let where = if order.filter.trim().is_empty() { "" } else { "\nWHERE (\n${order.filter}\n)" }
+    let sorted = if by.is_empty() { "" } else { "\nORDER BY ${std.text.join(by, ", ")}" }
+    "SELECT * FROM ${full_name(t)?}$where$sorted\nLIMIT ${limit + 1} OFFSET ${std.num.max(order.offset, 0)}"
+}
+
+fn page_size(limit: i64) -> u64 { if limit <= 0 || limit > ROWS_MAX.to_i64() { ROWS_MAX } else { limit.to_u64() } }
+
+fn pg_rows(mut c: pg.Conn, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    begin_reading(mut c)?
+    let t = table_named(mut c, order.table)?
+    say(mut c, "ROLLBACK")?
+    let limit = page_size(order.limit)
+    let job = empty_job()
+    // Only a stored table without a filter is read by a statement that is wholly ours.
+    let theirs = !t.stored || !order.filter.trim().is_empty()
+    let got = read_only(mut c, rows_sql(t, order, limit)?, "select", theirs, mut job)?
+    take_rows(mut job, got.rows, limit)
+    let columns = got.columns.clone()
+    for i in 0..columns.len() {
+        for x in t.columns { if x.name == columns[i].name { columns[i] = x.clone() } }
+    }
+    job.columns = move columns
+    move job
+}
+
+fn param(cell: client.DbCell) -> pg.Param { if cell.null { pg.Param.null() } else { pg.Param.text(cell.value) } }
+
+/// `"column" = $n`, for each of the key, which has to be the whole primary key.
+fn where_key(t: Table, key: Vec<client.DbCell>, mut params: Vec<pg.Param>) -> str fails { Failure } {
+    let wanted: Vec<str> = []
+    for x in t.columns { if x.key { wanted.push(x.name.clone()) } }
+    if wanted.is_empty() { fail failure("${t.schema}.${t.name} has no primary key, so a row of it can't be picked out.", "Change it with a query instead.") }
+    let whole = key.len() == wanted.len() && wanted.all { name => key.any { cell => cell.column == name && !cell.null } }
+    if !whole { fail failure("A change of ${t.schema}.${t.name} needs its whole primary key: ${std.text.join(wanted, ", ")}.", "Load the rows again and retry.") }
+    let parts: Vec<str> = []
+    for cell in key {
+        params.push(param(cell))
+        parts.push("${quoted(cell.column)?} = $$${params.len()}")
+    }
+    std.text.join(parts, " AND ")
+}
+
+fn change_sql(t: Table, one: client.DbChange, mut params: Vec<pg.Param>) -> str fails { Failure } {
+    let names: Vec<str> = []
+    let marks: Vec<str> = []
+    for cell in one.set {
+        if !has_column(t, cell.column) { fail no_column(t, cell.column) }
+        params.push(param(cell))
+        names.push(quoted(cell.column)?)
+        marks.push("$$${params.len()}")
+    }
+    let table = full_name(t)?
+    match one.action {
+        "insert" => if names.is_empty() { "INSERT INTO $table DEFAULT VALUES" } else { "INSERT INTO $table (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})" }
+        "update" => {
+            if names.is_empty() { fail failure("An update needs something to set.", "Change a value first.") }
+            let sets: Vec<str> = []
+            for i in 0..names.len() { sets.push("${names[i]} = ${marks[i]}") }
+            "UPDATE $table SET ${std.text.join(sets, ", ")} WHERE ${where_key(t, one.key, mut params)?}"
+        }
+        "delete" => "DELETE FROM $table WHERE ${where_key(t, one.key, mut params)?}"
+        _ => { fail failure("A change is update, insert or delete.", "Send one of those as action.") }
+    }
+}
+
+/// All of the changes or none. A failure leaves the transaction open, and closing the connection
+/// rolls it back.
+fn pg_change(mut c: pg.Conn, order: client.DbOrder) -> client.DbJob needs { std.sys.Net, std.sys.Poll } fails { Failure } {
+    if !order.write { fail failure("Changes need writing turned on.", "Send the job with write set to true.") }
+    if order.changes.is_empty() { fail failure("There is nothing to change.", "Change a row first.") }
+    let job = empty_job()
+    say(mut c, "BEGIN")?
+    for i in 0..order.changes.len() {
+        let t = table_named(mut c, order.changes[i].table)?
+        let params: Vec<pg.Param> = []
+        let sql = change_sql(t, order.changes[i], mut params)?
+        let done = ask(mut c, sql, params)?
+        if order.changes[i].action != "insert" && done.rows_affected != 1 {
+            fail failure("Change ${i + 1} would touch ${done.rows_affected} rows, not 1. Nothing was changed.", "The row may have changed or gone. Load the rows again.")
+        }
+        job.affected += done.rows_affected
+    }
+    say(mut c, "COMMIT")?
+    move job
+}
+
+fn test_table() -> Table {
+    Table { schema: "public", name: "Odd\"name", oid: 1, stored: true, columns: [
+        client.DbColumn { name: "id", kind: "integer", null: false, key: true, refers: "", default: "" }
+        client.DbColumn { name: "a b", kind: "text", null: true, key: false, refers: "", default: "" }
+    ] }
+}
+
+fn test_order(sort: str, filter: str) -> client.DbOrder {
+    client.DbOrder { workspace: 1, service: "db", kind: "rows", table: "public.t", sql: "", filter: filter.clone(), sort: sort.clone(), down: true, offset: -4, limit: 0, write: false, changes: [] }
+}
+
+test "the first keyword is found past comments and brackets" {
+    assert first_word("  /* a /* b */ c */ -- x\n ( SeLeCt 1)") == "select"
+    assert first_word("copy (select 1) to program 'x'") == "copy" && first_word("/* select */ do $$$$ x $$$$") == "do"
+    assert first_word("-- select 1") == "" && first_word("") == ""
+}
+
+test "a row as Postgres writes it is taken apart" {
+    let got = fields_of("(1,\"a,\"\"b\\\\\",,\"\",t,\"(1,\"\"x y\"\")\")")
+    assert got == [.Some("1"), .Some("a,\"b\\"), .None, .Some(""), .Some("t"), .Some("(1,\"x y\")")]
+    assert fields_of("()") == [.None] && fields_of("(,)") == [.None, .None]
+}
+
+test "names are quoted, and a change needs the whole key" {
+    let t = test_table()
+    let sql = try rows_sql(t, test_order("a b", "x = 1"), 10)
+    assert sql is .Ok(s) && s == "SELECT * FROM \"public\".\"Odd\"\"name\"\nWHERE (\nx = 1\n)\nORDER BY \"a b\" DESC NULLS LAST, \"id\"\nLIMIT 11 OFFSET 0"
+    assert (try rows_sql(t, test_order("id\"; drop table x; --", ""), 10)) is .Err(_)
+    let params: Vec<pg.Param> = []
+    let id = client.DbCell { column: "id", value: "7", null: false }
+    let named = client.DbCell { column: "a b", value: "x'; --", null: false }
+    let update = client.DbChange { action: "update", table: "public.t", key: [id.clone()], set: [named.clone()] }
+    assert (try change_sql(t, update, mut params)) is .Ok(u) && u == "UPDATE \"public\".\"Odd\"\"name\" SET \"a b\" = $$1 WHERE \"id\" = $$2" && params.len() == 2
+    let loose = client.DbChange { action: "delete", table: "public.t", key: [named.clone()], set: [] }
+    assert (try change_sql(t, loose, mut params)) is .Err(_)
+    let none = client.DbChange { action: "delete", table: "public.t", key: [], set: [] }
+    assert (try change_sql(t, none, mut params)) is .Err(_)
+}

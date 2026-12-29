@@ -93,7 +93,7 @@ fn database_name(word: str) -> str {
     let parts = word.split("@")[0].split("/")
     let base = parts[parts.len() - 1].split(":")[0].clone()
     match base {
-        "postgresql" | "postgres" | "postgis" | "pgvector" => "PostgreSQL"
+        "postgresql" | "postgres" | "postgis" | "pgvector" | "timescaledb" => "PostgreSQL"
         "mysql" | "mysqld" | "mysql-server" => "MySQL"
         "mariadb" | "mariadbd" => "MariaDB"
         "redis" | "redis-server" => "Redis"

@@ -79,6 +79,21 @@ pnpm 10 is missing (packageManager in package.json)
 
 `pulo doctor` reads the project's version files (`package.json`, `.nvmrc`, `.tool-versions`, `go.mod` and more) and says only what surely isn't met. `pulo doctor --fix` asks before running each command, with mise, asdf or Homebrew, as you and never with `sudo`. `pulo tools` lists what your Mac has: tools and versions, databases and containers. Pulo never updates or removes any of it.
 
+## Look into its databases
+
+Pulo reads each island's Postgres and Redis or Valkey itself: tables, rows and keys, with nothing to install and no passwords to copy.
+
+```sh
+pulo db                                      # every island's databases
+pulo db schema agent-1/db
+pulo db query agent-1/db "select * from users limit 5"
+pulo db query agent-1/cache "GET session:1"
+pulo db query agent-1/db "delete from users where id = 3" --write
+echo "$DATABASE_URL" | pulo db add old-shop  # another database on this Mac
+```
+
+It only reads unless you say `--write`, and the database enforces that. Agents get `db_schema` and `db_query` for their own island. Saved connections are to this Mac only; their passwords are kept in Pulo's folder and never shown again. See [the API](docs/api.md#databases).
+
 ## Kubernetes, when a project needs it
 
 One small Kubernetes (K3s) runs in a VM of its own, off until you use it. No Docker, no cloud.
@@ -137,6 +152,7 @@ Then ask for something like *"make an island called fix-login and fix the login 
 - link its island to another island's app, and remove the link
 - run the project's GitHub workflows on its own code, and read what failed
 - apply to, read and empty its island's own Kubernetes namespace
+- look at its island's database tables and keys, and query them, writing only when it says so
 
 It can see which programs are missing, but not install them. It can't remove an island, reset code, approve commands, or touch another agent's island or yours. These limits apply to Pulo's tools: an agent still runs as you and can do anything your terminal can.
 

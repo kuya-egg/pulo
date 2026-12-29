@@ -1,0 +1,116 @@
+/// What both databases share: where one is, what a job answers with, and how much it may hold.
+/// Passwords stay in `Target`: nothing here puts them in an error.
+namespace dbclient
+
+/// The most rows of one answer, bytes of one value and of one answer, and time of one statement.
+pub const ROWS_MAX: u64 = 200
+pub const VALUE_MAX: u64 = 4096
+pub const ANSWER_MAX: u64 = 2097152
+pub const STATEMENT_MS: u64 = 10000
+
+/// Where a database is, always on this Mac. `database` is Redis's number for Redis.
+pub struct Target { pub kind: str, pub host: str = "127.0.0.1", pub port: u16 = 0, pub user: str = "", pub password: str = "", pub database: str = "" }
+
+/// The names of this Mac. Nothing else is ever connected to: Blood's TLS isn't audited, so no
+/// password or row leaves the machine.
+fn is_local(host: str) -> bool { host == "127.0.0.1" || host == "::1" || host == "localhost" }
+
+/// A connection to this Mac. `localhost` is either of its addresses.
+fn dial(host: str, port: u16) -> std.os.Fd needs { std.os.Libc } fails { Failure } {
+    if !is_local(host) { fail failure("Pulo only opens databases on this Mac.", "Use 127.0.0.1, ::1 or localhost.") }
+    let quick: std.os.Timespec = std.os.Timespec { sec: 5, nsec: 0 }
+    if host != "::1" {
+        if (try std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(port), .Some(quick))) is .Ok(fd) { return move fd }
+    }
+    if host != "127.0.0.1" {
+        if (try std.os.tcp_connect_addr(std.sys.SocketAddr.localhost_v6(port), .Some(quick))) is .Ok(fd) { return move fd }
+    }
+    fail failure("Nothing answers at $host port $port.", "Check that the database is running, then try again.")
+}
+
+/// Why a job failed, in words for the person.
+pub struct Failure { pub error: str, pub hint: str }
+
+fn failure(error: str, hint: str) -> Failure { Failure { error: error.clone(), hint: hint.clone() } }
+
+/// An answer with nothing in it yet.
+pub fn empty_job() -> client.DbJob {
+    client.DbJob { id: 0, status: "done", columns: [], rows: [], more: false, next: "", affected: 0, ms: 0, tables: [], error: "", hint: "" }
+}
+
+fn column(name: str, kind: str) -> client.DbColumn {
+    client.DbColumn { name: name.clone(), kind: kind.clone(), null: true, key: false, refers: "", default: "" }
+}
+
+fn null_value() -> client.DbValue { client.DbValue { text: "", null: true, cut: false } }
+
+/// A value as it is shown: at most `VALUE_MAX` bytes, cut between characters.
+fn shown(text: str) -> client.DbValue {
+    if text.len() <= VALUE_MAX { return client.DbValue { text: text.clone(), null: false, cut: false } }
+    client.DbValue { text: text[0..text.floor_char_boundary(VALUE_MAX)].clone(), null: false, cut: true }
+}
+
+/// Roughly what a value takes in the JSON of an answer.
+fn weight(v: client.DbValue) -> u64 {
+    let n: u64 = 32
+    for b in std.bytes.of_str(v.text) { n += if b < 32 { 6 } else if b == 34 || b == 92 { 2 } else { 1 } }
+    n
+}
+
+/// Adds a row unless the answer is full, and says whether it was added.
+fn add_row(mut job: client.DbJob, mut held: u64, move row: Vec<client.DbValue>) -> bool {
+    let size: u64 = 0
+    for v in row { size += weight(v) }
+    if job.rows.len() >= ROWS_MAX || held + size > ANSWER_MAX { job.more = true; return false }
+    held += size
+    job.rows.push(move row)
+    true
+}
+
+test "values are cut between characters" {
+    let long = std.text.join(Vec.filled<str>(2000, "é"), "")
+    let v = shown("$long$long")
+    assert v.cut && v.text.len() <= VALUE_MAX && !v.null
+    assert !shown("x").cut
+}
+
+test "a full answer takes no more rows" {
+    let job = empty_job()
+    let held: u64 = 0
+    let big = std.text.join(Vec.filled<str>(4000, "a"), "")
+    let n: u64 = 0
+    while add_row(mut job, mut held, [shown(big), shown(big), shown(big)]) { n += 1 }
+    assert job.more && job.rows.len() == n && n > 100 && n < 200 && held <= ANSWER_MAX
+}
+
+/// What a saved address says. Why it can't be used, otherwise, without the address: it holds a
+/// password.
+pub fn address(url: str) -> Target fails { Failure } {
+    let takes = "Use postgres://user:password@localhost:5432/name or redis://localhost:6379."
+    let query = url.split("?")
+    if query.len() > 2 || (query.len() == 2 && query[1] != "sslmode=disable") {
+        fail failure("The only setting Pulo takes is sslmode=disable.", takes)
+    }
+    let t = Target { kind: "" }
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let cfg = pg.Config.from_url(url) catch { e => { fail pg_failure(e) } }
+        t = Target { kind: "postgres", host: cfg.host.clone(), port: cfg.port, user: cfg.user.clone(), password: cfg.password.clone(), database: cfg.database.clone() }
+    } else if url.starts_with("redis://") {
+        let cfg = redis.Config.from_url(url) catch { e => { fail redis_failure(e) } }
+        t = Target { kind: "redis", host: cfg.host.clone(), port: cfg.port, user: cfg.username.clone(), password: cfg.password.clone(), database: "${cfg.db}" }
+    } else if url.starts_with("rediss://") {
+        fail failure("Pulo opens local databases without TLS.", "Use redis:// for one on this Mac.")
+    } else {
+        fail failure("That isn't an address Pulo can open.", takes)
+    }
+    if !is_local(t.host) { fail failure("Pulo only saves databases on this Mac.", "Use 127.0.0.1, ::1 or localhost.") }
+    move t
+}
+
+test "addresses say what they are, and only this Mac's are taken" {
+    assert (try address("postgres://a:secretword@localhost:5433/x?sslmode=disable")) is .Ok(t) && t.kind == "postgres" && t.port == 5433 && t.user == "a" && t.password == "secretword" && t.database == "x"
+    assert (try address("redis://[::1]/3")) is .Ok(r) && r.kind == "redis" && r.host == "::1" && r.port == 6379 && r.database == "3"
+    for url in ["postgres://a:secretword@db.example.com/x", "postgres://a:secretword@192.168.1.2/x", "redis://10.0.0.1", "postgres://a:secretword@127.0.0.1.example.com/x", "rediss://localhost", "mysql://a:secretword@localhost/x", "postgres://a:secretword@localhost/x?sslmode=require", "postgres://a:secretword@localhost/x?options=-c%20x"] {
+        assert (try address(url)) is .Err(e) && !e.error.contains("secretword")
+    }
+}

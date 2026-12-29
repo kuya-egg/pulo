@@ -1,0 +1,12 @@
+/// Looking into Postgres and Redis (and Valkey) for the database page, on Blood's `pg` and `redis`.
+/// Never through psql, whose backslash commands run shell commands.
+Package {
+    name: "dbclient"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "client", caps: [.Env, .Fs, .Net] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    ffi: Ffi { symbols: [] }
+}

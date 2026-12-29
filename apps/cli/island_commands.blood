@@ -83,6 +83,10 @@ enum Action {
     Doctor { fix: bool }
     /// `pulo daemon look 1` or `install ID`.
     ToolsWork { verb: str, id: i64 }
+    /// A database job's worker, or the one that cancels its query.
+    DbWork { verb: str, id: i64 }
+    /// `pulo db`; see `db.blood`.
+    Db { verb: str, name: str, sql: str, write: bool }
     Wrong { why: str }
 }
 
@@ -97,6 +101,7 @@ fn parse_island(a: [str]) -> Option<IslandCommand> {
     if verb == "ci" { return .Some(parse_ci(a[1..a.len()])) }
     if verb == "tools" || verb == "doctor" { return .Some(parse_tools(a)) }
     if verb == "k8s" { return .Some(parse_k8s(a[1..a.len()])) }
+    if verb == "db" { return .Some(parse_db(a[1..a.len()])) }
     let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
@@ -200,6 +205,9 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
             } else if words.len() == 2 && (first == "look" || first == "install") {
                 let id = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon $first ID") } }
                 .ToolsWork { verb: move first, id: id }
+            } else if words.len() == 2 && (first == "db" || first == "dbstop") {
+                let id = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon $first ID") } }
+                .DbWork { verb: move first, id: id }
             } else if words.len() == 2 && first == "warm" {
                 let project = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon warm PROJECT") } }
                 .Warm { project: project }
@@ -747,6 +755,8 @@ fn perform(action: Action, json: bool) -> u8
         .Tools => tools_command(client.pulo_home()?, json)?
         .Doctor { fix } => { return doctor(open_project(client.pulo_home()?)?, client.pulo_home()?, fix, json)? }
         .ToolsWork { verb, id } => { return daemon.tools_work(client.pulo_home()?, verb, id) }
+        .Db { verb, name, sql, write } => db_command(client.pulo_home()?, verb, name, sql, write, json)?
+        .DbWork { verb, id } => { return daemon.db_work(client.pulo_home()?, verb, id) }
         .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
         .K8sHost { dir } => { return cluster.serve(dir) }
         .K8sJob { id } => { return daemon.k8s_job(client.pulo_home()?, lib_folder()?, id) }
