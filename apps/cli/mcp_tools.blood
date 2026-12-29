@@ -188,7 +188,10 @@ fn urls(w: client.Workspace) -> Vec<str> {
 /// Status, folder, URLs, services and programs, one per line.
 fn summary(w: client.Workspace) -> str {
     let out = "${client.clean(w.name, false)}: ${client.clean(w.status, false)}\nfolder: ${w.path}\nbranch: ${client.clean(w.branch, false)}"
-    for a in w.apps { out.push("\napp ${client.clean(a.name, false)}: ${client.clean(a.url, false)} (${client.clean(a.status, false)})") }
+    for a in w.apps {
+        out.push("\napp ${client.clean(a.name, false)}: ${client.clean(a.url, false)} (${client.clean(a.status, false)})")
+        if a.name_url != "" { out.push(", by name ${client.clean(a.name_url, false)}") }
+    }
     for x in w.services { out.push("\nservice ${client.clean(x.name, false)}: ${client.clean(x.address, false)} (${client.clean(x.status, false)})") }
     for p in w.programs { out.push("\nrun-${p.id}: ${client.clean(p.command, false)}, port ${p.port}, ${client.clean(p.status, false)}") }
     for l in w.links { out.push("\nlink ${client.clean(l.name, false)}: ${client.clean(link_text(l), false)}") }

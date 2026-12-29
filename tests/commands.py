@@ -817,8 +817,9 @@ def tools():
 def doctor():
     c = Case()
     with c.fake() as fake:
-        said = c.run("doctor", code=1).stdout
-        assert "pnpm 10 is missing (packageManager in package.json)\n  brew install pnpm\n" in said, said
+        done = c.run("doctor", code=1)
+        said = done.stdout
+        assert "pnpm 10 is missing (packageManager in package.json)\n  brew install pnpm\n" in said, (said, done.stderr, fake.requests)
         assert "node >=24 is needed, and 22.1.0 is here" in said and "install it yourself" in said, said
         shown = json.loads(c.run("doctor", "--json", code=1).stdout)
         assert shown["project"] == "notes" and [m["tool"] for m in shown["missing"]] == ["pnpm", "node"], shown

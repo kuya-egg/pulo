@@ -1,0 +1,193 @@
+/// `GET /v1/doctor`: what is wrong with Pulo itself. It lists what no record claims, and never
+/// removes anything.
+namespace daemon
+
+/// How many ports of the range must be free before it is worth saying.
+const PORTS_LOW: i64 = 50
+
+fn found(mut out: Vec<client.DoctorProblem>, check: str, what: str, fix: str) {
+    out.push(client.DoctorProblem { check: check.clone(), what: what.clone(), fix: fix.clone() })
+}
+
+/// A path as a shell takes it.
+fn quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+fn leftover(mut out: Vec<client.DoctorProblem>, what: str, path: str) {
+    found(mut out, "unclaimed", "$what that no record claims: $path", "Look inside for anything you want, then: rm -rf ${quoted(path)}")
+}
+
+fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return [] } }
+    let out: Vec<str> = []
+    for e in list { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// Whether someone holds the lock of a project's seeds, so a seed is being built right now.
+fn seed_locked(home: str, project: i64) -> bool needs { std.sys.Fs } {
+    if !exists("${seed_dir(home, project)}/lock") { return false }
+    let taken = std.sys.Fs.try_lock_path("${seed_dir(home, project)}/lock") catch { std.sys.IoError { .. } => { return true } }
+    let .Some(lock) = move taken else { return true }
+    lock.release()
+    false
+}
+
+/// Every process with its command line.
+fn processes() -> Vec<(i64, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axww", "-o", "pid=,command="]
+    cmd.timeout_ns = 2_000_000_000
+    let out: Vec<(i64, str)> = []
+    let said = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { return out } }
+    for line in said.stdout.lines() {
+        let text = line.trim()
+        if (try text.find(" ")) is .Ok(at) {
+            out.push((std.num.parse_i64(text[0..at]) ?? 0, text[at + 1..text.len()].trim().clone()))
+        }
+    }
+    out
+}
+
+fn unclaimed(home: str, mut out: Vec<client.DoctorProblem>)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let owners = projects(home)?
+    let places = islands(home)?
+    let seeding = seeding_now(home)?
+    let running = processes()
+    // VMs and their disks. Boxes with plain names are the person's own, from `pulo box`.
+    for id in entries("$home/boxes") {
+        if id.starts_with(".") { continue }
+        let dir = "$home/boxes/$id"
+        let claimed = if id.starts_with("w.") {
+            let n = std.num.parse_i64(id[2..id.len()]) ?? 0
+            (places.any { w => w.id == n }) || seeding.contains(n - SEEDING_ISLANDS)
+        } else if id.starts_with("seed.") {
+            let n = std.num.parse_i64(id[5..id.len()]) ?? 0
+            seed_locked(home, n)
+        } else { engine.is_name(id) }
+        if claimed { continue }
+        let vm = running.find { r => r.1.ends_with(" engine $dir") }
+        if vm is .Some((pid, _)) {
+            found(mut out, "unclaimed", "A VM that no record claims is running: $dir", "Stop it with 'kill $pid', look at what you want to keep, then: rm -rf ${quoted(dir)}")
+        } else {
+            leftover(mut out, "A VM disk", dir)
+        }
+    }
+    // Engines whose folder is gone.
+    for (pid, command) in running {
+        let .Ok(at) = try command.find(" engine $home/boxes/") else { continue }
+        let dir = command[at + 8..command.len()].clone()
+        if !exists(dir) { found(mut out, "unclaimed", "A VM whose folder is gone is still running (pid $pid): $dir", "Stop it: kill $pid") }
+    }
+    // Code folders.
+    for name in entries("$home/worktrees") {
+        let dir = "$home/worktrees/$name"
+        if !(owners.any { p => p.name == name }) { leftover(mut out, "A folder of code", dir); continue }
+        for island in entries(dir) {
+            if !(places.any { w => w.path == "$dir/$island" }) { leftover(mut out, "A folder of code", "$dir/$island") }
+        }
+    }
+    // Programs working in folders that belong to no island.
+    for (pid, command) in running {
+        let cwd = folder_of(pid)
+        let inside = is_inside(cwd, "$home/worktrees") || is_inside(cwd, "$home/trash")
+        if !inside || (places.any { w => is_inside(cwd, w.path) }) { continue }
+        let shown = client.clean(command, false)
+        let short = if shown.len() > 120 { shown[0..shown.floor_char_boundary(120)].clone() } else { shown.clone() }
+        found(mut out, "unclaimed", "A program no record claims (pid $pid) works in $cwd: $short", "If you don't need it: kill $pid")
+    }
+    // Seed disks.
+    for name in entries("$home/seeds") {
+        let dir = "$home/seeds/$name"
+        let n = std.num.parse_i64(name) ?? 0
+        if !(owners.any { p => p.id == n }) { leftover(mut out, "Seed disks", dir); continue }
+        if seed_locked(home, n) { continue }
+        let newest = ""
+        let at: i64 = 0
+        for disk in entries(dir) {
+            if !disk.ends_with(".disk") { continue }
+            let st = std.sys.Fs.stat("$dir/$disk") catch { std.sys.IoError { .. } => { continue } }
+            if st.modified.ns >= at { at = st.modified.ns; newest = disk.clone() }
+        }
+        for disk in entries(dir) {
+            let used = disk == newest || (places.any { w => w.project == n && "${w.seed_key}.disk" == disk })
+            if (disk.ends_with(".disk") && !used) || disk.ends_with(".part") { leftover(mut out, "A seed disk", "$dir/$disk") }
+        }
+    }
+    // Logs, and what a removal or a seeding left half done.
+    for name in entries("$home/logs") {
+        let n: Option<i64> = try std.num.parse_i64(name)
+        let .Some(n) = n else { continue }
+        let kept = (places.any { w => w.id == n }) || (n > SEEDING_ISLANDS && (owners.any { p => p.id == n - SEEDING_ISLANDS }))
+        if !kept { leftover(mut out, "Logs", "$home/logs/$name") }
+    }
+    let busy = running_ops(home)?
+    for name in entries("$home/trash") {
+        if !(busy.any { o => name == "w.${o.island}" }) { leftover(mut out, "Removed code", "$home/trash/$name") }
+    }
+    for name in entries("$home/tmp") {
+        let claimed = (places.any { w => name == "index.${w.id}" }) || (seeding.any { p => name == "seed.$p" })
+        if !claimed { leftover(mut out, "A temporary file", "$home/tmp/$name") }
+    }
+    // Warm CI disks are named after their project.
+    for name in entries("$home/ci/warm") {
+        let first = name.split("-")[0].clone()
+        let n: Option<i64> = try std.num.parse_i64(first)
+        if n is .Some(n) && !(owners.any { p => p.id == n }) { leftover(mut out, "A warm CI disk", "$home/ci/warm/$name") }
+    }
+}
+
+/// Named URLs, the port range, and ports kept for islands that something else has taken.
+fn port_problems(home: str, mut out: Vec<client.DoctorProblem>) -> bool
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let listening = list_ports(home)?
+    let starting = false
+    let port = proxy_port()
+    if port != 0 && name_port(home)? != port {
+        match (listening.find { p => p.port == port }) {
+            .Some(held) => found(mut out, "names", "Named URLs are off: port $port is held by ${held.program} (pid ${held.pid}).", "Stop it, or run 'pulo daemon stop' and set PULO_PROXY_PORT to a free port. Direct addresses work.")
+            .None => { starting = true }
+        }
+    }
+    let first = std.num.parse_i64(std.sys.Env.var("PULO_FIRST_PORT") ?? "41000") ?? 41000
+    let taken: Set<i64> = Set.new<i64>()
+    for p in listening { if p.port >= first && p.port < first + PORTS { let _ = taken.insert(p.port) } }
+    let kept: Vec<(i64, str)> = []
+    for w in islands(home)? {
+        if (try boxes.spec(home, box_id(w.id))) is .Ok(spec) {
+            for s in spec.services { for p in s.ports { kept.push((p.host.to_i64(), w.name.clone())) } }
+            for p in spec.reserved { kept.push((p.to_i64(), w.name.clone())) }
+        }
+    }
+    for (number, island) in kept {
+        if number >= first && number < first + PORTS { let _ = taken.insert(number) }
+        for held in listening {
+            if held.port != number || held.managed || held.workspace == island { continue }
+            found(mut out, "ports", "Port $number, kept for $island, is held by ${held.program} (pid ${held.pid}).", "Stop it before starting $island: kill ${held.pid}")
+            break
+        }
+    }
+    let free = PORTS - taken.len().to_i64()
+    if free < PORTS_LOW {
+        found(mut out, "ports", "Only $free ports from $first to ${first + PORTS - 1} are free.", "Stop programs ('pulo ports') or remove islands you no longer need ('pulo rm NAME').")
+    }
+    starting
+}
+
+fn doctor_shown(home: str) -> client.DoctorList
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let out: Vec<client.DoctorProblem> = []
+    let starting = port_problems(home, mut out)?
+    let free = free_bytes(home)
+    let keep = settings(home)?.keep_free_mb
+    if free > 0 && free / MIB < keep {
+        found(mut out, "disk", "The disk has ${memory_text(free / MIB)} free; Pulo keeps ${memory_text(keep)} free and won't make an island.", "Free some space, or lower it: pulo settings set keep-free 5g")
+    }
+    unclaimed(home, mut out)?
+    client.DoctorList { problems: move out, starting: starting }
+}
+
+test "a path is quoted for the shell" {
+    assert quoted("/a b/it's") == "'/a b/it'\\''s'"
+}

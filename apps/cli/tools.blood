@@ -100,21 +100,33 @@ fn lacking_of(list: client.ToolList, name: str) -> Vec<client.ToolMissing> {
     out
 }
 
-@derive(std.Json) struct DoctorShown { project: str, missing: Vec<client.ToolMissing> }
+/// `pulo`: what is wrong with Pulo itself.
+@derive(std.Json) struct DoctorShown { project: str, missing: Vec<client.ToolMissing>, pulo: Vec<client.DoctorProblem> = [] }
 
-/// Exit 1 when something is missing.
-fn doctor(s: Session, home: str, fix: bool, json: bool) -> u8
-    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+/// Exit 1 when something is missing, or something is wrong with Pulo.
+fn doctor(home: str, fix: bool, json: bool) -> u8
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let pulo = pulo_problems(home)?
+    let own: u8 = if pulo.is_empty() { 0 } else { 1 }
+    if !json { tell(pulo_text(pulo))? }
+    // Pulo itself is checked anywhere; the rest needs a project.
+    let s = open_project(home) catch {
+        client.Trouble { code, why, body } => {
+            if json { tell_json(std.json.encode(DoctorShown { project: "", missing: [], pulo: pulo.clone() }))? }
+            fail client.Trouble { code: code, why: why.clone(), body: body.clone() }
+        }
+        _ => ?
+    }
     let project = s.opened.project.clone()
     if !project.trusted { fail client.trouble("${project.name} isn't approved yet, so its files aren't read. Read its commands and approve them with 'pulo trust'.") }
     let (list, _) = looked(s.socket)?
     let missing = lacking_of(list, project.name)
     if json {
-        tell_json(std.json.encode(DoctorShown { project: project.name.clone(), missing: missing.clone() }))?
+        tell_json(std.json.encode(DoctorShown { project: project.name.clone(), missing: missing.clone(), pulo: move pulo }))?
     } else {
         tell(missing_text(project.name, missing, (list.managers.any { m => m.name == "Homebrew" })))?
     }
-    if missing.is_empty() { return 0 }
+    if missing.is_empty() { return own }
     if !fix { return 1 }
     for m in missing {
         if m.how.command == "" { continue }
@@ -128,7 +140,7 @@ fn doctor(s: Session, home: str, fix: bool, json: bool) -> u8
     }
     let (after, _) = looked(s.socket)?
     let left = lacking_of(after, project.name)
-    if left.is_empty() { tell("\n${project.name} has what it needs.\n")?; return 0 }
+    if left.is_empty() { tell("\n${project.name} has what it needs.\n")?; return own }
     1
 }
 

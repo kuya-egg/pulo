@@ -19,10 +19,15 @@ TOOLS = f"{W}/tools"  # every program the tests start has this folder in its arg
 SCRIPTS = {
     # Speaks for an engine: holds box.json, answers on engine.sock, and serves each service's port.
     # GET shows the disk, POST adds a line to it.
-    "engine.py": """import fcntl,http.server,json,os,socket,sys,threading
+    "engine.py": """import fcntl,http.server,json,os,socket,sys,threading,time
 box = sys.argv[1]
 held = open(box + '/box.json')
-fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+# Like the real one: whoever asks if it runs holds the lock for an instant.
+for left in range(49, -1, -1):
+    try: fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+    except OSError:
+        if not left: raise
+        time.sleep(0.01)
 spec = json.load(held)
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -924,8 +929,19 @@ def case_locked_images():
     b = p.new("b")
     assert runs(b) == other and p.db(b) == ["one"], (runs(b), p.db(b))
 
+    # A rebuilt seed is made with the locked image, so the next island finds it built.
+    s = p.ok("POST", f"{p.p}/seed")
+    def seeded():
+        s.update(p.ok("GET", f"/v1/seedings/{s['id']}"))
+        return s["status"] != "running"
+    until("the seed is rebuilt", seeded, 30)
+    assert s["status"] == "done", s
+    d = p.new("d")
+    assert runs(d) == other and [x["detail"] for x in d["operation"]["steps"] if x["name"] == "seed"] == ["already built"], d["operation"]
+
     # A damaged lock is said before anything is made.
     lock("sha256:nonsense")
+    p.refused("invalid_manifest", "POST", f"{p.p}/seed")
     e = p.refused("invalid_manifest", "POST", f"{p.p}/workspaces", {"name": "c"})
     assert not os.path.exists(f"{p.home}/worktrees/demo/c"), e
 

@@ -24,7 +24,7 @@ NOTES = "220,000 notes"
 
 HOME = os.path.realpath(tempfile.mkdtemp(prefix="pulo-w.", dir="/tmp"))
 REPO = os.path.join(HOME, "notes")
-ENV = dict(os.environ, PULO_HOME=HOME, PULO_FIRST_PORT="50000")
+ENV = dict(os.environ, PULO_HOME=HOME, PULO_FIRST_PORT="50000", PULO_PROXY_PORT="0")
 ENV.pop("PULO_LIB", None)
 times = []
 started = []  # programs this script started itself

@@ -1,0 +1,93 @@
+/// `pulo restart`, `pulo seed` and what `pulo doctor` says about Pulo itself.
+namespace pulo
+
+/// Every app, one after another in the order they start in, or the one app or service named.
+fn restart(s: Session, name: str, app: str, began: u64, json: bool)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let w = pick_island(s, name, "restart")?
+    let wanted: Vec<str> = []
+    if app != "" { wanted.push(app.clone()) } else { for a in w.apps { wanted.push(a.name.clone()) } }
+    if wanted.is_empty() { fail client.trouble("$name has no apps. Name a service to restart: 'pulo show $name' lists them.") }
+    for i in 0..wanted.len() {
+        let one = wanted[i].clone()
+        let order = std.json.encode(client.RestartOrder { name: one.clone() })
+        let (op, body) = operate(s, "/v1/workspaces/${w.id}/restart", order, name, "Restarting $one of", json)?
+        // One JSON answer: the island after the last of them.
+        if !json || i + 1 == wanted.len() { finish(s, name, body, op, "has $one running again", began, json)? }
+    }
+}
+
+/// Starts a seeding and follows it, showing what setup and the seed commands say.
+fn seed(s: Session, json: bool)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { client.Trouble, std.sys.IoError } {
+    let body = client.call(s.socket, "POST", "/v1/projects/${s.opened.project.id}/seed", "")?
+    let now = client.decode<client.Seeding>(body)?
+    if !json { tell("Building the seed data of ${s.opened.project.name} again\n")? }
+    let setup: u64 = 0
+    let seeded: u64 = 0
+    while true {
+        if !json {
+            setup = print_new("${now.logs}/setup.log", setup)?
+            seeded = print_new("${now.logs}/seed.log", seeded)?
+        }
+        if now.status != "running" { break }
+        std.time.sleep(std.time.millis(POLL_MS.to_i64()))
+        body = client.call(s.socket, "GET", "/v1/seedings/${now.id}", "")?
+        now = client.decode<client.Seeding>(body)?
+    }
+    if json { tell_json(body)? }
+    if now.status != "done" {
+        let problem = match now.error {
+            .Some(e) => e.clone()
+            .None => client.Problem { code: "internal", message: "It failed without saying why.", hint: "See daemon.log in Pulo's folder." }
+        }
+        fail client.Trouble { code: client.exit_code(problem.code), why: client.explain(problem) }
+    }
+    if !json { tell("Done. New islands get this data. Existing islands keep theirs, and 'pulo reset' gives them what they started with.\n")? }
+}
+
+fn problem(check: str, what: str, fix: str) -> client.DoctorProblem { client.DoctorProblem { check: check.clone(), what: what.clone(), fix: fix.clone() } }
+
+/// Git and the daemon, checked from here, and what the daemon finds.
+fn pulo_problems(home: str) -> Vec<client.DoctorProblem>
+    needs { boxes.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { client.Trouble, std.sys.IoError } {
+    let out: Vec<client.DoctorProblem> = []
+    let git = std.sys.command("git")
+    git.args = ["--version"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(git)
+    if ran is .None { out.push(problem("git", "Git isn't working.", "Install it: xcode-select --install")) }
+    let socket = reach_daemon(home) catch {
+        client.Trouble { why, .. } => {
+            out.push(problem("daemon", "The daemon isn't running: $why", "See $home/daemon.log, fix that, then run 'pulo daemon start'."))
+            return out
+        }
+        _ => ?
+    }
+    for i in 0..20 {
+        let reply = client.exchange(socket, "GET", "/v1/doctor", "") catch {
+            client.Unreachable { why } => { fail client.trouble("Lost the daemon: $why.") }
+            _ => ?
+        }
+        // A daemon from before this check, still running, has nothing to say.
+        if reply.status == 404 { break }
+        let found = client.decode<client.DoctorList>(client.accept(move reply)?)?
+        // A daemon that just started is given a moment to get the names' port.
+        if found.starting && i < 19 { std.time.sleep(std.time.millis(100)); continue }
+        for p in found.problems { out.push(p.clone()) }
+        if found.starting { out.push(problem("names", "Named URLs aren't up.", "See $home/daemon.log, then run 'pulo daemon stop' and try again.")) }
+        break
+    }
+    out
+}
+
+fn pulo_text(problems: Vec<client.DoctorProblem>) -> str {
+    if problems.is_empty() { return "Pulo itself is fine.\n" }
+    let out = ""
+    for p in problems { out.push("${client.clean(p.what, false)}\n  ${client.clean(p.fix, false)}\n") }
+    out
+}
+
+test "what is wrong with Pulo comes with its fix" {
+    assert pulo_text([]) == "Pulo itself is fine.\n"
+    assert pulo_text([problem("git", "Git isn't working.", "Install it: x")]) == "Git isn't working.\n  Install it: x\n"
+}

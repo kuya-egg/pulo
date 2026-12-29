@@ -31,6 +31,8 @@ pub extern service Sys {
     fn proc_pidpath(pid: i32, @ptr mut into: [u8], size: u32) -> i32 = "proc_pidpath"
     fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage"
     fn mach_timebase_info(@ptr mut into: [u32]) -> i32 = "mach_timebase_info"
+    fn setrlimit(what: i32, @ptr limit: [Limit]) -> i32 = "setrlimit"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u64], @ptr mut len: [u64], new: Option<std.ffi.Ptr<u8>>, new_len: u64) -> i32 = "sysctlbyname"
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"

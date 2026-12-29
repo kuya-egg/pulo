@@ -64,13 +64,15 @@ fn inputs_hash(wt: str, patterns: Vec<str>) -> str needs { std.sys.Env, boxes.Sy
     hex(h.finish())
 }
 
-fn seed_key(m: manifest.Manifest, spec: engine.Spec, inputs: str) -> str {
+/// `generation`: see `seed_generation`; 0 before any `pulo seed`.
+fn seed_key(m: manifest.Manifest, spec: engine.Spec, inputs: str, generation: i64) -> str {
     let h = std.crypto.Sha256.new()
     for s in spec.services { feed(mut h, std.bytes.of_str(s.digest)) }
     feed_services(mut h, m)
     for name in manifest.secrets(m) { feed(mut h, std.bytes.of_str(name)) }
     for c in m.seed_run { feed(mut h, std.bytes.of_str(c)) }
     feed(mut h, std.bytes.of_str(inputs))
+    if generation != 0 { feed(mut h, std.bytes.of_str("$generation")) }
     hex(h.finish())
 }
 
@@ -120,7 +122,7 @@ fn drop_unused(home: str, project: i64) needs { std.sys.Clock, std.sys.Fs } fail
 }
 
 /// Starts a throwaway box, runs the seed commands against it, shuts it down cleanly and keeps its disk.
-fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key: str)
+fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key: str, apps: Vec<App>)
     needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     let id = seed_box(p.id)
     remove_box(home, id)?
@@ -133,17 +135,17 @@ fn build_seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest, key:
     let made = boxes.create(home, lib, id, wants, digests, cpus, m.memory_mb, 0, "") catch {
         boxes.Failed { why, .. } => { fail engine_failed(why) }
     }
-    let built = try fill_seed(home, p, w, m, secrets, made.services, key)
+    let built = try fill_seed(home, p, w, m, secrets, made.services, key, apps)
     remove_box(home, id)?
     if built is .Err(e) { fail e }
 }
 
-fn fill_seed(home: str, p: Project, w: Ws, m: manifest.Manifest, secrets: Map<str, str>, services: Vec<engine.Service>, key: str)
+fn fill_seed(home: str, p: Project, w: Ws, m: manifest.Manifest, secrets: Map<str, str>, services: Vec<engine.Service>, key: str, apps: Vec<App>)
     needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Oops } {
     let id = seed_box(p.id)
     boxes.start(home, id) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
     if !m.seed_run.is_empty() {
-        let env = resolve(m.env, values(secrets, services, apps(home, w.id)?))?
+        let env = resolve(m.env, values(secrets, services, apps))?
         env.push("PULO_WORKSPACE=${w.name}")
         env.push("PULO_HOME=$home")
         let log = "${log_dir(home, w.id)}/seed.log"

@@ -21,6 +21,9 @@ Codes: `invalid_manifest`, `not_trusted`, `not_found`, `name_taken`, `branch_exi
 | `GET /v1/stats` | | `{"at_ms", "mac", "limit", "workspaces"}`: what everything uses now; see [Stats](#stats) |
 | `GET /v1/settings` | | Settings; see [Settings and limits](#settings-and-limits) |
 | `PUT /v1/settings` | any of `memory_mb`, `cpus`, `keep_free_mb`, `idle_minutes` | Settings, with `running_over` |
+| `GET /v1/doctor` | | `{"problems": [{"check", "what", "fix"}], "starting"}`: what is wrong with Pulo itself; see [Doctor](#doctor) |
+| `POST /v1/projects/{p}/seed` | | 202 `{"id", "status", "logs", "error"}`: builds the seed disk again; see [Seeding again](#seeding-again) |
+| `GET /v1/seedings/{id}` | | The same; `status` is `running`, `done` or `failed` |
 | `GET /v1/disk` | | `{"bytes", "free"}`: what boxes, seeds, images and logs take, and what the disk has left. Code isn't counted, and copies that share their blocks are each counted whole. 0 when it can't be told |
 | `POST /v1/projects/open` | `{"dir"}` | `{"project", "workspace"}`; `workspace` is the name when `dir` is inside one, else `""` |
 | `POST /v1/projects/{p}/trust` | `{"commands": [...]}` | `{"project"}`, only while these are exactly the current commands |
@@ -278,7 +281,7 @@ One small cluster (`packages/cluster`) in a VM of 2 GB, made at its first use.
 {"id": 1, "project": 1, "name": "agent-1", "status": "ready", "branch": "pulo/agent-1", "path": "/...",
  "kept": false, "by_agent": false, "agents": 0, "changes": 3,
  "services": [{"name": "db", "status": "ready", "address": "127.0.0.1:41000"}],
- "apps": [{"name": "web", "status": "ready", "url": "http://localhost:41001", "port": 41001}],
+ "apps": [{"name": "web", "status": "ready", "url": "http://localhost:41001", "port": 41001, "name_url": "http://web.agent-1.shop.localhost:7700"}],
  "programs": [Program], "operation": Operation, "error": "",
  "links": [{"name": "API_URL", "to": 2, "island": "new-prices", "app": "api",
             "url": "http://localhost:41005", "status": "ready", "replaces": true}],
@@ -302,6 +305,18 @@ One small cluster (`packages/cluster`) in a VM of 2 GB, made at its first use.
 **Program**: `{"id", "command", "pid", "port", "status"}`, for commands started with `run`. Each gets a free port in `PORT`. `status` is `running`, `stopping` or `exited`.
 
 **Port**: `{"port", "address", "pid", "program", "workspace", "managed", "project"}`. `managed` means Pulo holds it: a program it started, or an island's service. `workspace` and `project` are `""` for a port that belongs to neither.
+
+## Named URLs
+
+Each app's `name_url` is `http://APP.ISLAND.PROJECT.localhost:PORT`, and `""` while the proxy isn't up; `url` is the direct address. The port is 7700, or `PULO_PROXY_PORT` in the daemon's environment (0 turns names off). The proxy is a process the daemon starts and ends; it listens on `127.0.0.1` only and sends a request to the port of the app its `Host` names, trying `127.0.0.1` and `::1`. Any other name gets a 404 page; an island or app that isn't running gets a 503 or 502 page with the command that helps. The app sees the `Host` the client sent, with `X-Forwarded-For`, `-Host`, `-Proto` and `-Port` set by Pulo (those sent in are dropped). Each connection carries one request, except WebSockets.
+
+## Doctor
+
+`check` is `names` (something else holds the named URLs' port), `ports` (another program holds a port kept for an island, or few ports of the range are free), `disk` (less free than `keep_free_mb`) or `unclaimed` (a VM, disk, folder or program under Pulo's folder that no record claims). Each has a `fix` for the person; nothing is ever removed or stopped. `starting` says the names' port isn't taken yet but isn't held by anyone else: ask again in a moment. Git and whether the daemon starts are checked by `pulo doctor` itself.
+
+## Seeding again
+
+`POST /v1/projects/{p}/seed` builds the data of the project's `repo.base` again (else the current branch), in a worker: a throwaway worktree, copies, `setup` and `seed`, as a new island would, without starting apps. New islands get the new disk. Existing islands keep their data and the disk they started from, so `reset` still gives them that. `logs` is the folder with `setup.log` and `seed.log`. Asking while one is under way answers with that one. It needs the project trusted, services in `pulo.yaml`, and room for one more VM.
 
 ## Agents
 

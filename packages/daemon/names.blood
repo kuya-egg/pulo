@@ -1,0 +1,121 @@
+/// Named URLs, `http://APP.ISLAND.PROJECT.localhost:7700`: what the daemon knows about them. The
+/// proxy that serves them is a process of its own (proxy.blood) which the daemon starts, starts again
+/// when it goes, and ends when it ends itself. One whose daemon was killed ends by itself.
+namespace daemon
+
+const PROXY_PORT: i64 = 7700
+
+/// The port named URLs are on: `PULO_PROXY_PORT`, or 7700. 0 turns them off.
+fn proxy_port() -> i64 needs { std.sys.Env } {
+    let port = std.num.parse_i64(std.sys.Env.var("PULO_PROXY_PORT") ?? "") ?? PROXY_PORT
+    if port >= 0 && port <= 65535 { port } else { PROXY_PORT }
+}
+
+/// The port the proxy answers on now, or 0 while it doesn't.
+fn name_port(home: str) -> i64 needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT port, pid, started FROM proxy WHERE id = 1", [])?
+    if rows.len() == 0 || !alive_as(int_at(rows, 0, 1), int_at(rows, 0, 2)) { return 0 }
+    int_at(rows, 0, 0)
+}
+
+fn name_url(app: str, island: str, project: str, port: i64) -> str {
+    if port == 0 { "" } else { "http://$app.$island.$project.localhost:$port" }
+}
+
+/// Starts the proxy when there is none.
+fn check_proxy(home: str, lib: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    if proxy_port() == 0 { return }
+    let rows = query(home, "SELECT pid, started FROM proxy WHERE id = 1", [])?
+    if rows.len() > 0 && alive_as(int_at(rows, 0, 0), int_at(rows, 0, 1)) { return }
+    let _ = change(home, "INSERT OR REPLACE INTO proxy (id, port, pid, started) VALUES (1, 0, 0, 0)", [])?
+    spawn_gated(home, lib, "proxy", 1, "UPDATE proxy SET pid = ?, started = ? WHERE id = ?")?
+}
+
+/// Ends the proxy, and returns once it has gone.
+fn stop_proxy(home: str) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT pid, started FROM proxy WHERE id = 1", [])?
+    if rows.len() == 0 { return }
+    let pid = int_at(rows, 0, 0)
+    let started = int_at(rows, 0, 1)
+    if alive_as(pid, started) {
+        // It only reads Pulo's records, so it may be cut off at any moment.
+        let _ = Sys.kill(pid.to_i32(), SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+        let status: Vec<i32> = [0]
+        for _ in 0..100 {
+            let _ = Sys.waitpid(pid.to_i32(), mut status, 1)
+            if !alive_as(pid, started) { break }
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    let _ = change(home, "DELETE FROM proxy", [])?
+}
+
+/// Where a request for a name goes: an app's port, or a page that says why it can't.
+enum Route { Go { port: i64, app: str, island: str }, Page { status: u16, text: str } }
+
+/// `(app, island, project)` of a Host header such as `web.agent-1.shop.localhost:7700`.
+fn host_parts(host: str) -> Option<(str, str, str)> {
+    let name = std.text.ascii_lower_str(host.trim())
+    let parts_of_host = name.split(":")
+    if parts_of_host.len() > 2 || (parts_of_host.len() == 2 && !(parts_of_host[1].is_empty() || is_port(parts_of_host[1]))) { return .None }
+    name = parts_of_host[0].clone()
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    let parts = name.split(".")
+    if parts.len() != 4 || parts[3] != "localhost" || !is_name_label(parts[0]) || !is_name_label(parts[1]) || !is_name_label(parts[2]) { return .None }
+    .Some((parts[0].clone(), parts[1].clone(), parts[2].clone()))
+}
+
+fn is_port(s: str) -> bool {
+    let number: Option<u64> = try std.num.parse_u64(s)
+    number is .Some(_)
+}
+
+fn is_name_label(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { return false }
+    }
+    true
+}
+
+fn page(status: u16, text: str) -> Route { .Page { status: status, text: text.clone() } }
+
+fn unknown_name() -> Route {
+    page(404, "Pulo doesn't know this name.\n\nUse an address that 'pulo ls' or 'pulo show <island>' prints.\n")
+}
+
+/// Only ever the port of the app the name says, and only while the app is running.
+fn route(home: str, host: str) -> Route needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let .Some((app, island_name, project_name)) = host_parts(host) else { return unknown_name() }
+    let rows = query(home, "$WS WHERE name = ? AND project = (SELECT id FROM projects WHERE name = ?)", [txt(island_name), txt(project_name)])?
+    let found = read_islands(rows)
+    if found.is_empty() { return unknown_name() }
+    let w = found[0]
+    let port: i64 = 0
+    for a in apps(home, w.id)? { if a.name == app { port = a.port } }
+    let listed = (apps(home, w.id)?.any { a => a.name == app })
+    // An island being made has no apps yet, but its name is one people already have.
+    if !listed && w.state != "new" { return unknown_name() }
+    if latest_op(home, w.id)? is .Some(o) && o.status == "running" && o.kind != "restart" {
+        return page(503, "$island_name is ${doing(o.kind)}. Try again in a moment.\n\nSee how far it is: pulo show $island_name\n")
+    }
+    if w.state == "stopped" { return page(503, "$island_name is stopped.\n\nStart it: pulo start $island_name\n") }
+    if w.state != "ready" { return page(503, "$island_name didn't start.\n\nSee why: pulo show $island_name\nThen try again: pulo start $island_name\n") }
+    let running = false
+    for p in procs_of(home, w.id)? { if p.app == app && p.status == "running" && alive(p) { running = true } }
+    if !running || port == 0 {
+        return page(503, "$app of $island_name isn't running.\n\nSee why: pulo logs $island_name $app\nStart it again: pulo stop $island_name && pulo start $island_name\n")
+    }
+    .Go { port: port, app: move app, island: move island_name }
+}
+
+test "names are four labels ending in localhost" {
+    let ok = host_parts("web.agent-1.shop.localhost:7700")
+    assert ok == .Some(("web", "agent-1", "shop"))
+    assert host_parts("WEB.Agent-1.shop.localhost.") == .Some(("web", "agent-1", "shop"))
+    assert host_parts("localhost:7700") == .None && host_parts("shop.localhost") == .None && host_parts("evil.com:7700") == .None
+    assert host_parts("web.agent-1.shop.localhost.evil.com") == .None && host_parts("a.web.agent-1.shop.localhost") == .None
+    assert host_parts("web..shop.localhost") == .None && host_parts("web.agent-1.shop.localhost:x") == .None && host_parts("127.0.0.1:7700") == .None
+    assert name_url("web", "a", "shop", 0) == "" && name_url("web", "a", "shop", 7700) == "http://web.a.shop.localhost:7700"
+}

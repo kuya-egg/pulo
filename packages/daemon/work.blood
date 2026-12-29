@@ -293,11 +293,11 @@ fn seed(home: str, lib: str, p: Project, w: Ws, m: manifest.Manifest) -> str
     needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
     if m.services.is_empty() && m.seed_run.is_empty() { return "nothing to seed" }
     let inputs = inputs_hash(w.path, m.seed_inputs)?
-    let key = seed_key(m, box_spec(home, box_id(w.id))?, inputs)
+    let key = seed_key(m, box_spec(home, box_id(w.id))?, inputs, seed_generation(home, p.id)?)
     let lock = lock_seeds(home, p.id)?
     defer lock.release()
     let built = exists(seed_path(home, p.id, key))
-    if !built { build_seed(home, lib, p, w, m, key)? }
+    if !built { build_seed(home, lib, p, w, m, key, apps(home, w.id)?)? }
     let _ = change(home, "UPDATE workspaces SET seed_key = ?, inputs = ? WHERE id = ?", [txt(key), txt(inputs), num(w.id)])?
     drop_unused(home, p.id)?
     if built { "already built" } else { "built" }
@@ -312,7 +312,23 @@ fn fresh_disk(home: str, w: Ws) needs { std.os.Libc, std.sys.Clock, std.sys.Fs }
     boxes.swap_disk(home, box_id(w.id), from) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
 }
 
-fn start_services(home: str, w: Ws) needs { std.os.Libc, boxes.Sys, engine.Posix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+/// Who has a port that is kept for `what`, as the error that says so.
+fn port_taken(home: str, w: Ws, port: i64, what: str) -> Oops needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    let holder = "another program"
+    let stop = "Find it with 'pulo ports', stop it"
+    for p in list_ports(home)? {
+        if p.port == port { holder = "${p.program} (pid ${p.pid})"; stop = "Stop it ('kill ${p.pid}')"; break }
+    }
+    step_failed("Port $port, kept for $what, is taken by $holder.", "$stop, then run 'pulo start ${w.name}'.")
+}
+
+fn start_services(home: str, w: Ws) needs { Sys, std.os.Libc, boxes.Sys, engine.Posix, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Oops } {
+    // A stopped island's ports are free for others to take.
+    if !boxes.running(home, box_id(w.id)) {
+        for s in box_spec(home, box_id(w.id))?.services {
+            for p in s.ports { if engine.answers(p.host) { fail port_taken(home, w, p.host.to_i64(), s.name)? } }
+        }
+    }
     boxes.start(home, box_id(w.id)) catch { boxes.Failed { why, .. } => { fail engine_failed(why) } }
 }
 
@@ -362,7 +378,7 @@ fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, mut op: Op, on
         if !only.is_empty() && a.name != only { continue }
         let port: i64 = 0
         for x in ports { if x.name == a.name { port = x.port } }
-        if listening(port) { fail step_failed("Port $port, kept for ${a.name}, is already in use.", "Stop what uses it ('pulo ports'), then try again.") }
+        if listening(port) { fail port_taken(home, w, port, a.name)? }
         let .Some(real) = resolved("${w.path}/${a.dir}") else { fail step_failed("The folder ${a.dir} of app ${a.name} doesn't exist in ${w.name}.", "Fix apps.${a.name}.dir in pulo.yaml.") }
         if !is_inside(real, w.path) { fail step_failed("The folder ${a.dir} of app ${a.name} leads outside the island.", "Fix apps.${a.name}.dir in pulo.yaml.") }
         let log = "${log_dir(home, w.id)}/${a.name}.log"
@@ -373,13 +389,19 @@ fn start_apps(home: str, p: Project, w: Ws, m: manifest.Manifest, mut op: Op, on
         let limit = health_ms()
         let until = now_ms() + limit
         while true {
-            if !alive(program) { fail step_failed("The app ${a.name} exited.\n${tail(log)}", "See 'pulo logs ${w.name} ${a.name}', fix it, then run 'pulo start ${w.name}'.") }
+            if !alive(program) {
+                let said = tail(log)
+                // A port of its own, taken by someone, is how ignoring $PORT can also end.
+                let fix = if said.contains("EADDRINUSE") || said.contains("ddress already in use") { port_advice(real, a.name, a.run) }
+                    else { "See 'pulo logs ${w.name} ${a.name}', fix it, then run 'pulo start ${w.name}'." }
+                fail step_failed("The app ${a.name} exited.\n$said", fix)
+            }
             if healthy(port, a.health) { break }
             if now_ms() >= until {
                 let elsewhere = ports_of(home, program.pid)?
                 let why = if elsewhere.is_empty() || elsewhere.contains("$port") { "did not answer on port $port within ${limit / 1000} s." }
                     else { "listens on port ${std.text.join(elsewhere, ", ")}, not on $$PORT ($port)." }
-                fail step_failed("The app ${a.name} $why\n${tail(log)}", "Make its run command listen on $$PORT, often with a flag such as --port $$PORT.")
+                fail step_failed("The app ${a.name} $why\n${tail(log)}", port_advice(real, a.name, a.run))
             }
             std.time.sleep(std.time.millis(50))
         }

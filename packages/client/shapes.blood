@@ -7,7 +7,7 @@ namespace client
 @derive(std.Json) pub struct Project { pub id: i64, pub name: str, pub root: str, pub trusted: bool, pub commands: Vec<str> }
 @derive(std.Json) pub struct Opened { pub project: Project, pub workspace: str }
 @derive(std.Json) pub struct ServiceInfo { pub name: str, pub status: str, pub address: str }
-@derive(std.Json) pub struct AppInfo { pub name: str, pub status: str, pub url: str, pub port: i64 }
+@derive(std.Json) pub struct AppInfo { pub name: str, pub status: str, pub url: str, pub port: i64, pub name_url: str = "" }
 @derive(std.Json) pub struct Program { pub id: i64, pub command: str, pub pid: i64, pub port: i64, pub status: str }
 /// A variable of an island that leads to an app of another. `status` is `ready` or `waiting`.
 @derive(std.Json) pub struct Link { pub name: str, pub to: i64, pub island: str, pub app: str, pub url: str = "", pub status: str, pub replaces: bool = false }
@@ -78,6 +78,13 @@ namespace client
 @derive(std.Json) pub struct DestroyOrder { pub force: bool }
 @derive(std.Json) pub struct RestartOrder { pub name: str }
 @derive(std.Json) pub struct LinkOrder { pub to: i64, pub app: str, pub name: str }
+
+/// What is wrong with Pulo itself (`GET /v1/doctor`). `starting`: named URLs aren't up yet, with no
+/// one else on their port, so ask again in a moment.
+@derive(std.Json) pub struct DoctorProblem { pub check: str, pub what: str, pub fix: str }
+@derive(std.Json) pub struct DoctorList { pub problems: Vec<DoctorProblem>, pub starting: bool = false }
+/// A `pulo seed`: `status` is running, done or failed; `logs` the folder of its setup and seed logs.
+@derive(std.Json) pub struct Seeding { pub id: i64, pub status: str, pub logs: str = "", pub error: Option<Problem> = .None }
 
 // A run of a project's workflows. `status` is waiting, preparing, running, passed, failed or
 // stopped; a job's is running, passed, failed, skipped or unsupported.

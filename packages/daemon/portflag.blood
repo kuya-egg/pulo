@@ -1,0 +1,53 @@
+/// An app that ignores $PORT: what to tell its owner, naming their framework's own flag.
+namespace daemon
+
+@derive(std.Json) struct Scripts { scripts: Option<Map<str, str>> = .None }
+
+/// The port flag of the first known server among a command's words, with its name, or `.None`.
+fn framework_flag(command: str) -> Option<(str, str)> {
+    for word in command.split(" ") {
+        let parts = word.split("/")
+        let name = parts[parts.len() - 1].clone()
+        let found = match name {
+            "vite" => "--port $$PORT --strictPort"
+            "next" => "-p $$PORT"
+            "astro" | "nuxt" | "nuxi" | "ng" | "webpack" | "webpack-dev-server" | "vue-cli-service" | "expo" | "wrangler" | "jekyll" => "--port $$PORT"
+            "uvicorn" | "fastapi" | "flask" => "--port $$PORT"
+            "rails" | "storybook" | "hugo" | "http-server" | "puma" => "-p $$PORT"
+            "serve" => "-l $$PORT"
+            "gunicorn" => "-b 127.0.0.1:$$PORT"
+            "manage.py" => "127.0.0.1:$$PORT"
+            "http.server" => "$$PORT"
+            "php" => "-S 127.0.0.1:$$PORT"
+            _ => ""
+        }
+        if found != "" { return .Some((name, found.clone())) }
+    }
+    .None
+}
+
+/// `dir`: the app's folder, for the script an `npm run dev` stands for. Read as data, never run.
+fn port_advice(dir: str, app: str, run: str) -> str needs { std.sys.Fs } {
+    let general = "Make its run command listen on $$PORT, often with a flag such as --port $$PORT."
+    if framework_flag(run) is .Some((name, flag)) {
+        return "$name takes the port as a flag: add '$flag' to apps.$app.run."
+    }
+    let words = run.split(" ")
+    if words.len() < 2 || !(words[0] == "npm" || words[0] == "pnpm" || words[0] == "yarn" || words[0] == "bun") { return general.clone() }
+    let script = if words[1] == "run" && words.len() > 2 { words[2].clone() } else { words[1].clone() }
+    let text = std.sys.Fs.read_text("$dir/package.json") catch { std.sys.IoError { .. } => { return general.clone() }, std.Malformed { .. } => { return general.clone() } }
+    let package = std.json.decode<Scripts>(text) catch { std.json.Bad { .. } => { return general.clone() } }
+    let .Some(scripts) = package.scripts else { return general.clone() }
+    let .Some(body) = scripts.lookup(script) else { return general.clone() }
+    let .Some((name, flag)) = framework_flag(body) else { return general.clone() }
+    // npm keeps flags for itself without `--`; the others pass them on.
+    let dashes = if words[0] == "npm" { " --" } else { "" }
+    "$name takes the port as a flag: set apps.$app.run to '$run$dashes $flag'."
+}
+
+test "the framework's flag is named" {
+    assert framework_flag("vite") == .Some(("vite", "--port $$PORT --strictPort"))
+    assert framework_flag("./node_modules/.bin/next dev") == .Some(("next", "-p $$PORT"))
+    assert framework_flag("python3 manage.py runserver") == .Some(("manage.py", "127.0.0.1:$$PORT"))
+    assert framework_flag("node server.js") == .None
+}

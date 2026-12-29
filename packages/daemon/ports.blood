@@ -51,9 +51,10 @@ fn list_ports(home: str) -> Vec<Port> needs { Sys, boxes.Sys, engine.Posix, std.
             let ours = if p.found { false } else if seen is .Some(s) { s.group == p.pid && s.started >= p.started } else { false }
             if ours { owner = p.island; ports[i].managed = true }
         }
-        // A service's port is held by its box's engine.
+        // A service's port is held by its box's engine. While the box is off, whoever is there isn't ours.
         if !ports[i].managed {
             for w in places {
+                if !boxes.running(home, box_id(w.id)) { continue }
                 let spec = try boxes.spec(home, box_id(w.id))
                 if spec is .Ok(s) {
                     for service in s.services {

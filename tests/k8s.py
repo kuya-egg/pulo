@@ -60,7 +60,7 @@ class Pulo:
         for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "first"]):
             run("git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@t", *args, check=True)
         self.env = {k: v for k, v in os.environ.items() if k not in ("PULO_BIN", "KUBECONFIG")}
-        self.env.update(PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT="52000",
+        self.env.update(PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT="52000", PULO_PROXY_PORT="0",
                         PULO_CACHE=str(CACHE))
         self.daemon = None
 

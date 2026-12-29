@@ -1,0 +1,481 @@
+/// `pulo daemon proxy`: named URLs, on 127.0.0.1 only. One loop that never waits on one connection:
+/// bytes move as they come, so WebSockets, server-sent events and large uploads just work. A request
+/// is read far enough to know where it goes and where it ends, so a connection carries one request.
+namespace daemon
+
+const EAGAIN: i32 = 35
+const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
+/// Read at once, and the most held for a direction before its sender has to wait.
+const PIPE_BYTES: u64 = 65536
+const HEAD_MAX: u64 = 65536
+const MAX_CONNECTIONS: u64 = 400
+/// How long a client may take to send its request's headers.
+const HEAD_NS: u64 = 30_000_000_000
+/// How long what a client is still sending is read and thrown away after its answer, so that closing
+/// doesn't cut the answer off.
+const DRAIN_NS: u64 = 3_000_000_000
+
+/// macOS `struct rlimit`.
+@repr(C) @derive(Copy)
+struct Limit { now: u64, most: u64 }
+
+/// Bytes on their way out, from `at` on.
+struct Queue { bytes: std.bytes.Bytes, at: u64 = 0 }
+
+fn Queue.new() -> Queue { Queue { bytes: std.bytes.Bytes.new() } }
+fn Queue.is_empty(q: Queue) -> bool { q.at == q.bytes.len() }
+fn Queue.push(mut q: Queue, more: [u8]) {
+    if q.at == q.bytes.len() { q.bytes.clear(); q.at = 0 }
+    q.bytes.push_bytes(more)
+}
+fn Queue.drop_all(mut q: Queue) { q.bytes.clear(); q.at = 0 }
+
+/// Where a request's body ends. `kind`: 0 it has, 1 after `left` bytes, 2 chunked.
+struct Framing {
+    kind: u8 = 0
+    left: u64 = 0
+    /// Of a chunked body: 0 the size line, 1 data, 2 the line after data, 3 the trailers.
+    stage: u8 = 0
+    line: std.bytes.Bytes
+    bad: bool = false
+}
+
+fn Framing.done() -> Framing { Framing { line: std.bytes.Bytes.new() } }
+
+/// How many of these bytes are part of the body.
+fn Framing.take(mut f: Framing, bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() && f.kind != 0 && !f.bad {
+        if f.kind == 1 || f.stage == 1 {
+            let n = std.num.min(f.left, bytes.len() - at)
+            at += n
+            f.left -= n
+            if f.left == 0 { if f.kind == 1 { f.kind = 0 } else { f.stage = 2 } }
+            continue
+        }
+        let b = bytes[at]
+        at += 1
+        if b != 10 {
+            if f.line.len() >= 4096 { f.bad = true } else { f.line.push_byte(b) }
+            continue
+        }
+        let line = (std.text.from_utf8_slice(f.line.view_of()) ?? "?").trim().clone()
+        f.line.clear()
+        if f.stage == 0 {
+            let size = std.num.parse_u64_radix(line.split(";")[0].trim(), 16) catch { std.Malformed { .. } | std.Overflow { .. } => { f.bad = true; 0u64 } }
+            f.left = size
+            f.stage = if size == 0 { 3 } else { 1 }
+        } else if f.stage == 2 {
+            if line.is_empty() { f.stage = 0 } else { f.bad = true }
+        } else if line.is_empty() {
+            f.kind = 0
+        }
+    }
+    at
+}
+
+/// A request's headers as they go on to the app.
+struct Forward { host: str, head: str, body: Framing, upgrade: bool }
+
+/// Rewrites a request's headers (without the blank line). `.None` for one we won't pass on: what an
+/// app might read differently from us is refused.
+fn forward(head: str, port: i64) -> Option<Forward> {
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] == "CONNECT" || !first[2].starts_with("HTTP/1.") { return .None }
+    if !(first[1].starts_with("/") || (first[0] == "OPTIONS" && first[1] == "*")) { return .None }
+    let kept: Vec<str> = []
+    let host: Option<str> = .None
+    let length: Option<u64> = .None
+    let chunked = false
+    let connection_upgrade = false
+    let websocket = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.contains("\n") || line.contains("\r") || line.contains("\0") || line.starts_with(" ") || line.starts_with("\t") { return .None }
+        let colon = match try line.find(":") { .Ok(n) => n, .Err(_) => { return .None } }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        if name.is_empty() || name.contains(" ") || name.contains("\t") { return .None }
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "host" {
+            if host is .Some(_) { return .None }
+            host = .Some(value.clone())
+        } else if name == "content-length" {
+            if length is .Some(_) || value.is_empty() || value.starts_with("+") { return .None }
+            length = .Some(std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } })
+        } else if name == "transfer-encoding" {
+            if chunked || std.text.ascii_lower_str(value) != "chunked" { return .None }
+            chunked = true
+        } else if name == "connection" {
+            for token in std.text.ascii_lower_str(value).split(",") { if token.trim() == "upgrade" { connection_upgrade = true } }
+            continue
+        } else if name == "upgrade" {
+            // Only WebSockets: other protocols could carry requests we never see.
+            websocket = std.text.ascii_lower_str(value) == "websocket"
+            continue
+        } else if name == "keep-alive" || name == "proxy-connection" || name == "forwarded" || name == "x-real-ip" || name.starts_with("x-forwarded-") {
+            continue
+        }
+        kept.push(line.clone())
+    }
+    if chunked && length is .Some(_) { return .None }
+    let upgrade = connection_upgrade && websocket && !chunked && (length ?? 0) == 0
+    let named_host = host ?? ""
+    let out = "${lines[0]}\r\n"
+    for line in kept { out.push("$line\r\n") }
+    if upgrade { out.push("Connection: Upgrade\r\nUpgrade: websocket\r\n") } else { out.push("Connection: close\r\n") }
+    out.push("X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Host: $named_host\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Port: $port\r\n\r\n")
+    let body = Framing.done()
+    if chunked { body.kind = 2 } else if (length ?? 0) > 0 { body.kind = 1; body.left = length ?? 0 }
+    .Some(Forward { host: move named_host, head: move out, body: move body, upgrade: upgrade })
+}
+
+/// Whether a header line (in any case) is called `name`, which is given with its colon.
+fn header_is(line: [u8], name: str) -> bool {
+    if line.len() < name.len() { return false }
+    for i in 0..name.len() {
+        let b = line[i]
+        if (if b >= 65 && b <= 90 { b + 32 } else { b }) != name.byte(i) { return false }
+    }
+    true
+}
+
+/// A response's headers (with the blank line), saying that this connection ends with it.
+fn closing(head: [u8], mut out: Queue) {
+    let at: u64 = 0
+    while at < head.len() {
+        let end = std.bytes.find(head, at, head.len(), b"\r\n")
+        if end == at || end == head.len() { break }
+        let line = head[at..end]
+        if !(header_is(line, "connection:") || header_is(line, "keep-alive:") || header_is(line, "proxy-connection:")) {
+            out.push(line)
+            out.push(b"\r\n")
+        }
+        at = end + 2
+    }
+    out.push(b"Connection: close\r\n\r\n")
+}
+
+fn status_of(head: [u8]) -> u64 {
+    if head.len() < 12 || !header_is(head, "http/1.") { return 0 }
+    std.num.parse_u64(std.text.from_utf8_slice(head[9..12]) ?? "") ?? 0
+}
+
+struct Conn {
+    client: i32
+    upstream: i32 = -1
+    /// The request's headers while they come; then what a WebSocket sends before it is agreed to.
+    head: std.bytes.Bytes
+    up: Queue
+    down: Queue
+    /// The answer's headers while they come.
+    answer: std.bytes.Bytes
+    body: Framing
+    asked: bool = false
+    upgrade: bool = false
+    upgraded: bool = false
+    answered: bool = false
+    /// The app takes no more.
+    deaf: bool = false
+    /// Nothing more comes from the app, or the answer is ours.
+    ended: bool = false
+    told: bool = false
+    dead: bool = false
+    /// When to give up, or 0.
+    until: u64 = 0
+}
+
+fn new_conn(fd: i32) -> Conn {
+    Conn { client: fd, head: std.bytes.Bytes.new(), up: Queue.new(), down: Queue.new(), answer: std.bytes.Bytes.new(), body: Framing.done(), until: std.perf.now_ns() + HEAD_NS }
+}
+
+fn reason(status: u16) -> str {
+    if status == 400 { "Bad Request" } else if status == 404 { "Not Found" } else if status == 431 { "Request Header Fields Too Large" }
+    else if status == 502 { "Bad Gateway" } else if status == 503 { "Service Unavailable" } else { "Internal Server Error" }
+}
+
+/// Answers with a plain page of our own.
+fn say_page(mut c: Conn, status: u16, text: str) {
+    c.down.push(std.bytes.of_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$text"))
+    c.asked = true
+    c.answered = true
+    c.ended = true
+    c.until = 0
+}
+
+/// Dev servers may listen on IPv6 only.
+fn dial(port: i64) -> Option<i32> needs { std.os.Libc } {
+    let quick = std.os.Timespec { sec: 0, nsec: 200_000_000 }
+    for addr in [std.sys.SocketAddr.localhost(port.to_u16()), std.sys.SocketAddr.localhost_v6(port.to_u16())] {
+        match try std.os.tcp_connect_addr(addr, .Some(quick)) {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                if nonblocking(raw) { return .Some(raw) }
+                return .None
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+fn nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    match try std.os.fcntl_nonblocking(fd, true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// The headers are all here: `end` is where the blank line starts.
+fn start_forwarding(mut c: Conn, home: str, port: i64, end: u64) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    c.until = 0
+    let asked: Option<Forward> = match try std.text.from_utf8_slice(c.head.view_of()[0..end]) { .Ok(s) => forward(s, port), .Err(_) => .None }
+    let .Some(f) = move asked else { say_page(mut c, 400, "Pulo couldn't read this request.\n"); return }
+    let Forward { host, head, body, upgrade } = move f
+    let found = route(home, host) catch {
+        Oops { message, .. } => { std.sys.Stdio.eprintln("proxy: $message"); page(500, "$message\nTry again, or run 'pulo doctor'.\n") }
+    }
+    match found {
+        .Page { status, text } => say_page(mut c, status, text)
+        .Go { port: target, app, island } => {
+            let .Some(upstream) = dial(target) else {
+                say_page(mut c, 502, "$app of $island isn't answering on port $target.\nIt may still be starting, and it must listen on $$PORT.\n\nSee: pulo logs $island $app\n")
+                return
+            }
+            c.upstream = upstream
+            c.asked = true
+            c.upgrade = upgrade
+            c.body = move body
+            c.up.push(std.bytes.of_str(head))
+            let rest = c.head.view_of()[end + 4..c.head.len()]
+            let early = std.bytes.Bytes.new()
+            if upgrade { early.push_bytes(rest) } else {
+                let n = c.body.take(rest)
+                c.up.push(rest[0..n])
+            }
+            c.head = move early
+        }
+    }
+}
+
+fn from_client(mut c: Conn, home: str, port: i64, got: [u8]) needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !c.asked {
+        c.head.push_bytes(got)
+        let end = std.bytes.find(c.head.view_of(), 0, c.head.len(), b"\r\n\r\n")
+        if end != c.head.len() && end <= HEAD_MAX { start_forwarding(mut c, home, port, end) }
+        else if c.head.len() > HEAD_MAX { say_page(mut c, 431, "These request headers are too large.\n") }
+    } else if c.ended || c.deaf {
+        // Thrown away.
+    } else if c.upgraded {
+        c.up.push(got)
+    } else if c.upgrade {
+        // Held until the app agrees; before that it could be anything.
+        c.head.push_bytes(got)
+        if c.head.len() > HEAD_MAX { c.dead = true }
+    } else {
+        let n = c.body.take(got)
+        c.up.push(got[0..n])
+        if c.body.bad { c.dead = true }
+    }
+}
+
+fn from_app(mut c: Conn, got: [u8]) {
+    if c.answered { c.down.push(got); return }
+    c.answer.push_bytes(got)
+    let at: u64 = 0
+    while !c.answered {
+        let all = c.answer.view_of()
+        let end = std.bytes.find(all, at, all.len(), b"\r\n\r\n")
+        if end == all.len() { break }
+        let head = all[at..end + 4]
+        let status = status_of(head)
+        at = end + 4
+        if status == 101 && c.upgrade {
+            c.down.push(head)
+            c.upgraded = true
+            c.answered = true
+            c.up.push(c.head.view_of())
+            c.head.clear()
+        } else if status >= 100 && status < 200 && status != 101 {
+            // Such as `100 Continue`, before the real answer.
+            c.down.push(head)
+        } else {
+            closing(head, mut c.down)
+            // Not a WebSocket after all.
+            c.upgrade = false
+            c.head.clear()
+            c.answered = true
+        }
+    }
+    let all = c.answer.view_of()
+    if c.answered {
+        c.down.push(all[at..all.len()])
+        c.answer.clear()
+    } else if all.len() - at > HEAD_MAX {
+        say_page(mut c, 502, "The app's answer had headers too large to pass on.\n")
+    } else if at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(all[at..all.len()])
+        c.answer = move rest
+    }
+}
+
+fn hang_up(mut c: Conn) needs { Sys } {
+    if c.upstream >= 0 { let _ = Sys.close(c.upstream); c.upstream = -1 }
+}
+
+/// Moves what can be moved without waiting. `client` and `app` are what `poll` said of each.
+fn step(mut c: Conn, home: str, port: i64, client: i16, app: i16, mut part: Vec<u8>)
+    needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let gone: i16 = 8 + 16 + 32 // POLLERR, POLLHUP, POLLNVAL
+    if c.upstream >= 0 && app != 0 && !c.up.is_empty() {
+        let n = Sys.write(c.upstream, c.up.bytes.view_of()[c.up.at..c.up.bytes.len()]) catch {
+            std.os.Errno { code } => { if code != EAGAIN { c.deaf = true }; 0i64 }
+        }
+        if c.deaf { c.up.drop_all() } else { c.up.at += std.num.max(n, 0).to_u64() }
+    }
+    if c.upstream >= 0 && app & (POLLIN + gone) != 0 && !c.ended && c.down.is_empty() {
+        let n = Sys.read(c.upstream, mut part) catch {
+            std.os.Errno { code } => { if code == EAGAIN { -1i64 } else { 0i64 } }
+        }
+        if n > 0 { from_app(mut c, part[0..n.to_u64()]) }
+        else if n == 0 {
+            if c.answered { c.ended = true }
+            else { say_page(mut c, 502, "The app closed the connection without answering.\n\nSee its log with 'pulo logs <island> <app>'.\n") }
+        }
+    }
+    let was_asked = c.asked
+    if client & (POLLIN + gone) != 0 && (!c.asked || c.up.is_empty() || c.ended || c.deaf) {
+        let n = Sys.read(c.client, mut part) catch {
+            std.os.Errno { code } => { if code == EAGAIN { -1i64 } else { 0i64 } }
+        }
+        if n > 0 { from_client(mut c, home, port, part[0..n.to_u64()]) }
+        else if n == 0 { c.dead = true }
+    }
+    if !c.dead && !c.down.is_empty() && (client != 0 || !was_asked || c.ended) {
+        let n = Sys.write(c.client, c.down.bytes.view_of()[c.down.at..c.down.bytes.len()]) catch {
+            std.os.Errno { code } => { if code != EAGAIN { c.dead = true }; 0i64 }
+        }
+        c.down.at += std.num.max(n, 0).to_u64()
+    }
+    if c.ended && c.down.is_empty() && !c.told {
+        c.told = true
+        hang_up(mut c)
+        let _ = Sys.shutdown(c.client, 1)
+        c.until = std.perf.now_ns() + DRAIN_NS
+    }
+    if c.until != 0 && std.perf.now_ns() >= c.until { c.dead = true }
+}
+
+/// A descriptor with nothing to wait for is left out, or `poll` would keep saying its other end went.
+fn wanted(fd: i32, read: bool, write: bool) -> PollFd {
+    let events: i16 = 0
+    if read { events += POLLIN }
+    if write { events += POLLOUT }
+    PollFd { fd: if events == 0 { -1 } else { fd }, events: events, revents: 0 }
+}
+
+/// Listens on 127.0.0.1. macOS would let us share the port with a program listening on every
+/// address, or on ::1 only, where browsers look first; so ask before.
+fn listen_named(port: i64) -> Option<i32> needs { std.os.Libc } {
+    if engine.answers(port.to_u16()) { return .None }
+    match try std.os.tcp_listen(0x7F000001, port.to_u16(), 128) {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            if nonblocking(raw) { .Some(raw) } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Serves until the daemon that started us is gone.
+fn serve_names(home: str, port: i64) needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let parent = ci.CiPosix.getppid()
+    // macOS gives a program 256 descriptors, and a connection takes two.
+    let limit: Vec<Limit> = [Limit { now: 1024, most: 10240 }]
+    let _ = Sys.setrlimit(8, limit) // RLIMIT_NOFILE
+    let listener = loop {
+        if ci.CiPosix.getppid() != parent { return }
+        if listen_named(port) is .Some(fd) { break fd }
+        std.time.sleep(std.time.millis(500))
+    }
+    let _ = change(home, "UPDATE proxy SET port = ? WHERE id = 1 AND pid = ?", [num(port), num(Sys.getpid().to_i64())])?
+    let conns: Vec<Conn> = []
+    let part: Vec<u8> = Vec.filled<u8>(PIPE_BYTES, 0)
+    while ci.CiPosix.getppid() == parent {
+        let fds: Vec<PollFd> = [wanted(listener, conns.len() < MAX_CONNECTIONS, false)]
+        for i in 0..conns.len() {
+            fds.push(wanted(conns[i].client, !conns[i].asked || conns[i].up.is_empty() || conns[i].ended || conns[i].deaf, !conns[i].down.is_empty()))
+            fds.push(wanted(conns[i].upstream, conns[i].upstream >= 0 && !conns[i].ended && conns[i].down.is_empty(), conns[i].upstream >= 0 && !conns[i].up.is_empty()))
+        }
+        let count = fds.len().to_u32()
+        let _ = Sys.poll(mut fds, count, 200) catch { std.os.Errno { .. } => 0i32 }
+        for i in 0..conns.len() { step(mut conns[i], home, port, fds[1 + 2 * i].revents, fds[2 + 2 * i].revents, mut part) }
+        let i = conns.len()
+        while i > 0 {
+            i -= 1
+            if !conns[i].dead { continue }
+            hang_up(mut conns[i])
+            let _ = Sys.close(conns[i].client)
+            let _ = try conns.swap_remove(i)
+        }
+        if fds[0].revents != 0 {
+            while conns.len() < MAX_CONNECTIONS {
+                let fd = Sys.accept(listener, .None, .None) catch { std.os.Errno { .. } => { break } }
+                if nonblocking(fd) { conns.push(new_conn(fd)) } else { let _ = Sys.close(fd) }
+            }
+        }
+    }
+}
+
+/// `pulo daemon proxy 1`.
+pub fn proxy_work(home: str) -> u8 needs { ci.CiPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    serve_names(at, proxy_port()) catch {
+        Oops { message, .. } => { std.sys.Stdio.eprintln("proxy: $message"); return 1 }
+    }
+    0
+}
+
+test "a request is passed on without what the client claims about itself" {
+    let got = forward("GET /a?b=1 HTTP/1.1\r\nHost: web.a.shop.localhost:7700\r\nX-Forwarded-For: 9.9.9.9\r\nForwarded: for=x\r\nConnection: keep-alive\r\nCookie: a=b", 7700)
+    let .Some(f) = got else { assert false; return }
+    assert f.host == "web.a.shop.localhost:7700" && !f.upgrade && f.body.kind == 0
+    assert f.head.starts_with("GET /a?b=1 HTTP/1.1\r\nHost: web.a.shop.localhost:7700\r\nCookie: a=b\r\nConnection: close\r\n")
+    assert !f.head.contains("9.9.9.9") && !f.head.contains("for=x") && !f.head.contains("keep-alive")
+    assert f.head.contains("X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Host: web.a.shop.localhost:7700\r\nX-Forwarded-Proto: http\r\n")
+}
+
+test "what two readers could take differently is refused" {
+    for head in ["GET http://evil/ HTTP/1.1", "CONNECT a:1 HTTP/1.1", "GET / HTTP/2", "GET / HTTP/1.1\r\nHost: a\r\nHost: b"
+        "POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked", "POST / HTTP/1.1\r\nContent-Length: +3", "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3"
+        "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked", "GET / HTTP/1.1\r\nHost : a", "GET / HTTP/1.1\r\n folded"] {
+        assert forward(head, 7700) is .None
+    }
+}
+
+test "only websockets are upgraded" {
+    let .Some(ws) = forward("GET / HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket", 1) else { assert false; return }
+    assert ws.upgrade && ws.head.contains("Connection: Upgrade\r\nUpgrade: websocket\r\n")
+    let .Some(h2) = forward("GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c", 1) else { assert false; return }
+    assert !h2.upgrade && !h2.head.contains("Upgrade")
+}
+
+test "a body ends where it says" {
+    let f = Framing { kind: 1, left: 5, line: std.bytes.Bytes.new() }
+    assert f.take(b"abc") == 3 && f.kind == 1 && f.take(b"defg") == 2 && f.kind == 0 && f.take(b"x") == 0
+    let c = Framing { kind: 2, line: std.bytes.Bytes.new() }
+    assert c.take(b"4;x=y\r\nabcd\r\n") == 13 && c.take(b"0\r\nT: 1\r\n\r\nGET /") == 11 && c.kind == 0 && !c.bad
+    let bad = Framing { kind: 2, line: std.bytes.Bytes.new() }
+    let _ = bad.take(b"zz\r\n")
+    assert bad.bad
+}
+
+test "an answer says the connection closes" {
+    let out = Queue.new()
+    closing(b"HTTP/1.1 200 OK\r\nCONNECTION: keep-alive\r\nKeep-Alive: timeout=5\r\nX: y\r\n\r\n", mut out)
+    assert (std.text.from_utf8_slice(out.bytes.view_of()) ?? "") == "HTTP/1.1 200 OK\r\nX: y\r\nConnection: close\r\n\r\n"
+    assert status_of(b"HTTP/1.1 101 Switching") == 101 && status_of(b"nonsense") == 0
+}

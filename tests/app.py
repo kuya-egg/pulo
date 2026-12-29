@@ -44,7 +44,7 @@ class App:
     def __init__(self, home=W.HOME):
         keep = ("HOME", "USER", "SHELL", "TMPDIR", "LOGNAME")
         env = {k: W.ENV[k] for k in keep if k in W.ENV}
-        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", PULO_HOME=home, PULO_FIRST_PORT="45000")
+        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", PULO_HOME=home, PULO_FIRST_PORT="45000", PULO_PROXY_PORT="0")
         self.p = subprocess.Popen([APP, "--drive"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         W.started.append(self.p)
         self.shots = 0

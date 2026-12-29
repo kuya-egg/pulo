@@ -82,7 +82,7 @@ class Pulo:
         if base:
             (self.home / "ci").mkdir()
             subprocess.run(["cp", "-c", base, self.home / "ci" / base.name], check=True)
-        self.env = dict(os.environ, PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT=str(port),
+        self.env = dict(os.environ, PULO_HOME=str(self.home), PULO_LIB=str(ROOT / "dist/lib"), PULO_FIRST_PORT=str(port), PULO_PROXY_PORT="0",
                         PULO_MACOS_DIR=str(macos or work / "no-macos"))  # without one, macOS jobs are unsupported
         (self.repo / ".github/workflows").mkdir(parents=True)
         (self.repo / "pulo.yaml").write_text(MANIFEST)

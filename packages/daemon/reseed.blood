@@ -1,0 +1,147 @@
+/// `pulo seed`: builds the project's seed disk again, from its base branch, in a worker of its own.
+/// Islands keep the data they have and the disk they started from; new ones get the new one.
+namespace daemon
+
+/// Where the throwaway worktree and box of a project's seeding go: an island number no island gets.
+const SEEDING_ISLANDS: i64 = 1_000_000_000
+
+struct Seeding { id: i64, project: i64, status: str, pid: i64, started: i64, at_ms: i64, error: str }
+
+fn seedings(home: str, clause: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Seeding> needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let rows = query(home, "SELECT id, project, status, pid, started, at_ms, error FROM seedings $clause", params)?
+    let out: Vec<Seeding> = []
+    for i in 0..rows.len() {
+        out.push(Seeding { id: int_at(rows, i, 0), project: int_at(rows, i, 1), status: text_at(rows, i, 2), pid: int_at(rows, i, 3), started: int_at(rows, i, 4), at_ms: int_at(rows, i, 5), error: text_at(rows, i, 6) })
+    }
+    out
+}
+
+/// Counts up with every `pulo seed`, so a rebuilt disk never replaces the one an island resets to.
+fn seed_generation(home: str, project: i64) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    int_at(query(home, "SELECT coalesce(max(id), 0) FROM seedings WHERE project = ? AND status = 'done'", [num(project)])?, 0, 0)
+}
+
+/// Projects whose seed is being rebuilt now.
+fn seeding_now(home: str) -> Vec<i64> needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let out: Vec<i64> = []
+    for s in seedings(home, "WHERE status = 'running'", [])? {
+        if seeding_of(home, s.id)?.status == "running" { out.push(s.project) }
+    }
+    out
+}
+
+/// The seeding, with one whose worker has gone marked as failed.
+fn seeding_of(home: str, id: i64) -> Seeding needs { Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Oops } {
+    for s in move seedings(home, "WHERE id = ?", [num(id)])? {
+        let gone = if s.pid == 0 { now_ms() - s.at_ms > 10_000 } else { !alive_as(s.pid, s.started) }
+        if s.status != "running" || !gone { return move s }
+        let problem = std.json.encode(Problem { code: "internal", message: "The seeding was interrupted.", hint: "Run 'pulo seed' again." })
+        end_seeding(home, id, "failed", problem)?
+        for again in move seedings(home, "WHERE id = ?", [num(id)])? { return move again }
+    }
+    fail oops(404, "not_found", "There is no seeding number $id.", "Run 'pulo seed' again.")
+}
+
+fn end_seeding(home: str, id: i64, status: str, error: str) needs { std.sys.Clock, std.sys.Fs } fails { Oops } {
+    let _ = change(home, "UPDATE seedings SET status = ?, error = ? WHERE id = ? AND status = 'running'", [txt(status), txt(error), num(id)])?
+}
+
+fn seeding_shown(s: Seeding, home: str) -> client.Seeding {
+    let problem: Option<client.Problem> = .None
+    if !s.error.is_empty() && (try std.json.decode<client.Problem>(s.error)) is .Ok(p) { problem = .Some(p.clone()) }
+    client.Seeding { id: s.id, status: s.status.clone(), logs: log_dir(home, SEEDING_ISLANDS + s.project), error: move problem }
+}
+
+/// `POST /v1/projects/{p}/seed`. Asking while one is under way follows that one.
+fn start_seeding(home: str, lib: str, p: Project) -> http.Response
+    needs { ci.CiPosix, cluster.ClPosix, Sys, boxes.Sys, engine.Posix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let m = load_manifest(p.root)?
+    require_trust(p, m)?
+    if m.services.is_empty() { fail oops(422, "invalid_request", "${p.name} has no services, so it has no seed disk.", "Seed data lives in a service: add one under services in pulo.yaml.") }
+    for s in seedings(home, "WHERE project = ? AND status = 'running'", [num(p.id)])? {
+        let now = seeding_of(home, s.id)?
+        if now.status == "running" { return http.Response.json(202, seeding_shown(now, home)) }
+    }
+    let _ = locked_images(p.root, m)?
+    require_disk(home)?
+    let lock = lock_room(home)?
+    defer lock.release()
+    require_room(home, 0, p.id, "the new seed", manifest_mb(m))?
+    let _ = change(home, "INSERT INTO seedings (project, status, at_ms) VALUES (?, 'running', ?)", [num(p.id), num(now_ms())])?
+    let id = int_at(query(home, "SELECT max(id) FROM seedings WHERE project = ?", [num(p.id)])?, 0, 0)
+    spawn_gated(home, lib, "seed", id, "UPDATE seedings SET pid = ?, started = ? WHERE id = ?")?
+    http.Response.json(202, seeding_shown(seeding_of(home, id)?, home))
+}
+
+/// The throwaway box, worktree and nothing else: the seed disk is kept.
+fn clear_seeding(home: str, p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, engine.Posix, boxes.Sys } fails { Oops } {
+    remove_box(home, box_id(SEEDING_ISLANDS + p.id))?
+    let folder = "$home/tmp/seed.${p.id}"
+    if exists("$folder/tree") && exists(p.root) { let _ = git(p.root, ["worktree", "remove", "--force", "--force", "$folder/tree"])? }
+    remove_tree(folder)?
+}
+
+/// What a new island would do up to its seed disk: the worktree, copies, setup, then the seed.
+fn reseed(home: str, lib: str, p: Project, generation: i64)
+    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Oops } {
+    let m = load_manifest(p.root)?
+    require_trust(p, m)?
+    let from = if !m.base.is_empty() { m.base.clone() } else { current_branch(p.root)? }
+    let .Some(commit) = commit_of(p.root, from)? else { fail oops(422, "not_found", "There is no branch or commit called $from.", "Check repo.base in pulo.yaml.") }
+    clear_seeding(home, p)?
+    let id = SEEDING_ISLANDS + p.id
+    let tree = "$home/tmp/seed.${p.id}/tree"
+    make_dirs("$home/tmp/seed.${p.id}")?
+    let _ = git_must(p.root, ["worktree", "add", "--quiet", "--detach", tree.clone(), commit.clone()], [])?
+    let w = Ws { id: id, project: p.id, name: "seed", branch: "", path: tree.clone(), base: commit, state: "new", error: "", kept: false, agents: 0, idle_since: 0, created: false, seed_key: "", inputs: "", box_key: "", changes: 0 }
+    for path in m.copy { copy_in(p.root, tree, path, 0)? }
+    let secrets = secrets_of(home, p.name, manifest.secrets(m))?
+    let cpus = std.num.min(m.cpus, settings(home)?.cpus.to_u64())
+    let wants = wants_of(m, secrets)?
+    let pins = locked_images(p.root, m)?
+    let made = boxes.create(home, lib, box_id(id), wants, pins, cpus, m.memory_mb, m.apps.len(), "") catch {
+        boxes.Failed { why, .. } => { fail engine_failed(why) }
+    }
+    let reserved: Vec<App> = []
+    let ports = box_spec(home, box_id(id))?.reserved.clone()
+    for i in 0..m.apps.len() { reserved.push(App { name: m.apps[i].name.clone(), port: ports[i].to_i64(), health: "" }) }
+    make_dirs(log_dir(home, id))?
+    if !m.setup.is_empty() {
+        let env = resolve(m.env, values(secrets, made.services, reserved.clone()))?
+        env.push("PULO_WORKSPACE=seed")
+        env.push("PULO_HOME=$home")
+        let log = "${log_dir(home, id)}/setup.log"
+        remove_tree(log)?
+        run_command(w, "setup", m.setup, layered([base_env(), move env]), log)?
+    }
+    let inputs = inputs_hash(tree, m.seed_inputs)?
+    let key = seed_key(m, box_spec(home, box_id(id))?, inputs, generation)
+    let lock = lock_seeds(home, p.id)?
+    defer lock.release()
+    build_seed(home, lib, p, w, m, key, reserved)?
+    drop_unused(home, p.id)?
+}
+
+/// `pulo daemon seed ID`.
+pub fn seed_work(home: str, lib: str, id: i64) -> u8
+    needs { Sys, boxes.Sys, engine.Posix, image.Ns, image.Posix, image.Cc, objc.Runtime, objc.BlockRuntime, objc.AutoreleasePool, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let at = resolved(home) ?? home.clone()
+    try {
+        let rows = seedings(at, "WHERE id = ? AND status = 'running' AND pid = ?", [num(id), num(Sys.getpid().to_i64())])?
+        if !rows.is_empty() {
+            let p = project(at, rows[0].project)?
+            let built = try reseed(at, lib, p, id)
+            let cleared = try clear_seeding(at, p)
+            // Said once nothing is left over; from "done" on, new islands get the new disk.
+            match built {
+                .Ok(_) => end_seeding(at, id, "done", "")?
+                .Err(e) => end_seeding(at, id, "failed", std.json.encode(Problem { code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() }))?
+            }
+            if cleared is .Err(e) { fail e }
+        }
+        0u8
+    } catch {
+        Oops { message, .. } => { std.sys.Stdio.eprintln("seed $id: $message"); 1u8 }
+    }
+}

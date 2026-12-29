@@ -11,7 +11,7 @@ In your project:
                              write deploy/compose.yaml for a server, with a script that tests it
   pulo trust [--yes]         approve the commands in pulo.yaml
   pulo new NAME [--from REF] [--reuse-branch]
-  pulo ls
+  pulo ls                    apps are also at http://APP.ISLAND.PROJECT.localhost:7700
   pulo show [NAME]           where the code is, URLs, ports, connection strings
   pulo path NAME
   pulo env [NAME]
@@ -23,6 +23,8 @@ In your project:
   pulo disconnect NAME VAR
   pulo stop|start NAME
   pulo reset NAME [--code]   fresh data; --code also resets the code
+  pulo restart NAME [APP]    restart every app, or one app or service
+  pulo seed                  build the seed data again for new islands; old ones keep theirs
   pulo rm NAME [--force] [--yes]
   pulo stats [NAME] [--watch]   CPU and memory of each island and what runs in it
   pulo settings [--json]        what Pulo may use of this Mac
@@ -35,7 +37,8 @@ In your project:
   pulo db add NAME           save a database on this Mac; the address is read from stdin
   pulo db rm NAME
   pulo tools                 what this Mac has: tools, databases and containers
-  pulo doctor [--fix]        what this project lacks and how to get it; --fix asks before each install
+  pulo doctor [--fix]        what is wrong with Pulo and what this project lacks; --fix asks before
+                             each install. Nothing is ever deleted
   pulo ci [NAME] [--job JOB] [--workflow FILE]
                              run the GitHub workflows here, on an island's code or the project's folder
   pulo ci ls|logs RUN [--job JOB]|stop RUN|setup

@@ -38,6 +38,10 @@ agent-1 is ready in 1.9 s
 
 Commands from `pulo.yaml` only run after you've read and approved them with `pulo trust`.
 
+## Names for apps
+
+Every app also has a name that stays the same: `http://web.agent-1.notes.localhost:7700`, in `pulo ls` and `pulo show`. A small proxy on `127.0.0.1` sends it to that island's app, WebSockets and streams included. It answers only names it knows, and says so on a plain page when an island is stopped or an app is down. It runs while the daemon does. If something else has port 7700, the direct addresses still work and `pulo doctor` says who has it; `PULO_PROXY_PORT` picks another port (0 turns names off). `${apps.*.url}` stays the direct address, because not every tool resolves `.localhost` names.
+
 ## Link islands
 
 A front end that needs an API from another copy, often of another project, can be linked to it:
@@ -68,6 +72,16 @@ A step that runs `docker run -v "$PWD:/x"` sees an empty folder here, unlike on 
 A job gets a secret only from `.pulo/ci-secrets` in your project, `NAME=value` lines, ignored by Git and with mode 600. Workflows run code, so they need `pulo trust` like other commands.
 
 Linux jobs run, `ubuntu-latest` through Rosetta, and, as an **experiment**, `runs-on: macos-*` jobs in a throwaway macOS VM once `pulo ci setup --mac` has made its base. It says the size and time and asks first: it downloads about 26 GB, takes about an hour, needs about 60 GB free while it works and keeps about 35 GB, with a copy of this Mac's Xcode, after you agree to Xcode's licence. If it is interrupted, running it again goes on; `pulo ci setup --mac --clear` removes it. Each macOS job gets a fresh VM of 4 GB (`pulo settings set ci-mac-memory`) that reaches the internet and nothing else: not your Mac, not your network, even as administrator. In a run with a macOS job each job has a machine of its own, so artifacts (`upload-artifact`) go from job to job, but a workflow that reads `needs.*` outputs or results is refused. Every `macos-*` label means that one macOS and Xcode. A `runs-on` from a matrix works when the values are a plain list. Windows jobs are shown as unsupported. There is no GitHub behind them: `GITHUB_TOKEN` is empty, and caches last one run.
+
+## Everyday upkeep
+
+```sh
+pulo restart agent-1        # every app; or one app or service: pulo restart agent-1 web
+pulo seed                   # build the seed data again, for islands made from now on
+pulo doctor                 # is Pulo itself fine, and what does this project lack
+```
+
+`pulo seed` never touches the data of islands you already have. `pulo doctor` also checks git, the daemon, the ports and the disk, and lists any VM, disk, folder or program under `~/.pulo` that Pulo has no record of, with the command that would remove it. It never removes anything itself. An app that ignores `$PORT` is told which flag its framework takes, and a port someone else has taken is reported with who has it.
 
 ## What a project lacks
 

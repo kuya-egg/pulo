@@ -90,6 +90,9 @@ layer Api: http.App needs { ci.CiPosix, cluster.ClPosix, Dirs, boxes.Sys, engine
         b.add(.Post, "/v1/dbs/jobs/{id}/stop", 59)?
         b.add(.Post, "/v1/dbs/saved", 60)?
         b.add(.Delete, "/v1/dbs/saved/{name}", 61)?
+        b.add(.Get, "/v1/doctor", 66)?
+        b.add(.Post, "/v1/projects/{p}/seed", 67)?
+        b.add(.Get, "/v1/seedings/{id}", 68)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -166,6 +169,9 @@ fn answer(home: str, lib: str, req: http.Request) -> http.Response
         20 => { return http.Response.json(200, Disk { bytes: used_bytes(home), free: free_bytes(home) }) }
         21 => { return http.Response.json(200, stats(home)?) }
         22 => { return http.Response.json(200, settings_shown(home, .None)?) }
+        66 => { return http.Response.json(200, doctor_shown(home)?) }
+        67 => { return start_seeding(home, lib, project(home, number(req, 0))?)? }
+        68 => { return http.Response.json(200, seeding_shown(seeding_of(home, number(req, 0))?, home)) }
         23 => { return http.Response.json(200, change_settings(home, body<SettingsBody>(req, "{\"memory_mb\": 8192}")?)?) }
         5 => { return create_island(home, lib, project(home, number(req, 0))?, body<CreateBody>(req, "{\"name\": \"agent-1\"}")?)? }
         28 => { return ask_run(home, lib, project(home, number(req, 0))?, .None, body<CiBody>(req, "{\"job\": \"\", \"workflow\": \"\"}")?)? }

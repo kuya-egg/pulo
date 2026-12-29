@@ -203,17 +203,18 @@ Every command accepts `--json`.
 | `pulo run <name> -- <command>` | Runs a command that Pulo tracks and can stop |
 | `pulo stop <name>` and `pulo start <name>` | Stops or starts everything; keeps data |
 | `pulo reset <name> [--code]` | Restores data; `--code` also restores files |
+| `pulo restart <name> [app-or-service]` | Restarts every app, or one app or service |
 | `pulo rm <name> [--force]` | Removes everything except the Git branch |
 | `pulo connect <name> <island>[.<app>] [--as <VAR>]` | Links an island to an app of another; see [Links](#links) |
 | `pulo disconnect <name> <VAR>` | Removes a link |
 | `pulo ports` | Shows every listening port on the Mac and who owns it |
 | `pulo ci [name] [--job <job>] [--workflow <file>]` | Runs the GitHub workflows on an island's code, or the project's folder, in throwaway Linux and macOS VMs |
 | `pulo ci ls`, `ci logs <run> [--job <job>]`, `ci stop <run>`, `ci setup [--mac] [--clear]` | Lists runs, reads one, stops one, prepares the machine ahead, makes (`--mac`) or removes (`--mac --clear`) the macOS base, or removes the warm disks |
-| `pulo seed` | Rebuilds the seed disk |
+| `pulo seed` | Rebuilds the seed disk for new islands; existing ones keep their data |
 | `pulo export compose [--ci github] [--yes]` | Writes a Compose file for deployment, with a test; see [Deploying](#deploying-with-compose) |
 | `pulo db` | Lists databases; `schema`, `query`, `add` and `rm` look into them and save others. See [Databases](#databases) |
 | `pulo tools` | Lists the Mac's developer tools, databases and containers |
-| `pulo doctor [--fix]` | Says what the project here lacks and the command for each; `--fix` asks before running each. Exits 1 when something is missing |
+| `pulo doctor [--fix]` | Says what is wrong with Pulo itself (git, the daemon, ports, disk, anything under its folder that no record claims) and what the project here lacks, each with a fix. It deletes nothing; `--fix` asks before running each install command. Exits 1 when something is wrong or missing |
 | `pulo mcp` | Runs the MCP server for the current folder |
 | `pulo daemon start\|stop\|status` | Controls the daemon, which starts by itself when needed |
 | `pulo box <command>` | Runs containers without a project; see [the engine](engine.md) |
@@ -462,10 +463,12 @@ Each operation is a list of recorded steps that are safe to run twice, so a cras
 | Service | `127.0.0.1:<port>` |
 
 - Ports come from 41000–41999. Pulo checks that each is free and keeps it for the life of the island.
-- The proxy is part of the daemon and supports WebSockets. It accepts only hostnames it knows.
+- The proxy is a process of its own that the daemon starts, restarts and ends, so a slow app never holds up the daemon. It supports WebSockets, server-sent events and large uploads. It accepts only hostnames it knows, which also stops DNS rebinding.
+- Port 7700 can be changed with `PULO_PROXY_PORT`. If it is taken, direct addresses still work and `pulo doctor` says who holds it.
 - Chrome and Firefox resolve `.localhost` names themselves, but other tools vary, so `${apps.*.url}` always gives the direct address.
 - Dev servers may listen on IPv6 only, so health checks and the proxy try both `127.0.0.1` and `::1`.
-- If an app ignores `$PORT`, the error says so and suggests the framework's port flag.
+- If an app ignores `$PORT`, the error says so and names the framework's port flag, also when it is behind an `npm run` script.
+- A stopped island keeps its ports. If another program has taken one, starting says which program and its process ID.
 
 ## Daemon API
 

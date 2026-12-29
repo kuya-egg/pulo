@@ -74,7 +74,13 @@ enum Action {
     /// The cluster's host process, and the daemon's worker for it.
     K8sHost { dir: str }
     K8sJob { id: i64 }
+    /// The proxy for named URLs, which the daemon starts.
+    Proxy
     Work { op: i64 }
+    /// `app` is an app or a service, "" for every app.
+    Restart { name: str, app: str }
+    Seed
+    SeedWork { id: i64 }
     Ci { run: i64 }
     Warm { project: i64 }
     /// What a macOS CI job's VM runs; see `packages/ci/agent.blood`.
@@ -102,7 +108,7 @@ fn parse_island(a: [str]) -> Option<IslandCommand> {
     if verb == "tools" || verb == "doctor" { return .Some(parse_tools(a)) }
     if verb == "k8s" { return .Some(parse_k8s(a[1..a.len()])) }
     if verb == "db" { return .Some(parse_db(a[1..a.len()])) }
-    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "rm", "ports", "stats", "settings", "daemon", "mcp"]
+    let known: Vec<str> = ["init", "trust", "new", "ls", "show", "path", "env", "logs", "run", "connect", "disconnect", "stop", "start", "reset", "restart", "seed", "rm", "ports", "stats", "settings", "daemon", "mcp"]
     if !known.contains(verb) { return .None }
     let words: Vec<str> = []
     let flags: Vec<str> = []
@@ -175,6 +181,10 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
             if words.len() != 2 || !plain_variable(words[1]) { return wrong("pulo disconnect NAME VAR, such as API_URL") }
             .Disconnect { name: move first, var: words[1].clone() }
         }
+        "restart" => if words.len() == 1 || words.len() == 2 {
+            .Restart { name: move first, app: if words.len() == 2 { words[1].clone() } else { "" } }
+        } else { wrong("pulo restart NAME [APP]") }
+        "seed" => if none { .Seed } else { wrong("pulo seed takes no name") }
         "start" => if one { .Start { name: move first } } else { wrong("pulo start NAME") }
         "reset" => if one { .Reset { name: move first, code: flags.contains("--code"), yes: flags.contains("--yes") } } else { wrong("pulo reset NAME [--code]") }
         "rm" => if one { .Rm { name: move first, force: flags.contains("--force"), yes: flags.contains("--yes") } } else { wrong("pulo rm NAME [--force] [--yes]") }
@@ -189,6 +199,11 @@ fn action_for(verb: str, words: Vec<str>, flags: Vec<str>, command: Vec<str>, fr
         _ => {
             if one && (first == "start" || first == "stop" || first == "status" || first == "serve") {
                 if first == "serve" { .Serve } else { .Daemon { what: move first } }
+            } else if words.len() == 2 && first == "proxy" {
+                .Proxy
+            } else if words.len() == 2 && first == "seed" {
+                let id = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon seed ID") } }
+                .SeedWork { id: id }
             } else if words.len() == 2 && first == "work" {
                 let op = std.num.parse_i64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return wrong("pulo daemon work OP") } }
                 .Work { op: op }
@@ -293,16 +308,21 @@ fn seconds(ms: i64) -> str {
 
 /// The app to show first: the one called web, or the one started last.
 fn front_url(w: client.Workspace) -> str {
-    for a in w.apps { if a.name == "web" { return a.url.clone() } }
-    if w.apps.is_empty() { "-" } else { w.apps[w.apps.len() - 1].url.clone() }
+    for a in w.apps { if a.name == "web" { return named_or_direct(a) } }
+    if w.apps.is_empty() { "-" } else { named_or_direct(w.apps[w.apps.len() - 1]) }
 }
+
+fn named_or_direct(a: client.AppInfo) -> str { if a.name_url == "" { a.url.clone() } else { a.name_url.clone() } }
 
 fn changes_text(n: i64) -> str { "$n uncommitted ${if n == 1 { "change" } else { "changes" }}" }
 
 /// Everything `show` prints: where the code is, what runs, and how to reach it.
 fn details(w: client.Workspace, env: Vec<str>) -> str {
     let rows: Vec<Vec<str>> = [["  path", w.path.clone()], ["  branch", if w.changes > 0 { "${w.branch} (${changes_text(w.changes)})" } else { w.branch.clone() }]]
-    for a in w.apps { rows.push(["  ${a.name}", "${a.url}  ${a.status}"]) }
+    for a in w.apps {
+        rows.push(["  ${a.name}", "${named_or_direct(a)}  ${a.status}"])
+        if a.name_url != "" { rows.push(["", "${a.url}  direct"]) }
+    }
     for s in w.services { rows.push(["  ${s.name}", "${s.address}  ${s.status}"]) }
     for p in w.programs { rows.push(["  run-${p.id}", "${p.command}  port ${p.port}, ${p.status}"]) }
     // The settings that point at a service are its connection strings.
@@ -753,10 +773,14 @@ fn perform(action: Action, json: bool) -> u8
         .Mcp => { return serve_mcp()? }
         .Serve => { return daemon.serve(client.pulo_home()?, lib_folder()?) }
         .Tools => tools_command(client.pulo_home()?, json)?
-        .Doctor { fix } => { return doctor(open_project(client.pulo_home()?)?, client.pulo_home()?, fix, json)? }
+        .Doctor { fix } => { return doctor(client.pulo_home()?, fix, json)? }
         .ToolsWork { verb, id } => { return daemon.tools_work(client.pulo_home()?, verb, id) }
         .Db { verb, name, sql, write } => db_command(client.pulo_home()?, verb, name, sql, write, json)?
         .DbWork { verb, id } => { return daemon.db_work(client.pulo_home()?, verb, id) }
+        .Proxy => { return daemon.proxy_work(client.pulo_home()?) }
+        .SeedWork { id } => { return daemon.seed_work(client.pulo_home()?, lib_folder()?, id) }
+        .Restart { name, app } => restart(open_project(client.pulo_home()?)?, name, app, began, json)?
+        .Seed => seed(open_project(client.pulo_home()?)?, json)?
         .Work { op } => { return daemon.work(client.pulo_home()?, lib_folder()?, op) }
         .K8sHost { dir } => { return cluster.serve(dir) }
         .K8sJob { id } => { return daemon.k8s_job(client.pulo_home()?, lib_folder()?, id) }
@@ -960,7 +984,7 @@ test "the island commands" {
 }
 
 test "bad usage is told apart" {
-    for line in ["new", "new a b", "rm", "run a", "run -- x", "run a postgres:18", "ls -x", "connect a", "connect a b c", "connect a b.", "connect a b.x.y", "connect a b --as", "disconnect a", "disconnect a ../x", "logs a ../x", "daemon", "daemon work x", "new a --from"] {
+    for line in ["new", "new a b", "rm", "run a", "run -- x", "run a postgres:18", "ls -x", "connect a", "connect a b c", "connect a b.", "connect a b.x.y", "connect a b --as", "disconnect a", "disconnect a ../x", "logs a ../x", "daemon", "daemon work x", "new a --from", "restart", "restart a b c", "seed a"] {
         assert parsed(line) is .Wrong { .. }
     }
 }
